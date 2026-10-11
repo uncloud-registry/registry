@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Reference registry data-plane image (Task 24).
 #
-# Multi-stage build using the module's Go version (see go.mod: go 1.25).
+# Multi-stage build using the module's Go version (see go.mod: go 1.26).
 # The final image runs as a NON-ROOT numeric user (65532:65532), contains only
 # the compiled binary plus the operating-system CA bundle, and exposes the
 # documented registry port. No secrets are baked: every credential (master key,
@@ -12,7 +12,7 @@
 # so the in-network Docker/Podman e2e clients can address the registry host
 # portless; the image default and documented port remain 8080.
 
-FROM golang:1.25.13-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 
 # Dependency layer first: changes to go.mod/go.sum invalidate only this layer.

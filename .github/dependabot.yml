@@ -14,7 +14,7 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
 
-  # Docker base images (Task 24): golang:1.25-alpine and alpine:3.21 in the
+  # Docker base images (Task 24): golang:1.26-alpine and alpine:3.21 in the
   # two Dockerfiles. The compose.yaml service images (caddy:2.11.4,
   # ethersphere/bee:2.8.2, ethersphere/bee-localchain:0.9.4,
   # python:3.12-alpine) are pinned in compose.yaml; Dependabot's docker
