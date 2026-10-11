@@ -669,6 +669,44 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 	return s.classifiedIssue(host, subject, repository, actions)
 }
 
+// IssueAnonymousRegistryToken answers a /token request that carries no
+// credentials (podman/docker pulling a public repo). It issues a pull-only
+// token for the "anonymous" subject, and only when the registry allows
+// anonymous pull; anything else is a credential failure so the client is
+// re-challenged for basic auth.
+func (s *Service) IssueAnonymousRegistryToken(ctx context.Context, host string, scope string) (string, error) {
+	if s.RegistryTokens == nil {
+		return "", &classifiedFailure{cause: causeSigning, class: tokenClassSigning}
+	}
+	// Every non-issuable case (unknown host, no scope, policy off, bad scope)
+	// is the same credential failure, so an unauthenticated caller learns
+	// nothing about which registries exist.
+	deny := &classifiedFailure{cause: causeUnknownAccount, class: tokenClassCredential}
+	if host == "" || scope == "" {
+		return "", deny
+	}
+	registry, err := s.Store.FindRegistryByHost(ctx, host)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", deny
+		}
+		return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
+	}
+	if !registry.AnonymousPull {
+		return "", deny
+	}
+	repository, actions, err := auth.ParseDockerScope(scope)
+	if err != nil {
+		return "", deny
+	}
+	for _, a := range actions {
+		if a != auth.ActionPull {
+			return "", deny
+		}
+	}
+	return s.classifiedIssue(host, auth.AnonymousSubject, repository, actions)
+}
+
 // classifiedIssue signs a registry token, classifying any failure as signing
 // (never exposing the internal issuer error text).
 func (s *Service) classifiedIssue(service, subject, repository string, actions []auth.Action) (string, error) {

@@ -573,3 +573,59 @@ func TestTokenEndpointScopelessLogin(t *testing.T) {
 		t.Fatalf("scope-less login for an unknown registry must not succeed, got %d %s", resp.StatusCode, body)
 	}
 }
+
+func TestTokenEndpointAnonymousPull(t *testing.T) {
+	service, server, _ := buildTokenServer(t, true, nil)
+	defer server.Close()
+	const host = "acc.uncloud-registry.com"
+	setAnon := func(v int) {
+		if _, err := service.Store.DB.Exec(`update registries set anonymous_pull = ? where host = ?`, v, host); err != nil {
+			t.Fatalf("set anonymous_pull: %v", err)
+		}
+	}
+	defer setAnon(0)
+
+	get := func(scope string) (int, []byte) {
+		u := server.URL + "/token?service=" + url.QueryEscape(host)
+		if scope != "" {
+			u += "&scope=" + url.QueryEscape(scope)
+		}
+		req, _ := http.NewRequest(http.MethodGet, u, nil)
+		resp := doReq(t, &http.Client{}, req)
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, body
+	}
+
+	setAnon(0)
+	if code, body := get("repository:app:pull"); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous pull with the policy off must be 401, got %d %s", code, body)
+	}
+
+	setAnon(1)
+	code, body := get("repository:app:pull")
+	if code != http.StatusOK {
+		t.Fatalf("anonymous pull with the policy on must be 200, got %d %s", code, body)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(body, &payload); err != nil || payload["token"] == "" {
+		t.Fatalf("response must carry a token, got %s", body)
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(strings.Split(payload["token"], ".")[1])
+	var c struct {
+		Sub    string `json:"sub"`
+		Access []struct {
+			Actions []string `json:"actions"`
+		} `json:"access"`
+	}
+	if err := json.Unmarshal(raw, &c); err != nil || c.Sub != "anonymous" || len(c.Access) != 1 || len(c.Access[0].Actions) != 1 || c.Access[0].Actions[0] != "pull" {
+		t.Fatalf("token must be anonymous and pull-only, got %s", raw)
+	}
+
+	if code, body := get("repository:app:push,pull"); code == http.StatusOK {
+		t.Fatalf("anonymous push must never be issued, got %d %s", code, body)
+	}
+	if code, body := get(""); code == http.StatusOK {
+		t.Fatalf("scope-less anonymous request must not be issued a token, got %d %s", code, body)
+	}
+}

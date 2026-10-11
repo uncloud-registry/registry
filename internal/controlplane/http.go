@@ -404,15 +404,27 @@ func (s *HTTPServer) handleRevokeInvite(w http.ResponseWriter, r *http.Request) 
 
 func (s *HTTPServer) handleRegistryToken(w http.ResponseWriter, r *http.Request) {
 	username, password, ok := r.BasicAuth()
-	if !ok {
-		s.logAuthFailure(r, "missing_basic_auth")
-		w.Header().Set("WWW-Authenticate", `Basic realm="uncloud-registry"`)
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "basic auth required"})
-		return
-	}
 	service := r.URL.Query().Get("service")
 	scope := r.URL.Query().Get("scope")
-	token, err := s.Service.IssueRegistryToken(r.Context(), service, scope, username, password)
+	var token string
+	var err error
+	if ok {
+		token, err = s.Service.IssueRegistryToken(r.Context(), service, scope, username, password)
+	} else {
+		// No credentials: only an anonymous pull token may come back.
+		token, err = s.Service.IssueAnonymousRegistryToken(r.Context(), service, scope)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"token": token})
+			return
+		}
+		var cf *classifiedFailure
+		if errors.As(err, &cf) && cf.class == tokenClassCredential {
+			s.logAuthFailure(r, "missing_basic_auth")
+			w.Header().Set("WWW-Authenticate", `Basic realm="uncloud-registry"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "basic auth required"})
+			return
+		}
+	}
 	if err != nil {
 		// The response is derived ONLY from a safe internal class, NEVER from
 		// err.Error(): every class maps to a fixed generic public status+body
