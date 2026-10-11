@@ -39,13 +39,23 @@ interfaces (checked in `~/dev/bee/pkg`, v2.8.3-rc1), so they run unchanged on to
 
 ## HTTP adapter
 
-- Content chunk: `POST /chunks` with the `swarm-postage-stamp` header (from `ch.Stamp()`) and the chunk bytes
-  (span + payload). Response 201.
-- Single-owner chunk (feed update): `POST /soc/{owner}/{id}?sig=` with the same header.
-- Read: `GET /chunks/{address}`, 200 with `application/octet-stream`.
+Checked against Bee `pkg/api/chunk.go` and `soc.go` (v2.8.3-rc1):
+
+- Every write is `POST /chunks` with the raw chunk bytes and the `Swarm-Postage-Stamp` header
+  (hex of `Stamp.MarshalBinary`, 113 bytes). Response 201.
+- A feed update (single-owner chunk) goes through the same `POST /chunks`: Bee tries
+  `cac.NewWithDataSpan`, and on failure parses the body as a full SOC (`id | sig | span | payload`)
+  and checks `soc.Valid`. So the adapter needs no `/soc/{owner}/{id}` call; `ch.Data()` of an SOC
+  chunk is already the full SOC bytes. The `/soc` endpoint stays as a fallback only if a gateway
+  lacks this path.
 - All writes send `Swarm-Deferred-Upload: false` (existing project rule: direct upload).
-- Errors: 400 and 402 are permanent (bad chunk, or stamp rejected). 5xx, timeouts and connection
-  errors are retryable. A GET 404 returns `storage.ErrNotFound`.
+- Read: `GET /chunks/{address}` returns `chunk.Data()` (span + payload for a CAC, full SOC bytes
+  for an SOC) with 200. Content type is `binary/octet-stream`.
+- Error classes, from Bee's handler: 400 (bad request, or `stamp signature is invalid`) and 402
+  (`batch is overissued`, i.e. bucket full) are permanent. 404 on GET is `storage.ErrNotFound`.
+  **Caveat:** Bee returns 500 for a malformed chunk body ("create chunk error"), so a 500 is not
+  always transient. Retries are bounded (default 3) and a 500 that repeats on every attempt is
+  returned as a failure.
 
 ## Gateway list
 
