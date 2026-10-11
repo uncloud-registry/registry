@@ -68,6 +68,19 @@ Config: ordered list of base URLs (`CHUNKSTORE_GATEWAYS`, comma separated).
   (Bee's `cac.Valid` or `soc.Valid`). A gateway returning wrong data is treated as a failure and the
   next gateway is tried.
 
+## Redundancy on reads
+
+Stamping and write overhead for redundancy levels are in the stamper spec. For reads, the joiner
+takes a `storage.Getter` and, for files written with parity, wraps it in Bee's redundancy getter
+(`pkg/file/redundancy/getter`) to rebuild missing data. Requirements:
+
+- `Get` returns `storage.ErrNotFound` for a missing chunk, not a generic error, so the redundancy
+  getter can treat it as a missing shard and reconstruct.
+- The joiner is constructed with a `Putter` only to cache reconstructed chunks. Pass a no-op putter
+  so reconstruction never writes (and never needs a stamp) on the read path.
+- Dispersed replicas (`pkg/replicas`) are fetched through the same `Getter`. No adapter change.
+- Reads use a bounded concurrency cap (see Gateway list), since reconstruction fetches many shards.
+
 ## Websocket path (later)
 
 Bee v2.8.2's OpenAPI lists `/chunks/stream`. The `Store` interface is per chunk, so a streaming
