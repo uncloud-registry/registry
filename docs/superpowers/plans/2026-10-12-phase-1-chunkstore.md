@@ -64,11 +64,13 @@ Bee's `go.mod` says `go 1.26`; this repo says `go 1.25.13`. Dry run earlier show
 - [ ] **Step 1: Baseline.** Run `go build ./... && go test ./internal/... ./cmd/... -count=1`.
   Expected: PASS (this is the reference).
 - [ ] **Step 2: Add the module.**
-  Run: `go get github.com/ethersphere/bee/v2@v2.8.2 && go mod tidy`
+  Run: `go get github.com/ethersphere/bee/v2@v2.8.2` (do NOT tidy yet: tidy drops Bee until a file
+  imports it; tidy runs in step 4 after the test file exists).
   Expected: `go.mod` shows `go 1.26` (or higher) and go-ethereum v1.17.3.
-- [ ] **Step 3: Pin a Go 1.26 image** in both Dockerfiles: replace `golang:1.25.13-alpine` with the
-  newest `golang:1.26.x-alpine` tag that exists (check with `docker manifest inspect`).
-- [ ] **Step 4: Prove the import** with a throwaway test in `internal/chunkstore/deps_test.go`:
+- [ ] **Step 3: Pin a Go 1.26 image** in both Dockerfiles: replace `golang:1.25.13-alpine` with a PINNED
+  `golang:1.26.x-alpine` tag (never the floating `1.26-alpine`; the repo pins exact patch versions).
+  `docker manifest inspect` can hang here; check the tag on Docker Hub's tags API instead.
+- [ ] **Step 4: Prove the import** with a throwaway test in `internal/chunkstore/deps_test.go`, then run `go mod tidy`:
 
 ```go
 package chunkstore
