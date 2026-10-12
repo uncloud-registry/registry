@@ -67,19 +67,15 @@ gateway list with health and failover, the stamping decorator, the redundancy-aw
 
 ## Phase 2: Stamper and issuer
 
-Spec: stamper-issuer. Depends on Phase 1 for the `Stamper` seam only (can start in parallel after
-1.2). Deliverable: the control plane stamper service and its internal API.
+Spec: stamper-issuer. Detailed plan: `2026-10-13-phase-2-stamper.md` (renumbered, nine tasks).
+Depends on Phase 1 for the `Stamper` seam only. Deliverable: the control plane stamper service,
+its internal API, the registry client, a windowed stamping putter, snapshots and restore.
 
-- 2.1 SQLite schema and migration (`stamp_batches`, `stamp_items`), lazy in-memory index per batch.
-- 2.2 Reservation transaction, per-batch lock, repeated-address reuse, `bucket_full` rollback.
-- 2.3 Signing with Bee's `postage` digest and the registry key; oracle test with
-  `RecoverBatchOwner`.
-- 2.4 `POST /internal/v1/stamps` with paging limits, authentication, ownership check.
-- 2.5 Registry-side `Stamper` client implementing the Phase 1 interface, large-list batching.
-- 2.6 Snapshot writer: segments, restore markers, header; topic `registry::{batch}::snapshot`.
-  Needs Phase 3 feed writes; stub with an in-memory feed until then.
-- 2.7 Restore with margin; randomized replay test including a simulated restore.
-- 2.8 Utilization and expiry reads behind `BatchInfoProvider`.
+- 2.1 schema, migration 18, spec edits. 2.2 reservation core. 2.3 signing and oracle tests.
+- 2.4 `POST /internal/v1/stamps`. 2.5 registry client. 2.6 windowed stamping putter.
+- 2.7 snapshot writer. 2.8 restore with margin. 2.9 utilization and expiry reads.
+- Open: no batch owned by the registry key exists yet; a minimal `cmd/buybatch` may be pulled
+  forward from Phase 4.4 (needs approval, spends sBZZ).
 
 ## Phase 3: Metadata layer
 
