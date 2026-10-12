@@ -41,13 +41,13 @@ interfaces (checked in `~/dev/bee/pkg`, v2.8.3-rc1), so they run unchanged on to
 
 Checked against Bee `pkg/api/chunk.go` and `soc.go` (v2.8.3-rc1):
 
-- Every write is `POST /chunks` with the raw chunk bytes and the `Swarm-Postage-Stamp` header
-  (hex of `Stamp.MarshalBinary`, 113 bytes). Response 201.
-- A feed update (single-owner chunk) goes through the same `POST /chunks`: Bee tries
-  `cac.NewWithDataSpan`, and on failure parses the body as a full SOC (`id | sig | span | payload`)
-  and checks `soc.Valid`. So the adapter needs no `/soc/{owner}/{id}` call; `ch.Data()` of an SOC
-  chunk is already the full SOC bytes. The `/soc` endpoint stays as a fallback only if a gateway
-  lacks this path.
+- A content-addressed chunk is `POST /chunks` with the raw chunk bytes (`span | payload`) and the
+  `Swarm-Postage-Stamp` header (hex of `Stamp.MarshalBinary`, 113 bytes). Response 201.
+- A feed update (single-owner chunk) MUST NOT go to `/chunks`. Bee runs `cac.NewWithDataSpan` first,
+  which checks only the total length, so any SOC up to 4104 bytes is parsed as a CAC with the wrong
+  address and its stamp is rejected (400). SOCs go to `POST /soc/{owner}/{id}?sig={sig}` (hex, no
+  `0x`) with the WRAPPED chunk's `span | payload` as the body, plus the same stamp header. The
+  client recovers owner, id and signature with `soc.FromChunk`.
 - All writes send `Swarm-Deferred-Upload: false` (existing project rule: direct upload).
 - Read: `GET /chunks/{address}` returns `chunk.Data()` (span + payload for a CAC, full SOC bytes
   for an SOC) with 200. Content type is `binary/octet-stream`.

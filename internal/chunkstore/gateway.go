@@ -24,7 +24,7 @@ const (
 
 var _ Store = (*Gateway)(nil)
 
-// Gateway is a single Bee HTTP gateway (POST /chunks, GET /chunks/{addr}).
+// Gateway is a single Bee HTTP gateway: CAC via POST /chunks, SOC via POST /soc, reads via GET /chunks/{addr}.
 type Gateway struct {
 	base string
 	hc   *http.Client

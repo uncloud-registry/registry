@@ -20,8 +20,9 @@ takes the two `storage` interfaces unchanged.
 
 - Every write sends `Swarm-Deferred-Upload: false` and the `Swarm-Postage-Stamp` header (hex of
   `Stamp.MarshalBinary()`, 113 bytes).
-- Writes (CAC and SOC) use `POST /chunks`. Reads use `GET /chunks/{address}`. No `/bytes`, `/bzz`,
-  `/feeds` or `/soc` calls.
+- CAC writes use `POST /chunks`; SOC (feed update) writes use `POST /soc/{owner}/{id}?sig=` with the
+  wrapped chunk as body (`/chunks` misparses SOCs: see the chunkstore spec). Reads use
+  `GET /chunks/{address}`. No `/bytes`, `/bzz` or `/feeds` calls.
 - A missing chunk returns `storage.ErrNotFound` (`github.com/ethersphere/bee/v2/pkg/storage`).
 - 400 and 402 are permanent. 5xx and transport errors retry on the next gateway, at most 3 attempts
   in total per call. A 500 that repeats on every attempt is returned as an error.
