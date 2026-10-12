@@ -73,6 +73,29 @@ func firstLeafAddress(t *testing.T, g storage.Getter, root swarm.Address) swarm.
 	}
 }
 
+// leafSubstitute picks a different full-size leaf data chunk (span within one
+// chunk), never an intermediate chunk, and the choice is deterministic.
+func leafSubstitute(t *testing.T, mem *Memory, not swarm.Address, like swarm.Chunk) swarm.Chunk {
+	t.Helper()
+	var best swarm.Chunk
+	for _, ch := range mem.testChunks() {
+		if ch.Address().Equal(not) || len(ch.Data()) != len(like.Data()) {
+			continue
+		}
+		_, sb := redundancy.DecodeSpan(ch.Data()[:swarm.SpanSize])
+		if int64(bmt.LengthFromSpan(sb)) > swarm.ChunkSize {
+			continue
+		}
+		if best == nil || ch.Address().String() < best.Address().String() {
+			best = ch
+		}
+	}
+	if best == nil {
+		t.Fatal("no same-size leaf substitute chunk")
+	}
+	return best
+}
+
 // firstLeafPath returns the set of addresses on the first-reference path from
 // root down to the first leaf data chunk: every chunk a read at offset zero of a
 // few bytes must fetch.
@@ -269,17 +292,7 @@ func TestJoinOverGatewayRejectsWrongLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get tampered leaf: %v", err)
 	}
-	var substitute swarm.Chunk
-	for _, ch := range mem.testChunks() {
-		if ch.Address().Equal(tampered) || len(ch.Data()) != len(tamperedChunk.Data()) {
-			continue
-		}
-		substitute = ch
-		break
-	}
-	if substitute == nil {
-		t.Fatal("no same-size substitute chunk")
-	}
+	substitute := leafSubstitute(t, mem, tampered, tamperedChunk)
 
 	b := newBee(t)
 	b.mu.Lock()
@@ -335,17 +348,7 @@ func TestJoinOverUntrustedGetterDoesNotVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get tampered leaf: %v", err)
 	}
-	var substitute swarm.Chunk
-	for _, ch := range mem.testChunks() {
-		if ch.Address().Equal(tamperedAddr) || len(ch.Data()) != len(tamperedChunk.Data()) {
-			continue
-		}
-		substitute = ch
-		break
-	}
-	if substitute == nil {
-		t.Fatal("no same-size substitute chunk")
-	}
+	substitute := leafSubstitute(t, mem, tamperedAddr, tamperedChunk)
 	tampered := tamperingGetter{g: mem, addr: tamperedAddr, data: substitute.Data()}
 
 	rc, _, err := Join(context.Background(), tampered, root, redundancy.NONE)
@@ -590,6 +593,29 @@ type joinReader interface {
 	io.Seeker
 	io.Closer
 	Size() int64
+}
+
+func TestJoinIterateAfterCloseFails(t *testing.T) {
+	mem := NewMemory()
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader([]byte("x")), redundancy.NONE)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	rc, _, err := Join(context.Background(), mem, root, redundancy.NONE)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	rc.Close()
+	it, ok := rc.(interface {
+		IterateChunkAddresses(swarm.AddressIterFunc) error
+	})
+	if !ok {
+		t.Fatal("reader lost IterateChunkAddresses")
+	}
+	err = it.IterateChunkAddresses(func(swarm.Address) error { return nil })
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("iterate after close: want os.ErrClosed, got %v", err)
+	}
 }
 
 func TestJoinReadAfterClose(t *testing.T) {

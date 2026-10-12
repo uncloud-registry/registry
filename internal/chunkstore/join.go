@@ -85,6 +85,13 @@ func (r *readCloser) Seek(offset int64, whence int) (int64, error) {
 	return r.Joiner.Seek(offset, whence)
 }
 
+func (r *readCloser) IterateChunkAddresses(fn swarm.AddressIterFunc) error {
+	if r.closed.Load() {
+		return r.closedErr()
+	}
+	return r.Joiner.IterateChunkAddresses(fn)
+}
+
 // Size keeps working after Close.
 func (r *readCloser) Size() int64 { return r.Joiner.Size() }
 
