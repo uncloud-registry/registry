@@ -1,0 +1,337 @@
+package stamper
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// MaxItemsPerRequest bounds one Reserve call; the client pages.
+const MaxItemsPerRequest = 2048
+
+var (
+	ErrBucketFull   = errors.New("stamper: bucket full")
+	ErrBatchUnknown = errors.New("stamper: batch unknown")
+	ErrBatchExpired = errors.New("stamper: batch expired")
+	ErrTooManyItems = errors.New("stamper: too many items")
+	ErrIDConflict   = errors.New("stamper: id already reserved in another bucket")
+)
+
+// Item is one reservation request: the bucket comes from Addr, the dedupe key
+// from ID. A CAC has ID == Addr.
+type Item struct{ Addr, ID [32]byte }
+
+// Reservation is the slot handed out for one Item. Index is the within-bucket
+// counter. Reused means an existing (batch, ID) reservation was returned and no
+// new row was written; Seq is then zero.
+type Reservation struct {
+	Addr, ID      [32]byte
+	Bucket, Index uint32
+	Seq           int64
+	Reused        bool
+}
+
+// Options tunes a Service. Now defaults to time.Now and IdleEvict to 10 minutes.
+type Options struct {
+	Now       func() time.Time
+	IdleEvict time.Duration
+}
+
+// slot is one in-memory reservation: bucket plus the within-bucket counter.
+type slot struct{ bucket, idx uint32 }
+
+// batchState is the lazily built in-memory index for one batch. Its mutex is
+// the per-batch single-writer lock, held across a whole Reserve call.
+type batchState struct {
+	mu      sync.Mutex
+	loaded  bool
+	counts  []uint32 // counts[b] = max(idx)+1 for bucket b
+	byID    map[[32]byte]slot
+	lastSeq int64
+	lastUse time.Time
+}
+
+// reset drops the cached derivation; the next Reserve rebuilds it from the DB.
+// The mutex object is kept so the single-writer lock identity is stable.
+func (b *batchState) reset() {
+	b.loaded = false
+	b.counts = nil
+	b.byID = nil
+	b.lastSeq = 0
+}
+
+// Service owns the reservation core for a set of batches over one *sql.DB.
+type Service struct {
+	db        *sql.DB
+	now       func() time.Time
+	idleEvict time.Duration
+
+	mu     sync.Mutex
+	states map[[32]byte]*batchState
+
+	// commitHook is TEST-ONLY: it runs immediately before COMMIT and, if it
+	// returns an error, forces the commit to fail. Production never sets it.
+	commitHook func(c *sql.Conn) error
+}
+
+// NewService builds a reservation Service. Idle batches are evicted lazily by a
+// sweep at the start of Reserve; there is no background goroutine.
+func NewService(db *sql.DB, opts Options) *Service {
+	s := &Service{
+		db:        db,
+		now:       opts.Now,
+		idleEvict: opts.IdleEvict,
+		states:    map[[32]byte]*batchState{},
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.idleEvict <= 0 {
+		s.idleEvict = 10 * time.Minute
+	}
+	return s
+}
+
+// toBucket returns the collision bucket for addr, matching Bee's stampissuer.
+func toBucket(bucketDepth uint8, addr [32]byte) uint32 {
+	return binary.BigEndian.Uint32(addr[:4]) >> (32 - bucketDepth)
+}
+
+// Reserve commits reservations for items, in order, in one transaction. It is
+// all-or-nothing: any error leaves no rows and no in-memory change.
+func (s *Service) Reserve(ctx context.Context, batchID [32]byte, items []Item) ([]Reservation, error) {
+	if len(items) > MaxItemsPerRequest {
+		return nil, ErrTooManyItems
+	}
+	if len(items) == 0 {
+		return []Reservation{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	now := s.now()
+	s.sweepIdle(now)
+	st := s.acquire(batchID, now)
+	defer st.mu.Unlock()
+
+	var out []Reservation
+	err := s.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
+		batch, err := readBatch(ctx, c, batchID, now)
+		if err != nil {
+			return nil, err
+		}
+		if err := ensureLoaded(ctx, c, st, batch); err != nil {
+			return nil, err
+		}
+		res, fold, err := st.reserve(ctx, c, batch, items)
+		if err != nil {
+			return nil, err
+		}
+		out = res
+		return fold, nil
+	})
+	if err != nil {
+		// Any failure (including an ambiguous commit) drops the cached state;
+		// a reload from the DB resolves whatever actually happened.
+		st.reset()
+		return nil, err
+	}
+	return out, nil
+}
+
+// sweepIdle drops cached batches whose last use is older than IdleEvict.
+func (s *Service) sweepIdle(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, st := range s.states {
+		if !st.mu.TryLock() {
+			continue
+		}
+		if now.Sub(st.lastUse) >= s.idleEvict {
+			delete(s.states, id)
+		}
+		st.mu.Unlock()
+	}
+}
+
+// acquire returns the batch state with its mutex held. The lock is taken while
+// s.mu is held so a concurrent sweep cannot delete the state underneath us.
+func (s *Service) acquire(batchID [32]byte, now time.Time) *batchState {
+	s.mu.Lock()
+	st := s.states[batchID]
+	if st == nil {
+		st = &batchState{}
+		s.states[batchID] = st
+	}
+	st.lastUse = now
+	st.mu.Lock()
+	s.mu.Unlock()
+	return st
+}
+
+// readBatch reads the batch row fresh inside the transaction: expires_at can be
+// extended by a top-up, while depth and bucket_depth are frozen by triggers.
+func readBatch(ctx context.Context, c *sql.Conn, batchID [32]byte, now time.Time) (Batch, error) {
+	var depth, bucketDepth, immutable int
+	var expires sql.NullString
+	err := c.QueryRowContext(ctx,
+		`select depth, bucket_depth, immutable, expires_at from stamp_batches where batch_id = ?`,
+		batchID[:]).Scan(&depth, &bucketDepth, &immutable, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Batch{}, ErrBatchUnknown
+	}
+	if err != nil {
+		return Batch{}, err
+	}
+	if immutable != 1 {
+		return Batch{}, fmt.Errorf("stamper: batch %x: immutable flag is %d, want 1", batchID, immutable)
+	}
+	b := Batch{ID: batchID, Depth: uint8(depth), BucketDepth: uint8(bucketDepth), Immutable: true}
+	if expires.Valid {
+		exp, perr := time.Parse(time.RFC3339, expires.String)
+		if perr != nil {
+			return Batch{}, fmt.Errorf("stamper: batch %x: unparsable expires_at %q: %w", batchID, expires.String, perr)
+		}
+		if !exp.After(now) {
+			return Batch{}, ErrBatchExpired
+		}
+		b.ExpiresAt = &exp
+	}
+	return b, nil
+}
+
+// ensureLoaded builds the cached state, or rebuilds it when the stored sequence
+// has moved behind the service's back. The max(seq) probe is the stale check.
+func ensureLoaded(ctx context.Context, c *sql.Conn, st *batchState, batch Batch) error {
+	var dbMax int64
+	if err := c.QueryRowContext(ctx,
+		`select coalesce(max(seq), 0) from stamp_items where batch_id = ?`, batch.ID[:]).Scan(&dbMax); err != nil {
+		return err
+	}
+	if st.loaded && dbMax == st.lastSeq {
+		return nil
+	}
+	lastSeq, counts, byID, err := deriveState(ctx, c, batch.ID, batch.BucketDepth, batch.Depth)
+	if err != nil {
+		return err
+	}
+	st.loaded = true
+	st.lastSeq = lastSeq
+	st.counts = counts
+	st.byID = byID
+	return nil
+}
+
+// deriveState is the ONE place bucket counters and the ID map are derived from
+// the reservation log. A later task (restore) replaces its body. It streams the
+// rows rather than loading them into a slice, and refuses a stored idx that is
+// out of the bucket's range instead of guessing.
+func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth, depth uint8) (int64, []uint32, map[[32]byte]slot, error) {
+	counts := make([]uint32, 1<<bucketDepth)
+	byID := map[[32]byte]slot{}
+	upper := uint32(1) << (depth - bucketDepth)
+	var lastSeq int64
+
+	rows, err := c.QueryContext(ctx,
+		`select seq, id_addr, bucket, idx from stamp_items where batch_id = ?`, batchID[:])
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq, bucket, idx int64
+		var raw []byte
+		if err := rows.Scan(&seq, &raw, &bucket, &idx); err != nil {
+			return 0, nil, nil, err
+		}
+		if bucket < 0 || bucket >= int64(len(counts)) {
+			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored bucket %d out of range", batchID, bucket)
+		}
+		if idx < 0 || uint32(idx) >= upper {
+			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored idx %d out of range (upper bound %d)", batchID, idx, upper)
+		}
+		if len(raw) != 32 {
+			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored id_addr has length %d, want 32", batchID, len(raw))
+		}
+		var id [32]byte
+		copy(id[:], raw)
+		b := uint32(bucket)
+		byID[id] = slot{b, uint32(idx)}
+		if uint32(idx)+1 > counts[b] {
+			counts[b] = uint32(idx) + 1
+		}
+		if seq > lastSeq {
+			lastSeq = seq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, nil, err
+	}
+	return lastSeq, counts, byID, nil
+}
+
+// reserve computes reservations against the cached state plus a per-call
+// overlay, inserting rows as it goes. The returned callback folds the overlay
+// into the cached state; the caller runs it only after COMMIT succeeds, so
+// memory never gets ahead of the database.
+func (b *batchState) reserve(ctx context.Context, c *sql.Conn, batch Batch, items []Item) ([]Reservation, func(), error) {
+	upper := uint32(1) << (batch.Depth - batch.BucketDepth)
+	out := make([]Reservation, 0, len(items))
+	pendingCount := map[uint32]uint32{}
+	pendingID := map[[32]byte]slot{}
+	nextSeq := b.lastSeq
+
+	stmt, err := c.PrepareContext(ctx,
+		`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stmt.Close()
+
+	for _, it := range items {
+		bk := toBucket(batch.BucketDepth, it.Addr)
+		if sl, ok := b.byID[it.ID]; ok {
+			if sl.bucket != bk {
+				return nil, nil, fmt.Errorf("%w: id %x stored in bucket %d but addr hashes to %d", ErrIDConflict, it.ID, sl.bucket, bk)
+			}
+			out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: sl.bucket, Index: sl.idx, Reused: true})
+			continue
+		}
+		if sl, ok := pendingID[it.ID]; ok {
+			if sl.bucket != bk {
+				return nil, nil, fmt.Errorf("%w: id %x reserved earlier in this call in bucket %d but addr hashes to %d", ErrIDConflict, it.ID, sl.bucket, bk)
+			}
+			out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: sl.bucket, Index: sl.idx, Reused: true})
+			continue
+		}
+		cnt := b.counts[bk] + pendingCount[bk]
+		if cnt >= upper {
+			return nil, nil, ErrBucketFull
+		}
+		nextSeq++
+		if _, err := stmt.ExecContext(ctx, batch.ID[:], nextSeq, it.ID[:], it.Addr[:], int64(bk), int64(cnt)); err != nil {
+			return nil, nil, err
+		}
+		pendingCount[bk]++
+		pendingID[it.ID] = slot{bk, cnt}
+		out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: bk, Index: cnt, Seq: nextSeq})
+	}
+
+	fold := func() {
+		for bucket, delta := range pendingCount {
+			b.counts[bucket] += delta
+		}
+		for id, sl := range pendingID {
+			b.byID[id] = sl
+		}
+		if nextSeq > b.lastSeq {
+			b.lastSeq = nextSeq
+		}
+	}
+	return out, fold, nil
+}
