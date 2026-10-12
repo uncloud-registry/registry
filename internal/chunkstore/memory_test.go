@@ -84,6 +84,55 @@ func TestMemoryDoesNotMutateChunk(t *testing.T) {
 	}
 }
 
+func TestMemoryIsolatesStoredState(t *testing.T) {
+	m := NewMemory()
+	ch, err := cac.New([]byte("isolate-me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := fixedStamp()
+	ch = ch.WithStamp(stamp)
+	wantData := append([]byte(nil), ch.Data()...)
+	wantStamp, err := stamp.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Put(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) mutate the original after Put.
+	for i := range ch.Data() {
+		ch.Data()[i] ^= 0xff
+	}
+	ch.WithStamp(fixedStamp())
+
+	got, err := m.Get(context.Background(), ch.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Data(), wantData) {
+		t.Fatalf("stored data changed: got %x want %x", got.Data(), wantData)
+	}
+	gotStamp, err := got.Stamp().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotStamp, wantStamp) {
+		t.Fatal("stored stamp changed")
+	}
+
+	// (b) mutate the returned chunk's data; a second Get is unchanged.
+	got.Data()[0] ^= 0xff
+	got2, err := m.Get(context.Background(), ch.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got2.Data(), wantData) {
+		t.Fatalf("second get changed: got %x want %x", got2.Data(), wantData)
+	}
+}
+
 func TestMemoryConcurrentPutGet(t *testing.T) {
 	m := NewMemory()
 	const goroutines = 50

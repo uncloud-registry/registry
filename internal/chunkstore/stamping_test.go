@@ -54,16 +54,58 @@ func TestStampingPutterStampsChunk(t *testing.T) {
 	if len(fs.addrs) != 1 || !fs.addrs[0].Equal(want) {
 		t.Fatalf("stamper saw %v, want %s", fs.addrs, want)
 	}
-	if fs.addrs[0].IsZero() {
-		t.Fatal("stamper saw zero address")
-	}
-
 	got, err := mem.Get(context.Background(), want)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Stamp() == nil {
 		t.Fatal("stored chunk has no stamp")
+	}
+}
+
+func TestStampingPutterDoesNotMutateCaller(t *testing.T) {
+	mem := NewMemory()
+	fs := &fakeStamper{stamp: fixedStamp()}
+	p := NewStampingPutter(mem, fs)
+
+	ch, err := cac.New([]byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.Stamp() != nil {
+		t.Fatal("precondition: chunk already stamped")
+	}
+	if err := p.Put(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+	if ch.Stamp() != nil {
+		t.Fatal("caller's chunk was mutated by stamping putter")
+	}
+}
+
+func TestStampingPutterConcurrentSameChunk(t *testing.T) {
+	mem := NewMemory()
+	fs := &fakeStamper{stamp: fixedStamp()}
+	p := NewStampingPutter(mem, fs)
+
+	ch, err := cac.New([]byte("concurrent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const goroutines = 20
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := p.Put(context.Background(), ch); err != nil {
+				t.Errorf("put: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ch.Stamp() != nil {
+		t.Fatal("caller's chunk was mutated by stamping putter")
 	}
 }
 
