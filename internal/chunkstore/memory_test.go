@@ -84,13 +84,56 @@ func TestMemoryDoesNotMutateChunk(t *testing.T) {
 	}
 }
 
+func TestMemoryIsolatesAddress(t *testing.T) {
+	m := NewMemory()
+	ch := newStampedChunk(t, "address-isolation")
+	wantAddr := append([]byte(nil), ch.Address().Bytes()...)
+	lookup := ch.Address().Clone()
+	if err := m.Put(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) mutate the original's address backing slice after Put.
+	ch.Address().Bytes()[0] ^= 0xff
+
+	got, err := m.Get(context.Background(), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Address().Bytes(), wantAddr) {
+		t.Fatalf("stored address changed: got %x want %x", got.Address().Bytes(), wantAddr)
+	}
+
+	// (b) mutate the returned chunk's address; a second Get is unchanged.
+	got.Address().Bytes()[0] ^= 0xff
+	got2, err := m.Get(context.Background(), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got2.Address().Bytes(), wantAddr) {
+		t.Fatalf("second get address changed: got %x want %x", got2.Address().Bytes(), wantAddr)
+	}
+}
+
+func nonZeroStamp() *postage.Stamp {
+	batchID := make([]byte, 32)
+	sig := make([]byte, 65)
+	for i := range batchID {
+		batchID[i] = 0x01
+	}
+	for i := range sig {
+		sig[i] = 0x02
+	}
+	return postage.NewStamp(batchID, make([]byte, 8), make([]byte, 8), sig)
+}
+
 func TestMemoryIsolatesStoredState(t *testing.T) {
 	m := NewMemory()
 	ch, err := cac.New([]byte("isolate-me"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stamp := fixedStamp()
+	stamp := nonZeroStamp()
 	ch = ch.WithStamp(stamp)
 	wantData := append([]byte(nil), ch.Data()...)
 	wantStamp, err := stamp.MarshalBinary()
@@ -101,11 +144,16 @@ func TestMemoryIsolatesStoredState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (a) mutate the original after Put.
+	// (a) mutate the original data and stamp slices after Put.
 	for i := range ch.Data() {
 		ch.Data()[i] ^= 0xff
 	}
-	ch.WithStamp(fixedStamp())
+	for i := range stamp.BatchID() {
+		stamp.BatchID()[i] = 0xff
+	}
+	for i := range stamp.Sig() {
+		stamp.Sig()[i] = 0xff
+	}
 
 	got, err := m.Get(context.Background(), ch.Address())
 	if err != nil {
@@ -119,17 +167,25 @@ func TestMemoryIsolatesStoredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(gotStamp, wantStamp) {
-		t.Fatal("stored stamp changed")
+		t.Fatalf("stored stamp changed: got %x want %x", gotStamp, wantStamp)
 	}
 
-	// (b) mutate the returned chunk's data; a second Get is unchanged.
+	// (b) mutate the returned chunk's data and stamp; a second Get is unchanged.
 	got.Data()[0] ^= 0xff
+	got.Stamp().Sig()[0] ^= 0xff
 	got2, err := m.Get(context.Background(), ch.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got2.Data(), wantData) {
-		t.Fatalf("second get changed: got %x want %x", got2.Data(), wantData)
+		t.Fatalf("second get data changed: got %x want %x", got2.Data(), wantData)
+	}
+	got2Stamp, err := got2.Stamp().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got2Stamp, wantStamp) {
+		t.Fatalf("second get stamp changed: got %x want %x", got2Stamp, wantStamp)
 	}
 }
 

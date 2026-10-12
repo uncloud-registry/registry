@@ -1,6 +1,7 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -32,6 +33,19 @@ func (f *fakeStamper) Stamp(_ context.Context, addr swarm.Address) (swarm.Stamp,
 
 func fixedStamp() swarm.Stamp {
 	return postage.NewStamp(make([]byte, 32), make([]byte, 8), make([]byte, 8), make([]byte, 65))
+}
+
+// mutatingPutter mutates the chunk it receives in place, mimicking an unsafe downstream.
+type mutatingPutter struct{}
+
+func (mutatingPutter) Put(_ context.Context, ch swarm.Chunk) error {
+	if len(ch.Data()) > 0 {
+		ch.Data()[0] ^= 0xff
+	}
+	if len(ch.Address().Bytes()) > 0 {
+		ch.Address().Bytes()[0] ^= 0xff
+	}
+	return nil
 }
 
 func TestStampingPutterStampsChunk(t *testing.T) {
@@ -80,6 +94,28 @@ func TestStampingPutterDoesNotMutateCaller(t *testing.T) {
 	}
 	if ch.Stamp() != nil {
 		t.Fatal("caller's chunk was mutated by stamping putter")
+	}
+}
+
+func TestStampingPutterDownstreamCannotAlias(t *testing.T) {
+	fs := &fakeStamper{stamp: fixedStamp()}
+	p := NewStampingPutter(mutatingPutter{}, fs)
+
+	ch, err := cac.New([]byte("downstream-alias"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantData := append([]byte(nil), ch.Data()...)
+	wantAddr := append([]byte(nil), ch.Address().Bytes()...)
+
+	if err := p.Put(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ch.Data(), wantData) {
+		t.Fatalf("caller data mutated: got %x want %x", ch.Data(), wantData)
+	}
+	if !bytes.Equal(ch.Address().Bytes(), wantAddr) {
+		t.Fatalf("caller address mutated: got %x want %x", ch.Address().Bytes(), wantAddr)
 	}
 }
 

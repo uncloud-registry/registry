@@ -17,9 +17,9 @@ var _ Store = (*Memory)(nil)
 
 func NewMemory() *Memory { return &Memory{m: map[string]swarm.Chunk{}} }
 
-// clone copies Data and metadata so stored state is isolated from callers.
+// clone copies Data, address, and metadata so stored state is isolated from callers.
 func clone(ch swarm.Chunk) swarm.Chunk {
-	c := swarm.NewChunk(ch.Address(), append([]byte(nil), ch.Data()...)).
+	c := swarm.NewChunk(ch.Address().Clone(), append([]byte(nil), ch.Data()...)).
 		WithTagID(ch.TagID()).
 		WithBatch(ch.Depth(), ch.BucketDepth(), ch.Immutable())
 	if st := ch.Stamp(); st != nil {

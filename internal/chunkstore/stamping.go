@@ -23,8 +23,8 @@ func (p *stampingPutter) Put(ctx context.Context, ch swarm.Chunk) error {
 	if err != nil {
 		return fmt.Errorf("stamp %s: %w", ch.Address(), err)
 	}
-	// Build a fresh shell so the caller's chunk is never mutated; Data is shared read-only per the Putter contract.
-	stamped := swarm.NewChunk(ch.Address(), ch.Data()).
+	// The shell is copied so downstream putters cannot alias the caller's chunk.
+	stamped := swarm.NewChunk(ch.Address().Clone(), append([]byte(nil), ch.Data()...)).
 		WithTagID(ch.TagID()).
 		WithBatch(ch.Depth(), ch.BucketDepth(), ch.Immutable()).
 		WithStamp(st)
