@@ -63,7 +63,7 @@ func (g *Gateway) Put(ctx context.Context, ch swarm.Chunk) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return requestBuildErr(err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Swarm-Postage-Stamp", hex.EncodeToString(sb))
@@ -100,7 +100,7 @@ func putTarget(base string, ch swarm.Chunk) (string, []byte, error) {
 func (g *Gateway) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/chunks/%s", g.base, a), nil)
 	if err != nil {
-		return nil, err
+		return nil, requestBuildErr(err)
 	}
 	resp, err := g.hc.Do(req)
 	if err != nil {
@@ -128,6 +128,17 @@ func (g *Gateway) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error)
 		return nil, fmt.Errorf("%w: content does not match address %s", ErrUnavailable, a)
 	}
 	return ch, nil
+}
+
+// requestBuildErr reports a malformed request URL without leaking the base URL
+// (which may carry userinfo or a query). http.NewRequest wraps url.Parse errors
+// in *url.Error whose string embeds the URL, so unwrap to the bare cause.
+func requestBuildErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%w: build request: %w", ErrPermanent, ue.Err)
+	}
+	return fmt.Errorf("%w: build request", ErrPermanent)
 }
 
 // requestErr keeps context cancellation in its own class, never ErrUnavailable.

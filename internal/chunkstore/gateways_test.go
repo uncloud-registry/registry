@@ -289,13 +289,7 @@ func TestGatewaysMaxConcurrent(t *testing.T) {
 			_, _ = g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
 		}()
 	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("gets did not finish")
-	}
+	waitOrFatal(t, &wg, 5*time.Second)
 	if m := atomic.LoadInt32(&max); m != 2 {
 		t.Fatalf("max in flight = %d, want 2", m)
 	}
@@ -432,7 +426,7 @@ func TestGatewaysRace(t *testing.T) {
 			}
 		}(i)
 	}
-	wg.Wait()
+	waitOrFatal(t, &wg, 5*time.Second)
 }
 
 // hangingServer blocks every request until the test ends, so calls can only
@@ -453,7 +447,7 @@ func hangingServer(t *testing.T) (*httptest.Server, *int32) {
 func TestGatewaysRequestTimeoutPut(t *testing.T) {
 	srv, hits := hangingServer(t)
 	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
-		RequestTimeout: 30 * time.Millisecond, Backoff: time.Millisecond,
+		RequestTimeout: 100 * time.Millisecond, Backoff: time.Millisecond,
 	})
 	err := g.Put(context.Background(), newStampedChunk(t, "timeout"))
 	if !errors.Is(err, ErrUnavailable) {
@@ -480,7 +474,7 @@ func TestGatewaysRequestTimeoutGet(t *testing.T) {
 	g1.putDirect(t, ch)
 
 	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client()), g1.gw}, Config{
-		RequestTimeout: 30 * time.Millisecond,
+		RequestTimeout: 100 * time.Millisecond,
 	})
 	got, err := g.Get(context.Background(), ch.Address())
 	if err != nil {
@@ -491,6 +485,40 @@ func TestGatewaysRequestTimeoutGet(t *testing.T) {
 	}
 	if h := g.Health(); h[0].Fails != 1 {
 		t.Fatalf("timed-out gateway fails = %d, want 1", h[0].Fails)
+	}
+}
+
+// TestGatewaysStalledBodyTimeout: a 200 whose body stalls must be cut off by
+// the per-request timeout and counted as a gateway failure, not hang.
+func TestGatewaysStalledBodyTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte{0x01, 0x02, 0x03})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+		RequestTimeout: 100 * time.Millisecond,
+	})
+	begin := time.Now()
+	_, err := g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
+	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		t.Fatalf("stalled body took %v, want bounded by the request timeout", elapsed)
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if h := g.Health(); h[0].Fails != 1 {
+		t.Fatalf("stalled body not counted as a failure: %+v", h[0])
 	}
 }
 
@@ -685,18 +713,12 @@ func TestGatewaysSingleProbeAfterCooldown(t *testing.T) {
 	case <-arrived:
 	case <-time.After(5 * time.Second):
 		unblock()
-		wg.Wait()
+		waitOrFatal(t, &wg, 5*time.Second)
 		t.Fatal("no probe reached the cooling gateway")
 	}
 	unblock()
 
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("probe callers did not finish")
-	}
+	waitOrFatal(t, &wg, 5*time.Second)
 	if n := atomic.LoadInt32(&hits); n != primeHits+1 {
 		t.Fatalf("requests to cooling gateway = %d, want exactly 1 probe after %d", n-primeHits, primeHits)
 	}
@@ -849,29 +871,41 @@ func TestGatewaysGetPermanentFailover(t *testing.T) {
 	}
 }
 
-func TestGatewaysGlobalConcurrency(t *testing.T) {
-	var inFlight, peak int32
-	var releaseOnce sync.Once
-	release := make(chan struct{})
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := atomic.AddInt32(&inFlight, 1)
+// TestGatewaysPerGatewayConcurrency: the cap is per gateway, so three gateways
+// each capped at 2 can exceed 2 in flight overall while no single gateway
+// exceeds 2. Callers rotate across the gateways to exercise every cap.
+func TestGatewaysPerGatewayConcurrency(t *testing.T) {
+	type gauge struct{ inFlight, peak atomic.Int32 }
+	enter := func(x *gauge) {
+		n := x.inFlight.Add(1)
 		for {
-			m := atomic.LoadInt32(&peak)
-			if n <= m || atomic.CompareAndSwapInt32(&peak, m, n) {
-				break
+			m := x.peak.Load()
+			if n <= m || x.peak.CompareAndSwap(m, n) {
+				return
 			}
 		}
-		if n >= 2 {
-			releaseOnce.Do(func() { close(release) })
+	}
+	var overall gauge
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	server := func(s *gauge) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			enter(s)
+			enter(&overall)
+			if overall.inFlight.Load() > 2 {
+				releaseOnce.Do(func() { close(release) })
+			}
+			<-release
+			overall.inFlight.Add(-1)
+			s.inFlight.Add(-1)
+			w.WriteHeader(http.StatusNotFound)
 		}
-		<-release
-		atomic.AddInt32(&inFlight, -1)
-		w.WriteHeader(http.StatusNotFound)
-	})
+	}
 	var srvs []*httptest.Server
 	var gws []*Gateway
+	gauges := make([]gauge, 3)
 	for i := 0; i < 3; i++ {
-		srv := httptest.NewServer(handler)
+		srv := httptest.NewServer(server(&gauges[i]))
 		srvs = append(srvs, srv)
 		gws = append(gws, NewGateway(srv.URL, srv.Client()))
 	}
@@ -886,20 +920,130 @@ func TestGatewaysGlobalConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			_, _ = g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
-		}()
+			_, _, _ = g.attemptGet(context.Background(), i%3,
+				swarm.NewAddress(make([]byte, swarm.HashSize)))
+		}(i)
 	}
+	waitOrFatal(t, &wg, 5*time.Second)
+	if m := overall.peak.Load(); m <= 2 {
+		t.Fatalf("overall peak = %d, per-gateway caps should allow > 2", m)
+	}
+	for i := range gauges {
+		if m := gauges[i].peak.Load(); m > 2 {
+			t.Fatalf("gateway %d peak = %d, want <= 2", i, m)
+		}
+	}
+}
+
+// waitOrFatal runs wg.Wait in a goroutine and fails the test instead of hanging
+// forever if the goroutines never finish.
+func waitOrFatal(t *testing.T, wg *sync.WaitGroup, d time.Duration) {
+	t.Helper()
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("gets did not finish")
+	case <-time.After(d):
+		t.Fatal("wait timed out")
 	}
-	if m := atomic.LoadInt32(&peak); m != 2 {
-		t.Fatalf("peak across all gateways = %d, want 2", m)
+}
+
+// waitFor polls cond until it holds or the deadline elapses.
+func waitFor(t *testing.T, cond func() bool, d time.Duration) {
+	t.Helper()
+	deadline := time.After(d)
+	for !cond() {
+		select {
+		case <-deadline:
+			t.Fatal("condition not met in time")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// TestGatewaysProbeNotBurnedBySibling: a healthy first gateway answers, so a
+// half-open sibling must not have its cooldown renewed (probe not burned).
+func TestGatewaysProbeNotBurnedBySibling(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	cur := time.Now()
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{
+		FailAfter: 1, Cooldown: time.Hour, Attempts: 1, Backoff: time.Millisecond,
+	})
+	g.now = func() time.Time { return cur }
+	expired := cur.Add(-time.Minute)
+	g.mu.Lock()
+	g.health[1] = health{fails: 1, until: expired}
+	g.mu.Unlock()
+
+	if err := g.Put(context.Background(), newStampedChunk(t, "sibling")); err != nil {
+		t.Fatal(err)
+	}
+	if g0.hits.Load() != 1 || g1.hits.Load() != 0 {
+		t.Fatalf("hits g0=%d g1=%d, want 1/0", g0.hits.Load(), g1.hits.Load())
+	}
+	if h := g.Health(); !h[1].CoolingUntil.Equal(expired) {
+		t.Fatalf("sibling probe burned: until=%v, want %v", h[1].CoolingUntil, expired)
+	}
+}
+
+// TestGatewaysCancelledProbeNotBurned: a probe cancelled by the parent context
+// must not burn the half-open gateway; the next call probes it immediately.
+func TestGatewaysCancelledProbeNotBurned(t *testing.T) {
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	unblock := func() { closeOnce.Do(func() { close(release) }) }
+	var g0hits int32
+	g0srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&g0hits, 1)
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(func() { unblock(); g0srv.Close() })
+	g1 := newBee(t)
+
+	cur := time.Now()
+	g := NewGateways([]*Gateway{NewGateway(g0srv.URL, g0srv.Client()), g1.gw}, Config{
+		FailAfter: 1, Cooldown: time.Hour, Attempts: 1,
+		Backoff: time.Millisecond, RequestTimeout: time.Hour,
+	})
+	g.now = func() time.Time { return cur }
+	expired := cur.Add(-time.Minute)
+	g.mu.Lock()
+	g.health[0] = health{fails: 1, until: expired}
+	g.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- g.Put(ctx, newStampedChunk(t, "probe-cancel")) }()
+	waitFor(t, func() bool { return atomic.LoadInt32(&g0hits) == 1 }, 5*time.Second)
+	cancel()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled probe did not return")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if h := g.Health(); h[0].CoolingUntil.After(cur) {
+		t.Fatalf("probe burned after cancel: until=%v, want <= %v", h[0].CoolingUntil, cur)
+	}
+
+	// The gateway is still half-open: the next call must probe it again.
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- g.Put(context.Background(), newStampedChunk(t, "probe-again")) }()
+	waitFor(t, func() bool { return atomic.LoadInt32(&g0hits) == 2 }, 5*time.Second)
+	unblock()
+	select {
+	case err = <-doneCh:
+		if err != nil {
+			t.Fatalf("second probe: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second probe did not finish")
 	}
 }
 

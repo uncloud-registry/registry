@@ -74,12 +74,16 @@ type GatewayHealth struct {
 	CoolingUntil time.Time
 }
 
+// errProbeBusy means the half-open probe for a gateway was already claimed by
+// another caller; the attempt made no request and must not burn the probe.
+var errProbeBusy = errors.New("half-open probe already in flight")
+
 // Gateways is an ordered list of HTTP gateways with failover, health and a
-// global concurrency cap. An empty list fails every call.
+// per-gateway concurrency cap. An empty list fails every call.
 type Gateways struct {
 	gws    []*Gateway
 	cfg    Config
-	sem    chan struct{}
+	sems   []chan struct{}
 	mu     sync.Mutex
 	health []health
 	now    func() time.Time
@@ -89,10 +93,14 @@ type Gateways struct {
 func NewGateways(gws []*Gateway, cfg Config) *Gateways {
 	cfg = withDefaults(cfg)
 	gws = slices.Clone(gws)
+	sems := make([]chan struct{}, len(gws))
+	for i := range sems {
+		sems[i] = make(chan struct{}, cfg.MaxConcurrent)
+	}
 	return &Gateways{
 		gws:    gws,
 		cfg:    cfg,
-		sem:    make(chan struct{}, cfg.MaxConcurrent),
+		sems:   sems,
 		health: make([]health, len(gws)),
 		now:    time.Now,
 	}
@@ -109,7 +117,10 @@ func (g *Gateways) Put(ctx context.Context, ch swarm.Chunk) error {
 			return err
 		}
 		i := order[attempt%len(order)]
-		err := g.attemptPut(ctx, i, ch)
+		err, _ := g.attemptPut(ctx, i, ch)
+		if errors.Is(err, errProbeBusy) {
+			continue
+		}
 		if err == nil {
 			g.succeed(i)
 			return nil
@@ -131,6 +142,9 @@ func (g *Gateways) Put(ctx context.Context, ch swarm.Chunk) error {
 			}
 		}
 	}
+	if len(errs) == 0 {
+		return fmt.Errorf("%w: no gateway probe available", ErrUnavailable)
+	}
 	if len(errs) > 5 {
 		errs = errs[len(errs)-5:]
 	}
@@ -144,11 +158,15 @@ func (g *Gateways) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error
 	var sawFailure, sawOther bool
 	notFound, tried := 0, 0
 	var outcomes []string
-	for _, i := range g.tryOrder() {
+	order := g.tryOrder()
+	for _, i := range order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ch, err := g.attemptGet(ctx, i, a)
+		ch, err, _ := g.attemptGet(ctx, i, a)
+		if errors.Is(err, errProbeBusy) {
+			continue
+		}
 		tried++
 		if err == nil {
 			g.succeed(i)
@@ -188,8 +206,11 @@ func (g *Gateways) Health() []GatewayHealth {
 	return out
 }
 
-// tryOrder lists gateway indexes: eligible ones in order, or every gateway
-// (still in order) when all are cooling down, so a call always makes a request.
+// tryOrder lists gateway indexes read-only: eligible ones (healthy, or cooldown
+// expired) in order; when every gateway is cooling it returns them all in order
+// so a call still makes a request (spec rule). Because the probe is claimed at
+// attempt time, single-probe is guaranteed only while an eligible alternative
+// exists.
 func (g *Gateways) tryOrder() []int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -197,15 +218,9 @@ func (g *Gateways) tryOrder() []int {
 	order := make([]int, 0, len(g.gws))
 	var cooling []int
 	for i := range g.gws {
-		h := &g.health[i]
-		if h.until.After(now) {
+		if g.health[i].until.After(now) {
 			cooling = append(cooling, i)
 			continue
-		}
-		if h.fails >= g.cfg.FailAfter {
-			// Cooldown elapsed: the first caller claims the single probe,
-			// everyone else keeps seeing the gateway as cooling.
-			h.until = now.Add(g.cfg.Cooldown)
 		}
 		order = append(order, i)
 	}
@@ -213,6 +228,44 @@ func (g *Gateways) tryOrder() []int {
 		return cooling
 	}
 	return order
+}
+
+// claim takes the single half-open probe for gateway i at attempt time. It
+// returns a restore func that puts back the previous (expired) until value, so
+// a request that ends without a health verdict does not burn the probe. proceed
+// is false only when another caller already holds the probe and an eligible
+// alternative exists; then the caller skips this gateway. When every gateway is
+// cooling the request is sent regardless (spec rule).
+func (g *Gateways) claim(i int) (restore func(), proceed bool) {
+	noop := func() {}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := &g.health[i]
+	if h.fails < g.cfg.FailAfter {
+		return noop, true
+	}
+	now := g.now()
+	if h.until.After(now) {
+		return noop, !g.eligibleAlternative(i, now)
+	}
+	prev := h.until
+	h.until = now.Add(g.cfg.Cooldown)
+	return func() {
+		g.mu.Lock()
+		g.health[i].until = prev
+		g.mu.Unlock()
+	}, true
+}
+
+// eligibleAlternative reports whether some gateway other than i is healthy or
+// has an expired cooldown. Caller holds the lock.
+func (g *Gateways) eligibleAlternative(i int, now time.Time) bool {
+	for j := range g.gws {
+		if j != i && !g.health[j].until.After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gateways) succeed(i int) {
@@ -231,27 +284,51 @@ func (g *Gateways) fail(i int) {
 	g.mu.Unlock()
 }
 
-func (g *Gateways) attemptPut(ctx context.Context, i int, ch swarm.Chunk) error {
-	release, err := g.guard(ctx)
+func (g *Gateways) attemptPut(ctx context.Context, i int, ch swarm.Chunk) (err error, verdict bool) {
+	release, err := g.guard(ctx, i)
 	if err != nil {
-		return err
+		return err, false
 	}
 	defer release()
+	restore, proceed := g.claim(i)
+	if !proceed {
+		return errProbeBusy, false
+	}
+	defer func() {
+		if !verdict {
+			restore()
+		}
+	}()
 	rctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
 	defer cancel()
-	return g.timeoutErr(ctx, rctx, g.gws[i].Put(rctx, ch))
+	err = g.timeoutErr(ctx, rctx, g.gws[i].Put(rctx, ch))
+	// succeed() and fail() are the health verdicts; only those skip restore.
+	verdict = err == nil || errors.Is(err, ErrUnavailable)
+	return err, verdict
 }
 
-func (g *Gateways) attemptGet(ctx context.Context, i int, a swarm.Address) (swarm.Chunk, error) {
-	release, err := g.guard(ctx)
+func (g *Gateways) attemptGet(ctx context.Context, i int, a swarm.Address) (ch swarm.Chunk, err error, verdict bool) {
+	release, err := g.guard(ctx, i)
 	if err != nil {
-		return nil, err
+		return nil, err, false
 	}
 	defer release()
+	restore, proceed := g.claim(i)
+	if !proceed {
+		return nil, errProbeBusy, false
+	}
+	defer func() {
+		if !verdict {
+			restore()
+		}
+	}()
 	rctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
 	defer cancel()
-	ch, err := g.gws[i].Get(rctx, a)
-	return ch, g.timeoutErr(ctx, rctx, err)
+	ch, err = g.gws[i].Get(rctx, a)
+	err = g.timeoutErr(ctx, rctx, err)
+	verdict = err == nil || errors.Is(err, ErrUnavailable) ||
+		errors.Is(err, ErrPermanent) || errors.Is(err, storage.ErrNotFound)
+	return ch, err, verdict
 }
 
 // timeoutErr maps a per-request deadline onto ErrUnavailable when the caller's
@@ -266,19 +343,17 @@ func (g *Gateways) timeoutErr(ctx, rctx context.Context, err error) error {
 	return err
 }
 
-// guard holds one concurrency slot for the duration of a single gateway
-// request and returns a release func; callers defer it so a panicking
-// transport cannot leak the slot. It is released before any backoff sleep.
-func (g *Gateways) guard(ctx context.Context) (func(), error) {
+// guard holds one concurrency slot on gateway i for the duration of a single
+// request and returns a release func; callers defer it so a panicking transport
+// cannot leak the slot. It is released before any backoff sleep.
+func (g *Gateways) guard(ctx context.Context, i int) (func(), error) {
 	select {
-	case g.sem <- struct{}{}:
-		return g.release, nil
+	case g.sems[i] <- struct{}{}:
+		return func() { <-g.sems[i] }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
-
-func (g *Gateways) release() { <-g.sem }
 
 // sanitizeURL drops userinfo, query and fragment so diagnostics never leak
 // credentials; an unparseable URL becomes a placeholder.

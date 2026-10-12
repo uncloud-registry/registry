@@ -66,7 +66,7 @@ Config: ordered list of base URLs (`CHUNKSTORE_GATEWAYS`, comma separated).
   returning not found.
 - Health: a gateway is marked unhealthy after N consecutive failures and probed again after a
   cooldown. Defaults are config values.
-- Concurrency cap across the whole gateway list (config) and a per-request timeout, so large joins don't flood a
+- Concurrency cap per gateway (config) and a per-request timeout, so large joins don't flood a
   shared gateway. Bounded retries with backoff.
 
 ## Failure semantics

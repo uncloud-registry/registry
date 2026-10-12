@@ -653,6 +653,29 @@ func TestBeeContractSOCBytesToChunksDifferentAddress(t *testing.T) {
 	}
 }
 
+// TestGatewayRequestBuildErrorRedactsURL: a malformed base URL must yield a
+// request-build error that never embeds the base (userinfo or query).
+func TestGatewayRequestBuildErrorRedactsURL(t *testing.T) {
+	g := NewGateway("http://user:secret@exa mple.com/p?key=abc", nil)
+	err := g.Put(context.Background(), newStampedChunk(t, "redact-build"))
+	if err == nil {
+		t.Fatal("expected a request-build error")
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("want ErrPermanent, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "abc") {
+		t.Fatalf("put build error leaks URL secrets: %v", err)
+	}
+	_, gerr := g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
+	if !errors.Is(gerr, ErrPermanent) {
+		t.Fatalf("get: want ErrPermanent build error, got %v", gerr)
+	}
+	if strings.Contains(gerr.Error(), "secret") || strings.Contains(gerr.Error(), "abc") {
+		t.Fatalf("get build error leaks URL secrets: %v", gerr)
+	}
+}
+
 func TestGatewayPutInvalidChunkNoRequest(t *testing.T) {
 	var calls int32
 	_, g := testServer(t, func(w http.ResponseWriter, r *http.Request) {
