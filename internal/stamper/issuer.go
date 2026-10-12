@@ -19,7 +19,12 @@ var (
 	ErrBatchExpired = errors.New("stamper: batch expired")
 	ErrTooManyItems = errors.New("stamper: too many items")
 	ErrIDConflict   = errors.New("stamper: id already reserved with a different address")
-	ErrBusyTimeout  = errors.New("stamper: write lock wait timed out")
+	// ErrBusyTimeout is returned after a busy/locked attempt when the soft
+	// MaxWait budget is already spent at the between-attempts check. MaxWait is
+	// soft (see Options.MaxWait), so it does not bound a single blocked BEGIN;
+	// the call may return later than MaxWait by up to one connection
+	// busy_timeout plus one backoff.
+	ErrBusyTimeout = errors.New("stamper: write lock wait timed out")
 )
 
 // Item is one reservation request: the bucket comes from Addr, the dedupe key
@@ -41,8 +46,13 @@ type Reservation struct {
 type Options struct {
 	Now       func() time.Time
 	IdleEvict time.Duration
-	// MaxWait bounds the total wall-clock time Reserve spends acquiring the
-	// SQLite write lock across all attempts; exceeding it returns ErrBusyTimeout.
+	// MaxWait is a SOFT retry budget, checked only between attempts, not a hard
+	// wall-clock bound. A single BEGIN IMMEDIATE may block for the connection's
+	// busy_timeout before the loop can check MaxWait, and modernc does not
+	// interrupt that wait on ctx cancellation, so the worst-case wait is about
+	// MaxWait plus one connection busy_timeout plus one backoff. A context
+	// deadline is likewise honoured only between attempts and after a blocked
+	// BEGIN (or commit) returns. Spending the budget returns ErrBusyTimeout.
 	MaxWait time.Duration
 	// WriteGate, when non-nil, is held for the whole transaction attempt loop so
 	// callers (e.g. the HTTP wiring) can serialise this writer with other
@@ -100,6 +110,15 @@ type Service struct {
 	// reserveHook is TEST-ONLY: it runs at the start of the transaction closure.
 	// Production never sets it.
 	reserveHook func()
+	// foldHook is TEST-ONLY: it runs at the start of the post-commit fold, after
+	// COMMIT has made the rows durable, so a test can panic there. Production
+	// never sets it.
+	foldHook func()
+	// commitExec is TEST-ONLY: when set it replaces the real COMMIT ExecContext,
+	// so a test can exercise tx.go's commit-error branch directly (a busy error
+	// returns without committing, then the retry may delegate to the real
+	// commit). Production never sets it.
+	commitExec func(ctx context.Context, c *sql.Conn) error
 }
 
 // NewService builds a reservation Service. Idle batches are evicted lazily by a
@@ -181,7 +200,12 @@ func (s *Service) Reserve(ctx context.Context, batchID [32]byte, items []Item) (
 			return nil, err
 		}
 		out = res
-		return fold, nil
+		return func() {
+			if s.foldHook != nil {
+				s.foldHook()
+			}
+			fold()
+		}, nil
 	})
 	if err != nil {
 		// Any failure (including an ambiguous commit) drops the cached state;

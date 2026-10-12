@@ -917,31 +917,46 @@ func TestReserveExactAddrReuse(t *testing.T) {
 }
 
 // FIX2: expiry is evaluated with a clock sampled inside the transaction attempt,
-// not one taken before the idle sweep and the batch-mutex wait.
+// not one taken before the idle sweep and the batch-mutex wait. Synchronisation
+// is explicit rather than a sleep: the test advances the clock only after the
+// goroutine under test has made its FIRST clock sample. On the OLD code (a
+// single sample at the top of Reserve, before the mutex wait) that first sample
+// is the pre-advance time, so the reserve wrongly SUCCEEDS; on the fixed code
+// the in-attempt sample sees the advanced time and the call returns
+// ErrBatchExpired.
 func TestReserveExpirySampledInAttempt(t *testing.T) {
 	db := newIssuerTestDB(t)
 	batchID := i32(202)
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	expires := base.Add(time.Minute)
 	insertBatchRow(t, db, batchID, 20, &expires)
-	ctx := context.Background()
 
 	var mu sync.Mutex
 	clk := base
+	firstSample := make(chan struct{})
+	var once sync.Once
 	svc := NewService(db, Options{Now: func() time.Time {
+		once.Do(func() { close(firstSample) })
 		mu.Lock()
 		defer mu.Unlock()
 		return clk
 	}})
 
-	// Hold the batch mutex so Reserve blocks after its outer clock sample.
+	// Hold the batch mutex so Reserve blocks after its first (outer) clock
+	// sample; release it only once that sample is known to have happened.
 	st := svc.acquire(batchID, base)
 	done := make(chan error, 1)
 	go func() {
-		_, err := svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))})
+		_, err := svc.Reserve(context.Background(), batchID, []Item{cac(addr(0, 1))})
 		done <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+
+	select {
+	case <-firstSample:
+	case <-time.After(5 * time.Second):
+		st.mu.Unlock()
+		t.Fatal("Reserve never sampled the clock")
+	}
 	mu.Lock()
 	clk = base.Add(2 * time.Minute) // now past expires_at
 	mu.Unlock()
@@ -960,22 +975,22 @@ func TestReserveExpirySampledInAttempt(t *testing.T) {
 	batchID2 := i32(203)
 	insertBatchRow(t, db, batchID2, 20, &expires)
 	svc2 := NewService(db, Options{Now: func() time.Time { return base }})
-	if _, err := svc2.Reserve(ctx, batchID2, []Item{cac(addr(0, 1))}); err != nil {
+	if _, err := svc2.Reserve(context.Background(), batchID2, []Item{cac(addr(0, 1))}); err != nil {
 		t.Fatalf("unexpired batch rejected: %v", err)
 	}
 }
 
-// FIX3 (panics): after BEGIN IMMEDIATE, a panic in the test hook must roll the
-// transaction back and close the connection before propagating, leaving no
-// stuck write lock and no leaked pool connection.
+// FIX3 (panics): a panic anywhere in the attempt (test hook, reserve closure,
+// after-commit hook or the post-commit fold) must roll the transaction back /
+// release the connection before the ORIGINAL value propagates, leaving no stuck
+// write lock and no leaked pool connection. A panic AFTER COMMIT must still
+// leave its rows durable.
 func TestReservePanicCleanup(t *testing.T) {
 	db, dsn := newIssuerTestDBAt(t)
-	batchID := i32(204)
-	insertBatchRow(t, db, batchID, 20, nil)
 	ctx := context.Background()
 	svc := NewService(db, Options{})
 
-	panicOnce := func(name string, arm func()) {
+	checkPanic := func(name string, want any, arm func()) {
 		t.Helper()
 		got := make(chan any, 1)
 		go func() {
@@ -988,21 +1003,84 @@ func TestReservePanicCleanup(t *testing.T) {
 		}()
 		select {
 		case r := <-got:
-			if r == nil {
-				t.Fatalf("%s: expected the panic to propagate", name)
+			if r != want {
+				t.Fatalf("%s: recovered %v (%T), want the original value %v", name, r, r, want)
 			}
 		case <-time.After(20 * time.Second):
 			t.Fatalf("%s: Reserve hung after panic", name)
 		}
 	}
 
-	svc.commitHook = func(*sql.Conn) error { panic("boom-hook") }
-	panicOnce("hook", func() { _, _ = svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))}) })
+	// (1) panic before COMMIT: nothing durable, cache reset.
+	batchHook := i32(204)
+	insertBatchRow(t, db, batchHook, 20, nil)
+	sentinelHook := errors.New("boom-hook")
+	svc.commitHook = func(*sql.Conn) error { panic(sentinelHook) }
+	checkPanic("commit-hook", sentinelHook, func() { _, _ = svc.Reserve(ctx, batchHook, []Item{cac(addr(0, 1))}) })
 	svc.commitHook = nil
+	if n := countRows(t, db, batchHook); n != 0 {
+		t.Fatalf("commit-hook panic left %d rows durable", n)
+	}
+	if hasState(svc, batchHook) {
+		t.Fatal("commit-hook panic did not reset cached state")
+	}
 
+	// (2) panic in the reserve closure: nothing durable, cache reset.
+	batchFn := i32(205)
+	insertBatchRow(t, db, batchFn, 20, nil)
 	svc.reserveHook = func() { panic("boom-fn") }
-	panicOnce("reserve-closure", func() { _, _ = svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))}) })
+	checkPanic("reserve-closure", "boom-fn", func() { _, _ = svc.Reserve(ctx, batchFn, []Item{cac(addr(0, 1))}) })
 	svc.reserveHook = nil
+	if n := countRows(t, db, batchFn); n != 0 {
+		t.Fatalf("reserve-closure panic left %d rows durable", n)
+	}
+	if hasState(svc, batchFn) {
+		t.Fatal("reserve-closure panic did not reset cached state")
+	}
+
+	// (3) panic in the after-COMMIT hook: the commit is already durable, but the
+	// panic must still reset the cache and release the connection.
+	batchAfter := i32(206)
+	insertBatchRow(t, db, batchAfter, 20, nil)
+	sentinelAfter := errors.New("boom-after-commit")
+	svc.afterCommitHook = func(*sql.Conn) error { panic(sentinelAfter) }
+	checkPanic("after-commit", sentinelAfter, func() { _, _ = svc.Reserve(ctx, batchAfter, []Item{cac(addr(0, 1))}) })
+	svc.afterCommitHook = nil
+	if n := countRows(t, db, batchAfter); n != 1 {
+		t.Fatalf("after-commit panic made %d rows durable, want 1", n)
+	}
+	if hasState(svc, batchAfter) {
+		t.Fatal("after-commit panic did not reset cached state")
+	}
+	reAfter, err := svc.Reserve(ctx, batchAfter, []Item{cac(addr(0, 1))})
+	if err != nil {
+		t.Fatalf("reserve after after-commit panic: %v", err)
+	}
+	if !reAfter[0].Reused || reAfter[0].Bucket != 0 || reAfter[0].Index != 0 {
+		t.Fatalf("after-commit reuse: %+v", reAfter[0])
+	}
+
+	// (4) panic in the post-COMMIT fold: rows are durable but the in-memory fold
+	// never completed; the cache must be reset and the same IDs reused.
+	batchFold := i32(207)
+	insertBatchRow(t, db, batchFold, 20, nil)
+	sentinelFold := errors.New("boom-fold")
+	svc.foldHook = func() { panic(sentinelFold) }
+	checkPanic("post-commit-fold", sentinelFold, func() { _, _ = svc.Reserve(ctx, batchFold, []Item{cac(addr(0, 2))}) })
+	svc.foldHook = nil
+	if n := countRows(t, db, batchFold); n != 1 {
+		t.Fatalf("fold panic made %d rows durable, want 1", n)
+	}
+	if hasState(svc, batchFold) {
+		t.Fatal("fold panic did not reset cached state")
+	}
+	reFold, err := svc.Reserve(ctx, batchFold, []Item{cac(addr(0, 2))})
+	if err != nil {
+		t.Fatalf("reserve after fold panic: %v", err)
+	}
+	if !reFold[0].Reused || reFold[0].Bucket != 0 || reFold[0].Index != 0 {
+		t.Fatalf("fold-panic reuse: %+v", reFold[0])
+	}
 
 	// No stuck write lock: a second connection's BEGIN IMMEDIATE is not busy.
 	hdb := openRawDB(t, dsn)
@@ -1022,7 +1100,9 @@ func TestReservePanicCleanup(t *testing.T) {
 	})
 
 	// Prime one physical connection, then hammer panics: the pool must not grow.
-	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(9, 1))}); err != nil {
+	batchPrime := i32(208)
+	insertBatchRow(t, db, batchPrime, 20, nil)
+	if _, err := svc.Reserve(ctx, batchPrime, []Item{cac(addr(9, 1))}); err != nil {
 		t.Fatalf("priming reserve: %v", err)
 	}
 	primed := db.Stats().OpenConnections
@@ -1030,14 +1110,14 @@ func TestReservePanicCleanup(t *testing.T) {
 		func() {
 			defer func() { _ = recover() }()
 			svc.commitHook = func(*sql.Conn) error { panic("boom") }
-			_, _ = svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))})
+			_, _ = svc.Reserve(ctx, batchPrime, []Item{cac(addr(0, 1))})
 		}()
 	}
 	svc.commitHook = nil
 	if got := db.Stats().OpenConnections; got > primed {
 		t.Fatalf("pool connections grew across panics: %d -> %d", primed, got)
 	}
-	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))}); err != nil {
+	if _, err := svc.Reserve(ctx, batchPrime, []Item{cac(addr(1, 1))}); err != nil {
 		t.Fatalf("Reserve after panics: %v", err)
 	}
 }
@@ -1096,9 +1176,12 @@ func TestReserveAmbiguousCommitDurable(t *testing.T) {
 	}
 }
 
-// FIX4 (busy commit branch): a busy-classified error from the commit branch
-// retries the whole closure with a rebuilt overlay and lands on exactly the
-// indexes a clean run gives.
+// FIX4 (busy commit branch): a busy error from the REAL commit branch cannot be
+// injected through commitHook, which runs BEFORE the COMMIT. It comes from the
+// commitExec seam, which stands in for the COMMIT ExecContext. A busy COMMIT
+// leaves the transaction uncommitted, so the whole closure must rerun on a
+// fresh connection with a rebuilt overlay; the aborted attempt's deferred
+// rollback discards it, and the final indexes equal a clean run.
 func TestReserveCommitBranchBusyRetries(t *testing.T) {
 	db := newIssuerTestDB(t)
 	batchA := i32(206)
@@ -1119,15 +1202,46 @@ func TestReserveCommitBranchBusyRetries(t *testing.T) {
 	}
 
 	svc := NewService(db, Options{})
-	var once sync.Once
-	svc.commitHook = func(*sql.Conn) error {
-		var err error
-		once.Do(func() { err = errors.New("database is locked") })
+	var mu sync.Mutex
+	var commitAttempts, closures int
+	var conns []*sql.Conn
+	svc.reserveHook = func() {
+		mu.Lock()
+		closures++
+		mu.Unlock()
+	}
+	svc.commitExec = func(_ context.Context, conn *sql.Conn) error {
+		mu.Lock()
+		commitAttempts++
+		n := commitAttempts
+		conns = append(conns, conn)
+		mu.Unlock()
+		if n == 1 {
+			// Classify as busy and return WITHOUT committing.
+			return errors.New("database is locked")
+		}
+		// Delegate to the real commit on the retry.
+		_, err := conn.ExecContext(context.Background(), `commit`)
 		return err
 	}
+
 	res, err := svc.Reserve(ctx, batchA, items)
 	if err != nil {
 		t.Fatalf("busy commit retry: %v", err)
+	}
+	if closures != 2 {
+		t.Fatalf("closure ran %d times, want 2 (whole attempt retried)", closures)
+	}
+	if len(conns) != 2 {
+		t.Fatalf("commit reached %d times, want 2", len(conns))
+	}
+	if conns[0] == conns[1] {
+		t.Fatal("retry reused the connection from the aborted attempt")
+	}
+	// The aborted attempt was rolled back (its deferred cleanup ran), so the
+	// store holds exactly the clean run's rows, with the clean run's indexes.
+	if n := countRows(t, db, batchA); n != 3 {
+		t.Fatalf("busy commit retry rows = %d, want 3 (aborted attempt discarded)", n)
 	}
 	for i := range items {
 		if res[i].Reused {
@@ -1137,8 +1251,41 @@ func TestReserveCommitBranchBusyRetries(t *testing.T) {
 			t.Fatalf("item %d busy retry %+v != clean %+v", i, res[i], cleanRes[i])
 		}
 	}
-	if n := countRows(t, db, batchA); n != 3 {
-		t.Fatalf("busy retry rows = %d, want 3", n)
+
+	// A non-busy commit error is terminal: it surfaces as *commitError, resets
+	// the cache, and leaves nothing durable because the deferred cleanup rolled
+	// the transaction back. The next Reserve gives the clean-run indexes.
+	batchC := i32(209)
+	insertBatchRow(t, db, batchC, 20, nil)
+	batchCleanC := i32(210)
+	insertBatchRow(t, db, batchCleanC, 20, nil)
+	cleanC := NewService(db, Options{})
+	cleanCRes, err := cleanC.Reserve(ctx, batchCleanC, items)
+	if err != nil {
+		t.Fatalf("clean run C: %v", err)
+	}
+
+	svc2 := NewService(db, Options{})
+	svc2.commitExec = func(context.Context, *sql.Conn) error { return errors.New("commit exploded") }
+	_, err = svc2.Reserve(ctx, batchC, items)
+	var ce *commitError
+	if !errors.As(err, &ce) {
+		t.Fatalf("got %v (%T), want *commitError", err, err)
+	}
+	if n := countRows(t, db, batchC); n != 0 {
+		t.Fatalf("non-busy commit error left %d rows durable", n)
+	}
+	if hasState(svc2, batchC) {
+		t.Fatal("non-busy commit error did not reset the cache")
+	}
+	again, err := NewService(db, Options{}).Reserve(ctx, batchC, items)
+	if err != nil {
+		t.Fatalf("reserve after a hard commit error: %v", err)
+	}
+	for i := range items {
+		if again[i].Bucket != cleanCRes[i].Bucket || again[i].Index != cleanCRes[i].Index || again[i].Seq != cleanCRes[i].Seq {
+			t.Fatalf("item %d after hard commit error %+v != clean %+v", i, again[i], cleanCRes[i])
+		}
 	}
 }
 
@@ -1170,6 +1317,48 @@ func TestReserveBusyTimeout(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("ErrBusyTimeout took %v, over the 5s sanity bound", elapsed)
+	}
+}
+
+// FIX5 (soft MaxWait): this test DOCUMENTS the soft bound. MaxWait is only a
+// between-attempts retry budget: with the production busy_timeout(5000) and an
+// external write lock held ~1.5s, a single BEGIN IMMEDIATE blocks inside the
+// driver until the lock is released, so the call may return SUCCESS after ~1.5s
+// even though MaxWait is 300ms. Either ErrBusyTimeout or success is therefore
+// consistent; the elapsed time stays well below MaxWait + one busy_timeout +
+// one backoff (about 6.3s).
+func TestReserveMaxWaitIsSoft(t *testing.T) {
+	db, dsn := openIssuerTestDB(t, 5000)
+	batchID := i32(210)
+	insertBatchRow(t, db, batchID, 20, nil)
+	svc := NewService(db, Options{MaxWait: 300 * time.Millisecond})
+
+	holderDB := openRawDB(t, dsn)
+	defer holderDB.Close()
+	hconn, err := holderDB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hconn.Close()
+	if _, err := hconn.ExecContext(context.Background(), `begin immediate`); err != nil {
+		t.Fatal(err)
+	}
+	release := time.AfterFunc(1500*time.Millisecond, func() {
+		_, _ = hconn.ExecContext(context.Background(), `rollback`)
+		_ = hconn.Close()
+	})
+	defer release.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))})
+	elapsed := time.Since(start)
+	if err != nil && !errors.Is(err, ErrBusyTimeout) {
+		t.Fatalf("got %v, want ErrBusyTimeout or success (soft MaxWait)", err)
+	}
+	if bound := 300*time.Millisecond + 5*time.Second + time.Second; elapsed >= bound {
+		t.Fatalf("elapsed %v exceeded the soft bound %v", elapsed, bound)
 	}
 }
 
@@ -1211,40 +1400,50 @@ func TestReserveFailedBeginReusesSingleConn(t *testing.T) {
 	}
 }
 
-// FIX5 (WriteGate): two Services sharing one gate never run a transaction
-// concurrently, and a panic releases the gate.
+// FIX5 (WriteGate): Services sharing one gate never run a transaction
+// concurrently, and a panic releases the gate. The overlap detector is
+// deterministic: each transaction enters a rendezvous and waits up to 200ms for
+// a second transaction to be in flight. With the gate the count never exceeds
+// 1; without it at least two transactions must be observed in flight at once.
 func TestReserveWriteGate(t *testing.T) {
 	t.Run("serializes", func(t *testing.T) {
-		db := newIssuerTestDB(t)
-		batchA := i32(210)
-		batchB := i32(211)
-		insertBatchRow(t, db, batchA, 20, nil)
-		insertBatchRow(t, db, batchB, 20, nil)
+		const N = 4
 		ctx := context.Background()
-
 		var gate sync.Mutex
-		var inside, overlap int32
-		hook := func() {
-			if atomic.AddInt32(&inside, 1) > 1 {
-				atomic.StoreInt32(&overlap, 1)
+		var inFlight, maxInFlight int32
+		enter := func() {
+			n := atomic.AddInt32(&inFlight, 1)
+			for {
+				old := atomic.LoadInt32(&maxInFlight)
+				if n <= old || atomic.CompareAndSwapInt32(&maxInFlight, old, n) {
+					break
+				}
 			}
-			time.Sleep(5 * time.Millisecond)
-			atomic.AddInt32(&inside, -1)
+			deadline := time.Now().Add(200 * time.Millisecond)
+			for atomic.LoadInt32(&inFlight) < 2 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			atomic.AddInt32(&inFlight, -1)
 		}
-		svcA := NewService(db, Options{WriteGate: &gate})
-		svcB := NewService(db, Options{WriteGate: &gate})
-		svcA.reserveHook = hook
-		svcB.reserveHook = hook
 
 		var wg sync.WaitGroup
-		for i := 0; i < 20; i++ {
-			wg.Add(2)
-			go func() { defer wg.Done(); _, _ = svcA.Reserve(ctx, batchA, []Item{cac(addr(0, 1))}) }()
-			go func() { defer wg.Done(); _, _ = svcB.Reserve(ctx, batchB, []Item{cac(addr(0, 1))}) }()
+		for i := 0; i < N; i++ {
+			// One DB per service so SQLite's own writer lock cannot mask a
+			// missing gate; the shared gate must be the only serialiser.
+			db := newIssuerTestDB(t)
+			batchID := i32(210 + i)
+			insertBatchRow(t, db, batchID, 20, nil)
+			svc := NewService(db, Options{WriteGate: &gate})
+			svc.reserveHook = enter
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = svc.Reserve(ctx, batchID, []Item{cac(addr(0, 1))})
+			}()
 		}
 		wg.Wait()
-		if atomic.LoadInt32(&overlap) != 0 {
-			t.Fatal("two Services sharing one gate ran transactions concurrently")
+		if got := atomic.LoadInt32(&maxInFlight); got > 1 {
+			t.Fatalf("WriteGate did not serialise writers: max in-flight = %d, want 1", got)
 		}
 	})
 

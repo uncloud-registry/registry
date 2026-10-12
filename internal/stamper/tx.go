@@ -122,7 +122,7 @@ func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c
 		}
 	}
 
-	if _, commitErr := conn.ExecContext(ctx, `commit`); commitErr != nil {
+	if commitErr := s.execCommit(ctx, conn); commitErr != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return false, &commitError{cerr}
 		}
@@ -149,12 +149,29 @@ func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c
 	return false, nil
 }
 
+// execCommit runs the real COMMIT, unless a test installed commitExec to stand
+// in for it and exercise the commit-error branch directly.
+func (s *Service) execCommit(ctx context.Context, conn *sql.Conn) error {
+	if s.commitExec != nil {
+		return s.commitExec(ctx, conn)
+	}
+	_, err := conn.ExecContext(ctx, `commit`)
+	return err
+}
+
 // writeTx runs fn in a SQLite write transaction on ONE pinned connection. The
 // transaction opens with BEGIN IMMEDIATE so the write lock is taken up front.
 // fn returns a callback run ONLY after COMMIT succeeds, which is where the
 // caller folds its overlay into in-memory state. Busy/locked conflicts retry
-// the COMPLETE transaction on a fresh connection with a bounded, jittered
-// backoff honouring ctx and a total wall-clock MaxWait bound.
+// the COMPLETE transaction on a fresh connection with a jittered backoff
+// honouring ctx.
+//
+// MaxWait is only a SOFT retry budget checked between attempts. The loop cannot
+// preempt a BEGIN IMMEDIATE (or COMMIT) that is blocked inside the driver's
+// busy_timeout wait, and modernc does not interrupt that wait on ctx cancel. So
+// the worst-case call duration is about MaxWait plus one connection
+// busy_timeout plus one backoff, and a context deadline is honoured only
+// between attempts and after a blocked BEGIN/COMMIT returns.
 //
 // Shared SQLite writers can still starve each other; the HTTP wiring task adds
 // a shared write gate (Options.WriteGate) rather than an arbiter here.
