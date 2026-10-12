@@ -94,10 +94,17 @@ A snapshot is only the ordered list of `addr` values the issuer has reserved, 32
 reservation order. No counters, no manifest, and no `id` values. Both counters and indexes are
 derived from it.
 
-- **Entries are `addr` only.** The `(batch_id, id_addr)` dedupe key is not in the snapshot; on
-  replay the key is set to `addr`. Accepted consequence: after a restore, a re-stamp of a SOC
-  identity that was reserved before the restore takes a FRESH slot (wasted, never unsafe), because
-  its pre-restore `id` is not in the list. CAC re-stamps still hit, since there `id == addr`.
+- **Entries are `addr` only.** The `(batch_id, id_addr)` dedupe key is not in the snapshot, so
+  replay must synthesize it without ever recording a SOC's real identity address. Two revisions of
+  one SOC share an `addr` but have distinct `id_addr`; setting the key to `addr` for both would
+  violate `UNIQUE(batch_id, id_addr)`. Decision: on restore, the FIRST row replayed for a given
+  `addr` gets `id_addr = addr` (so CAC re-stamps still hit); every LATER row for the same `addr`
+  gets a deterministic surrogate `id_addr = SHA-256("uss-restore-v1" || batch_id || be64(seq))`
+  (32 bytes). The surrogate depends only on the batch and the restored row's `seq`, so a second
+  restore reproduces it exactly. Accepted consequence, stated plainly: after a restore, a re-stamp
+  of a SOC revision takes a FRESH slot (wasted, never unsafe), because its real identity address is
+  not recorded; only the first-seen revision of an address, and every CAC (where `id == addr`),
+  still hits.
 
 - **Why the list is enough.** A chunk's bucket is a function of its address (`toBucket`), and
   slots in a bucket are handed out in order. So replaying the list in order, the counter of a
@@ -111,7 +118,7 @@ derived from it.
 - **Root segment header.** The first segment carries the batch parameters (`depth`,
   `bucket_depth`, `immutable`, batch ID). They cannot be derived from the list. Restore checks them
   against the chain's batch record and refuses to continue on a mismatch.
-- **In memory.** On load, build `map[address] -> index` and the bucket counters from the list.
+- **In memory.** On load, build `map[id_addr] -> index` and the bucket counters from the list.
   Lookups for re-stamping a known chunk hit the map. A depth-20 batch holds at most 2^20 chunks, so
   at most about 32 MB of addresses and a map in the same order of size per batch.
 - **Feed and segments.** A feed update payload is one chunk (at most 4096 bytes), so the feed
@@ -182,7 +189,11 @@ and above left out because the slot cost is high next to a 16-slot bucket.
 ## Testing
 
 - Unit: sequential and concurrent reservations never repeat an index per (batch, bucket); a
-  repeated address returns its original index; a full bucket returns `bucket_full` and rolls back.
+  repeated `id_addr` returns its original index; a full bucket returns `bucket_full` and rolls back.
+  After a restore the rule holds for every `id_addr` that was restored, except a SOC revision whose
+  `addr` was already recorded by an earlier restored row: that revision's real `id_addr` is not in
+  the snapshot, so it takes a fresh slot (see the restore exception above); this is tested
+  separately.
 - Signature: generated stamps pass Bee's `RecoverBatchOwner` against the registry address
   (use Bee's own `postage` package as the oracle in tests).
 - Crash: kill the process between commit and response, restart, confirm no reuse.

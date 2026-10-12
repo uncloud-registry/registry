@@ -49,9 +49,16 @@ test oracle.
    means `id == addr` (a CAC).
 2. **Reservation key is `(batch_id, id_addr)`**, not chunk address. The bucket is derived from
    `addr`. The table stores both.
-3. **Snapshot entries are `addr` only** (32 bytes), as in the spec. On replay the dedupe key is set
-   to `addr`. Consequence, accepted: after a restore, a re-stamp of a SOC identity that was
-   reserved before the restore takes a FRESH slot (wasted, never unsafe). CAC re-stamps still hit.
+3. **Snapshot entries are `addr` only** (32 bytes), as in the spec. On replay the dedupe key is
+   synthesized: the FIRST row replayed for an `addr` gets `id_addr = addr`, and every LATER row for
+   the same `addr` gets a deterministic surrogate
+   `id_addr = SHA-256("uss-restore-v1" || batch_id || be64(seq))` (32 bytes). Two revisions of one
+   SOC share an `addr` but have distinct `id_addr`, so setting both to `addr` would violate
+   `UNIQUE(batch_id, id_addr)`; the surrogate is a function of the batch and the restored row's
+   `seq`, so a second restore reproduces it exactly. Consequence, accepted: after a restore, a
+   re-stamp of a SOC revision takes a FRESH slot (wasted, never unsafe) because its real identity
+   address is not recorded. Only the first-seen revision of an address, and every CAC (`id == addr`),
+   still hit.
 4. **Paging:** at most 2048 items per request, all-or-nothing per request. The client pages. A
    later page failing leaves earlier pages' slots burned, which the burn rule already accepts.
 5. **New component:** a windowed stamping putter (Task 2.6). Bee's splitter calls `Put` once per
@@ -444,9 +451,12 @@ restore replays identically). Refuse to continue when the root header's depth, b
 immutable flag disagrees with `stamp_batches`. If the bound is exceeded by the margin the bucket is
 simply full (`ErrBucketFull`), never overwritten.
 
-Rebuilt rows are inserted into `stamp_items` with synthetic `seq` and `id_addr = addr`.
-(Delta 3.) The restore path is a separate entry point, `RestoreBatch`, only callable on an empty
-`stamp_items` set for that batch.
+Rebuilt rows are inserted into `stamp_items` with synthetic `seq` and a synthesized `id_addr`
+(Delta 3): the first restored row for a given `addr` gets `id_addr = addr`; each later row for the
+same `addr` gets the deterministic surrogate
+`SHA-256("uss-restore-v1" || batch_id || be64(seq))` (32 bytes), so two revisions of one SOC restore
+without colliding on `UNIQUE(batch_id, id_addr)`. The restore path is a separate entry point,
+`RestoreBatch`, only callable on an empty `stamp_items` set for that batch.
 
 - [ ] **Step 1: Failing tests:**
   1. **Randomized replay oracle:** generate a random sequence of reservations with a model that
@@ -462,7 +472,11 @@ Rebuilt rows are inserted into `stamp_items` with synthetic `seq` and `id_addr =
   4. mismatch of depth/bucket depth/immutable refuses;
   5. restoring onto a non-empty batch refuses; a missing segment in the chain fails closed with the
      missing reference in the error and no partial rows left;
-  6. after restore a CAC re-stamp hits and a SOC re-stamp takes a fresh slot (documents Delta 3).
+  6. after restore a CAC re-stamp hits and a SOC re-stamp takes a fresh slot (documents Delta 3);
+  7. **two revisions of one SOC address** (same `addr`, distinct real `id_addr`) in the snapshot
+     replay without error and both slots exist afterwards: the first replayed row for that `addr`
+     carries `id_addr = addr`, the later one carries the SHA-256 surrogate, and a second restore
+     reproduces both `id_addr` values exactly (documents Delta 3).
 - [ ] **Step 2:** Implement; commit `feat(stamper): restore from snapshot chain with margin`.
 
 ---
