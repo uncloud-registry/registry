@@ -49,10 +49,13 @@ type Options struct {
 	// MaxWait is a SOFT retry budget, checked only between attempts, not a hard
 	// wall-clock bound. A single BEGIN IMMEDIATE may block for the connection's
 	// busy_timeout before the loop can check MaxWait, and modernc does not
-	// interrupt that wait on ctx cancellation, so the worst-case wait is about
-	// MaxWait plus one connection busy_timeout plus one backoff. A context
-	// deadline is likewise honoured only between attempts and after a blocked
-	// BEGIN (or commit) returns. Spending the budget returns ErrBusyTimeout.
+	// interrupt that wait on ctx cancellation, so lock acquisition can overshoot
+	// MaxWait by about one connection busy_timeout plus one backoff. That figure
+	// covers the retry loop only: waits for the per-batch mutex and WriteGate,
+	// and the uncancellable body (cold-state load plus inserts), come on top. A
+	// context deadline is checked before each attempt, right after BEGIN and
+	// right before COMMIT; a COMMIT that succeeds after the deadline returns
+	// success. Spending the budget returns ErrBusyTimeout.
 	MaxWait time.Duration
 	// WriteGate, when non-nil, is held for the whole transaction attempt loop so
 	// callers (e.g. the HTTP wiring) can serialise this writer with other

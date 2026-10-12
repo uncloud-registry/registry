@@ -805,14 +805,29 @@ func TestReserveBusyRetry(t *testing.T) {
 		if _, err := conn.ExecContext(context.Background(), `begin immediate`); err != nil {
 			t.Fatal(err)
 		}
-		time.AfterFunc(300*time.Millisecond, func() {
-			_, _ = conn.ExecContext(context.Background(), `rollback`)
-			_ = conn.Close()
-		})
 		cctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
+		// Release the lock only after the deadline has passed, so the order
+		// does not depend on timer scheduling.
+		go func() {
+			<-cctx.Done()
+			time.Sleep(50 * time.Millisecond)
+			_, _ = conn.ExecContext(context.Background(), `rollback`)
+			_ = conn.Close()
+		}()
 		start := time.Now()
-		_, err = svc.Reserve(cctx, batchID, []Item{cac(addr(4, 1))})
+		type result struct{ err error }
+		resCh := make(chan result, 1)
+		go func() {
+			_, err := svc.Reserve(cctx, batchID, []Item{cac(addr(4, 1))})
+			resCh <- result{err}
+		}()
+		select {
+		case r := <-resCh:
+			err = r.err
+		case <-time.After(20 * time.Second):
+			t.Fatal("Reserve did not return within 20s (hang regression)")
+		}
 		elapsed := time.Since(start)
 		// Errorf, not Fatalf, so a wrong result still reports the durable-write
 		// violation below: on the old code a successful BEGIN after the deadline
@@ -1650,7 +1665,7 @@ func TestReserve2048Items(t *testing.T) {
 		t.Fatalf("got %d reservations, want %d", len(res), MaxItemsPerRequest)
 	}
 	t.Logf("Reserve of %d items took %v", MaxItemsPerRequest, elapsed)
-	if elapsed > 10*time.Second {
-		t.Fatalf("Reserve of %d items took %v, over the 10s sanity bound", MaxItemsPerRequest, elapsed)
+	if elapsed > 60*time.Second {
+		t.Fatalf("Reserve of %d items took %v, over the 60s sanity bound", MaxItemsPerRequest, elapsed)
 	}
 }

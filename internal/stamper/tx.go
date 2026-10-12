@@ -190,9 +190,10 @@ func (s *Service) execCommit(ctx context.Context, conn *sql.Conn) error {
 // MaxWait is only a SOFT retry budget checked between attempts. The loop cannot
 // preempt a BEGIN IMMEDIATE (or COMMIT) that is blocked inside the driver's
 // busy_timeout wait, and modernc does not interrupt that wait on ctx cancel. So
-// the worst-case call duration is about MaxWait plus one connection
-// busy_timeout plus one backoff, and a context deadline is honoured only
-// between attempts and after a blocked BEGIN/COMMIT returns.
+// lock acquisition can overshoot MaxWait by about one connection busy_timeout
+// plus one backoff (retry loop only: mutex/gate waits and the uncancellable
+// body are extra). The context is checked before each attempt, after BEGIN and
+// before COMMIT; a COMMIT that succeeds after the deadline returns success.
 //
 // Shared SQLite writers can still starve each other; the HTTP wiring task adds
 // a shared write gate (Options.WriteGate) rather than an arbiter here.
