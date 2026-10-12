@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
 // migration describes one ordered, versioned schema change. Each migration is
@@ -434,6 +436,21 @@ var migrations = []migration{
 	{
 		Version: 17,
 		Apply:   installFeedSignerPublicationFence,
+	},
+	// Version 18 adds the stamper schema: stamp_batches (batch parameters and
+	// snapshot progress) and stamp_items (the reservation log), plus the
+	// BEFORE UPDATE/DELETE triggers that make the burn rule a schema invariant.
+	// It is pure forward DDL. The SQL comes from internal/stamper.SchemaStatements
+	// verbatim, so the migration and the package can never drift. stamp_items
+	// carries the UNIQUE(batch_id, bucket, idx) index-never-twice constraint and
+	// the UNIQUE(batch_id, id_addr) reservation key. stamp_batches.registry_id is
+	// a plain (NO ACTION) foreign key: SQLite enforces it like RESTRICT for
+	// DELETE, so a registry that owns a batch is not deletable while the batch
+	// row exists. Burned slots and batch records outlive a registry, and no
+	// production path runs DELETE FROM registries.
+	{
+		Version: 18,
+		SQL:     stamper.SchemaStatements,
 	},
 }
 

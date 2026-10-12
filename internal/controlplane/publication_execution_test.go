@@ -650,8 +650,8 @@ func TestMigration16FreshUpgradeAndRollback(t *testing.T) {
 	if err := ApplyMigrations(ctx, fresh); err != nil {
 		t.Fatalf("fresh apply: %v", err)
 	}
-	if v, _ := CurrentSchemaVersion(ctx, fresh); v != 17 {
-		t.Fatalf("fresh db must reach version 17, got %d", v)
+	if v, _ := CurrentSchemaVersion(ctx, fresh); v != 18 {
+		t.Fatalf("fresh db must reach version 18, got %d", v)
 	}
 	if sqliteObjectCount(t, fresh, "table", "publication_states") != 1 {
 		t.Fatal("migration 16 must create publication_states on a fresh database")
@@ -674,8 +674,8 @@ func TestMigration16FreshUpgradeAndRollback(t *testing.T) {
 	if err := ApplyMigrations(ctx, upg); err != nil {
 		t.Fatalf("upgrade to 16: %v", err)
 	}
-	if v, _ := CurrentSchemaVersion(ctx, upg); v != 17 {
-		t.Fatalf("upgraded db must reach version 17, got %d", v)
+	if v, _ := CurrentSchemaVersion(ctx, upg); v != 18 {
+		t.Fatalf("upgraded db must reach version 18, got %d", v)
 	}
 	if sqliteObjectCount(t, upg, "table", "publication_states") != 1 {
 		t.Fatal("migration 16 must create publication_states on upgrade")
@@ -902,8 +902,8 @@ func TestMigration16AllowsSafePreV16History(t *testing.T) {
 		if err := ApplyMigrations(ctx, db); err != nil {
 			t.Fatalf("empty-history upgrade must succeed: %v", err)
 		}
-		if v, _ := CurrentSchemaVersion(ctx, db); v != 17 {
-			t.Fatalf("expected version 17, got %d", v)
+		if v, _ := CurrentSchemaVersion(ctx, db); v != 18 {
+			t.Fatalf("expected version 18, got %d", v)
 		}
 	})
 
@@ -923,8 +923,8 @@ func TestMigration16AllowsSafePreV16History(t *testing.T) {
 		if err := ApplyMigrations(ctx, db); err != nil {
 			t.Fatalf("bound-only upgrade must succeed: %v", err)
 		}
-		if v, _ := CurrentSchemaVersion(ctx, db); v != 17 {
-			t.Fatalf("expected version 17, got %d", v)
+		if v, _ := CurrentSchemaVersion(ctx, db); v != 18 {
+			t.Fatalf("expected version 18, got %d", v)
 		}
 		if sqliteObjectCount(t, db, "table", "publication_states") != 1 {
 			t.Fatal("safe upgrade must still create publication_states")
@@ -944,8 +944,8 @@ func TestMigration16RepeatedApplyIsIdempotent(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("repeated apply must be a no-op, got: %v", err)
 	}
-	if v, _ := CurrentSchemaVersion(ctx, db); v != 17 {
-		t.Fatalf("expected version 17, got %d", v)
+	if v, _ := CurrentSchemaVersion(ctx, db); v != 18 {
+		t.Fatalf("expected version 18, got %d", v)
 	}
 	var rows int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations where version = 16`).Scan(&rows); err != nil {
