@@ -103,6 +103,13 @@ const (
 	)
 	BEGIN SELECT RAISE(ABORT, 'stamp_batches: expires_at may only move later or from NULL to a value'); END`
 
+	// stampBatchesNoReplaceTriggerSQL stops INSERT OR REPLACE / REPLACE INTO from
+	// swapping in a new row for an existing batch, which would rewrite the frozen
+	// parameters (REPLACE fires no update or delete trigger).
+	stampBatchesNoReplaceTriggerSQL = `CREATE TRIGGER stamp_batches_no_replace BEFORE INSERT ON stamp_batches
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_batches WHERE batch_id = NEW.batch_id)
+	BEGIN SELECT RAISE(ABORT, 'stamp_batches: batch already exists'); END`
+
 	stampBatchesSnapshotSeqTriggerSQL = `CREATE TRIGGER stamp_batches_snapshot_seq_forward BEFORE UPDATE ON stamp_batches
 	FOR EACH ROW WHEN NEW.snapshot_seq < OLD.snapshot_seq
 	BEGIN SELECT RAISE(ABORT, 'stamp_batches: snapshot_seq must not decrease'); END`
@@ -114,7 +121,8 @@ const SchemaSQL = createStampBatchesSQL + ";\n" + createStampItemsSQL + ";\n" +
 	stampItemsNoReplaceSeqTriggerSQL + ";\n" + stampItemsNoReplaceIDTriggerSQL + ";\n" +
 	stampItemsNoReplaceSlotTriggerSQL + ";\n" +
 	stampBatchesGuardTriggerSQL + ";\n" + stampBatchesExpiresAtTriggerSQL + ";\n" +
-	stampBatchesSnapshotSeqTriggerSQL
+	stampBatchesSnapshotSeqTriggerSQL + ";\n" +
+	stampBatchesNoReplaceTriggerSQL
 
 // SchemaStatements is SchemaSQL split into individual statements, the form the
 // control-plane migration runner accepts.
@@ -129,4 +137,5 @@ var SchemaStatements = []string{
 	stampBatchesGuardTriggerSQL,
 	stampBatchesExpiresAtTriggerSQL,
 	stampBatchesSnapshotSeqTriggerSQL,
+	stampBatchesNoReplaceTriggerSQL,
 }

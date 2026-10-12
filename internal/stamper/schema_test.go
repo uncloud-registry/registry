@@ -639,3 +639,61 @@ func TestSchemaColumnTyping(t *testing.T) {
 		}
 	})
 }
+
+// A REPLACE on stamp_batches deletes the old row without firing delete or update
+// triggers (recursive_triggers is off), so it could rewrite frozen parameters.
+func TestSchemaBatchReplaceCannotRewriteParameters(t *testing.T) {
+	for _, fk := range []int{1, 0} {
+		for _, withChild := range []bool{true, false} {
+			for _, stmt := range []string{"insert or replace into", "replace into"} {
+				name := fmt.Sprintf("fk%d/child=%v/%s", fk, withChild, strings.ReplaceAll(stmt, " ", "-"))
+				t.Run(name, func(t *testing.T) {
+					db := openSchemaTestDB(t)
+					if _, err := db.Exec(fmt.Sprintf(`pragma foreign_keys = %d`, fk)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`insert into registries (id) values (2)`); err != nil {
+						t.Fatal(err)
+					}
+					seedBatch(t, db, 1)
+					if withChild {
+						seedItem(t, db, 1, 1, 1, 1, 0, 0)
+					}
+					before := dumpRow(t, db, `select * from stamp_batches`)
+					_, err := db.Exec(stmt+` stamp_batches
+						(batch_id, registry_id, depth, bucket_depth, immutable, created_at, snapshot_seq)
+						values (?, 2, 30, 16, 1, '2030-01-01T00:00:00Z', 9)`, blob32(1))
+					if err == nil {
+						t.Fatal("REPLACE on an existing batch must be refused")
+					}
+					if after := dumpRow(t, db, `select * from stamp_batches`); after != before {
+						t.Fatalf("batch row changed:\n before %s\n after  %s", before, after)
+					}
+				})
+			}
+		}
+	}
+}
+
+func dumpRow(t *testing.T, db *sql.DB, q string) string {
+	t.Helper()
+	rows, err := db.Query(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	cols, _ := rows.Columns()
+	var out strings.Builder
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&out, "%#v;", vals)
+	}
+	return out.String()
+}
