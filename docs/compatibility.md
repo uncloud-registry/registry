@@ -193,6 +193,8 @@ Pull content is **pre-verified before any success byte leaves the handler**:
 
 ## 8. Known limitations
 
+- Chunk storage reads/writes go through `CHUNKSTORE_GATEWAYS` (comma-separated
+  Bee gateway base URLs, no credentials in URLs); **reserved; consumed from Phase 2**.
 - Catalog, manifest/blob deletion, cross-repository mounting, and tag
   listing are not implemented (see §2).
 - Manifest publish by digest is not supported; publish by tag only.
