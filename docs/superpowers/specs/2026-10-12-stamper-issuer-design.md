@@ -41,28 +41,45 @@ durable locally and recoverable from Swarm.
 
 ## Data model (SQLite, control plane)
 
-- `stamp_batches(batch_id PK, registry_id, depth, bucket_depth, immutable, snapshot_seq,
-  snapshot_ref, updated_at)`: batch parameters, not counters.
-- `stamp_items(batch_id, seq, chunk_addr, bucket, idx, PK(batch_id, seq), UNIQUE(batch_id,
-  chunk_addr))`: the reservation log. This is the only mutable state.
+- `stamp_batches(batch_id BLOB PK CHECK(length=32), registry_id INTEGER NOT NULL REFERENCES
+  registries(id), depth INTEGER CHECK(17..40), bucket_depth INTEGER CHECK(=16), immutable INTEGER
+  CHECK(=1), expires_at TEXT, snapshot_seq INTEGER NOT NULL DEFAULT 0, snapshot_ref BLOB,
+  created_at TEXT NOT NULL)`: batch parameters, not counters. `snapshot_seq`/`snapshot_ref` are the
+  only updatable columns.
+- `stamp_items(batch_id BLOB REFERENCES stamp_batches(batch_id), seq INTEGER NOT NULL, id_addr BLOB
+  CHECK(length=32), addr BLOB CHECK(length=32), bucket INTEGER NOT NULL, idx INTEGER NOT NULL,
+  PK(batch_id, seq), UNIQUE(batch_id, id_addr), UNIQUE(batch_id, bucket, idx))`: the reservation
+  log. The reservation key is `(batch_id, id_addr)`; `addr` is stored only to derive the bucket.
+  `UNIQUE(batch_id, bucket, idx)` is the index-never-twice invariant, enforced by the DB. Triggers
+  abort every `UPDATE` and `DELETE` on this table, so the burn rule is a schema invariant.
 - No counters table. Bucket counters are `max(idx)+1` per bucket, built in memory when a batch is
-  first used (lazy load, evict after idle). The `chunk_addr -> idx` map is built the same way.
+  first used (lazy load, evict after idle). The `id_addr -> (bucket, idx)` map is built the same way.
 
 ## Internal API (control plane, registry-authenticated)
 
-`POST /internal/v1/stamps` with `{batch_id, addresses: [hex...]}` returns
+`POST /internal/v1/stamps` with `{registry_id, batch_id, items: [{addr: hex, id: hex?}]}` returns
 `{stamps: [base64 113-byte stamp...]}` in the same order.
 
-- One SQL transaction per call: for each address, return the stored item if it exists (new
-  timestamp, same index), else take the next slot in its bucket, insert the item and bump the
-  counter. Commit, then sign, then respond. Signing needs no state, so it happens after commit.
+- Each request item carries `addr` and an optional `id`; `id` omitted means `id == addr` (a CAC).
+  A SOC revision has `id != addr`, so each revision reserves its own slot. The reservation key is
+  `(batch_id, id)`; the bucket is derived from `addr`.
+- One SQL transaction per call: for each item, return the stored item if its `(batch_id, id)`
+  exists (new timestamp, same index), else take the next slot in the bucket derived from `addr`,
+  insert the item and bump the counter. Commit, then sign, then respond. Signing needs no state, so
+  it happens after commit.
+- At most 2048 items per request, all-or-nothing per request; the client pages. A later page
+  failing leaves earlier pages' slots burned, which the burn rule already accepts.
 - Per-batch lock so only one transaction mutates a batch at a time. This is the single-writer
   rule; the control plane runs as a single instance per database.
 - Errors: `bucket_full` (batch has no free slot in that bucket), `batch_expired`,
-  `batch_unknown`. A `bucket_full` on any address fails the whole call and rolls back, so a
-  partial reservation is never left behind.
+  `batch_unknown`, `too_many_items`. A `bucket_full` on any item fails the whole call and rolls
+  back, so a partial reservation is never left behind.
 - Authentication reuses the registry-to-controlplane credential used for feed signing today.
   The registry may only ask for batches owned by its own registry ID.
+- A windowed stamping putter sits in front of this API (`internal/chunkstore`): Bee's splitter
+  calls `Put` once per chunk, so a per-chunk stamp round trip would cost seconds per megabyte.
+  The putter buffers a window of chunks, stamps them in one call, uploads them concurrently, and
+  never holds a whole file in memory.
 
 ## Burn on failure
 
@@ -73,8 +90,14 @@ reflects as higher utilization.
 
 ## Snapshots and recovery
 
-A snapshot is only the ordered list of chunk addresses the issuer has reserved, 32 bytes each, in
-reservation order. No counters, no manifest. Both counters and indexes are derived from it.
+A snapshot is only the ordered list of `addr` values the issuer has reserved, 32 bytes each, in
+reservation order. No counters, no manifest, and no `id` values. Both counters and indexes are
+derived from it.
+
+- **Entries are `addr` only.** The `(batch_id, id_addr)` dedupe key is not in the snapshot; on
+  replay the key is set to `addr`. Accepted consequence: after a restore, a re-stamp of a SOC
+  identity that was reserved before the restore takes a FRESH slot (wasted, never unsafe), because
+  its pre-restore `id` is not in the list. CAC re-stamps still hit, since there `id == addr`.
 
 - **Why the list is enough.** A chunk's bucket is a function of its address (`toBucket`), and
   slots in a bucket are handed out in order. So replaying the list in order, the counter of a
@@ -103,6 +126,9 @@ reservation order. No counters, no manifest. Both counters and indexes are deriv
   and point the feed at it. Trigger by segment count (`SNAPSHOT_COMPACT_AFTER`).
 - **Triggers.** Every `SNAPSHOT_EVERY_N` reservations or every `SNAPSHOT_INTERVAL`, whichever
   comes first. Asynchronous, never blocks stamping. Segments are stamped from the management stamp.
+  The management batch's own snapshots need no separate bootstrap: their segments are reserved from
+  the management batch itself like any other write. A snapshot of 8192 entries costs about 65
+  slots, so the trigger converges (65 is far below N).
 - **Margin.** Chunk addresses are hashes, so unsnapshotted reservations spread evenly across
   65,536 buckets. With N = 8,192, the mean is 0.125 per bucket, and a margin of 3 covers the tail
   with very high probability. This is probabilistic, not a hard bound, and it costs capacity (a
@@ -131,8 +157,8 @@ and what the capacity figures mean.
   (1 + overhead), so a user who picks STRONG sees about 17% less usable storage than at level NONE
   for the same batch.
 - **Stamp requests grow.** A 100 MB image is about 25,600 data chunks; at MEDIUM that adds about
-  2,400 parity chunks. The internal API must accept large address lists in one call, so a push
-  does not turn into thousands of round trips. Cap and paging rules belong in the plan.
+  2,400 parity chunks. The internal API accepts at most 2048 items per request, all-or-nothing per
+  request; the client pages, so a push does not turn into thousands of round trips.
 - **Reads.** The joiner can rebuild missing data from parity when a gateway fails to return a chunk.
   That is a read-side benefit and needs no stamper change, but it does need the subsystem 1 `Get`
   path to pass through Bee's redundancy getter (`file/redundancy/getter`).
