@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"math/rand"
+	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,6 +66,32 @@ func firstLeafAddress(t *testing.T, g storage.Getter, root swarm.Address) swarm.
 		if span <= swarm.ChunkSize {
 			return addr
 		}
+		if len(payload) < swarm.HashSize {
+			t.Fatalf("intermediate chunk %s payload too short: %d", addr, len(payload))
+		}
+		addr = swarm.NewAddress(append([]byte(nil), payload[:swarm.HashSize]...))
+	}
+}
+
+// firstLeafPath returns the set of addresses on the first-reference path from
+// root down to the first leaf data chunk: every chunk a read at offset zero of a
+// few bytes must fetch.
+func firstLeafPath(t *testing.T, g storage.Getter, root swarm.Address) map[string]bool {
+	t.Helper()
+	path := map[string]bool{}
+	addr := root
+	for {
+		path[addr.ByteString()] = true
+		ch, err := g.Get(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("descend %s: %v", addr, err)
+		}
+		_, spanBytes := redundancy.DecodeSpan(ch.Data()[:swarm.SpanSize])
+		span := int64(bmt.LengthFromSpan(spanBytes))
+		if span <= swarm.ChunkSize {
+			return path
+		}
+		payload := ch.Data()[swarm.SpanSize:]
 		if len(payload) < swarm.HashSize {
 			t.Fatalf("intermediate chunk %s payload too short: %d", addr, len(payload))
 		}
@@ -224,50 +252,114 @@ func TestJoinNoneMissingChunkFails(t *testing.T) {
 	}
 }
 
-// 4. A chunk whose content does not match its address must not yield bad bytes.
-type tamperingGetter struct {
-	g    storage.Getter
-	addr swarm.Address
-	ch   swarm.Chunk
-}
-
-func (t tamperingGetter) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
-	if a.Equal(t.addr) {
-		return swarm.NewChunk(t.addr, append([]byte(nil), t.ch.Data()...)), nil
-	}
-	return t.g.Get(ctx, a)
-}
-
-func TestJoinTamperedChunkFails(t *testing.T) {
+// 4a. Over a Gateway the wrong content never reaches the reader: the gateway
+// recomputes the address and rejects the mismatch, so the read fails.
+func TestJoinOverGatewayRejectsWrongLeaf(t *testing.T) {
 	const size = 1 << 20
+	data := seededBytes(t, size, 10)
 	mem := NewMemory()
-	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(seededBytes(t, size, 10)), redundancy.NONE)
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(data), redundancy.NONE)
 	if err != nil {
 		t.Fatalf("split: %v", err)
 	}
 
-	// A second file of identical size: serving its root data under the first
-	// root's address means every child reference points at a missing chunk.
-	memOther := NewMemory()
-	rootOther, err := Split(context.Background(), newSplitPutter(memOther), bytes.NewReader(seededBytes(t, size, 11)), redundancy.NONE)
+	// Tamper the leaf at offset zero so no data is read before the failure.
+	tampered := firstLeafAddress(t, mem, root)
+	tamperedChunk, err := mem.Get(context.Background(), tampered)
 	if err != nil {
-		t.Fatalf("split other: %v", err)
+		t.Fatalf("get tampered leaf: %v", err)
 	}
-	otherRoot, err := memOther.Get(context.Background(), rootOther)
-	if err != nil {
-		t.Fatalf("get other root: %v", err)
+	var substitute swarm.Chunk
+	for _, ch := range mem.testChunks() {
+		if ch.Address().Equal(tampered) || len(ch.Data()) != len(tamperedChunk.Data()) {
+			continue
+		}
+		substitute = ch
+		break
+	}
+	if substitute == nil {
+		t.Fatal("no same-size substitute chunk")
 	}
 
-	tampered := tamperingGetter{g: mem, addr: root, ch: otherRoot}
+	b := newBee(t)
+	b.mu.Lock()
+	for _, ch := range mem.testChunks() {
+		b.chunks[ch.Address().String()] = append([]byte(nil), ch.Data()...)
+	}
+	// Serve a different valid chunk's bytes (same size) under the chosen leaf.
+	b.chunks[tampered.String()] = append([]byte(nil), substitute.Data()...)
+	b.mu.Unlock()
+
+	gws := NewGateways([]*Gateway{b.gw}, Config{Attempts: 1, FailAfter: 1000})
+	rc, _, err := Join(context.Background(), gws, root, redundancy.NONE)
+	if err != nil {
+		t.Fatalf("join (root only): %v", err)
+	}
+	got, readErr := io.ReadAll(rc)
+	rc.Close()
+	if readErr == nil {
+		t.Fatalf("read of a tampered leaf returned no error, got %d bytes", len(got))
+	}
+	if bytes.Contains(got, substitute.Data()[swarm.SpanSize:]) {
+		t.Fatal("wrong chunk bytes reached the reader")
+	}
+}
+
+// 4b. Join does not verify chunk content addresses: over a bare tampered getter
+// the wrong bytes are returned with no error. This pins the contract that
+// verification is the Getter's job (Gateways verifies, Memory does not).
+type tamperingGetter struct {
+	g    storage.Getter
+	addr swarm.Address
+	data []byte
+}
+
+func (t tamperingGetter) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	if a.Equal(t.addr) {
+		return swarm.NewChunk(t.addr, append([]byte(nil), t.data...)), nil
+	}
+	return t.g.Get(ctx, a)
+}
+
+func TestJoinOverUntrustedGetterDoesNotVerify(t *testing.T) {
+	const size = 1 << 20
+	data := seededBytes(t, size, 11)
+	mem := NewMemory()
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(data), redundancy.NONE)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+
+	tamperedAddr := firstLeafAddress(t, mem, root)
+	tamperedChunk, err := mem.Get(context.Background(), tamperedAddr)
+	if err != nil {
+		t.Fatalf("get tampered leaf: %v", err)
+	}
+	var substitute swarm.Chunk
+	for _, ch := range mem.testChunks() {
+		if ch.Address().Equal(tamperedAddr) || len(ch.Data()) != len(tamperedChunk.Data()) {
+			continue
+		}
+		substitute = ch
+		break
+	}
+	if substitute == nil {
+		t.Fatal("no same-size substitute chunk")
+	}
+	tampered := tamperingGetter{g: mem, addr: tamperedAddr, data: substitute.Data()}
+
 	rc, _, err := Join(context.Background(), tampered, root, redundancy.NONE)
-	if err == nil {
-		_, err = io.ReadAll(rc)
-		rc.Close()
+	if err != nil {
+		t.Fatalf("join: %v", err)
 	}
-	if err == nil {
-		t.Fatal("join returned data from a chunk that does not match its address")
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatalf("join over an unverifying getter errored: %v", err)
 	}
-	t.Logf("tampered read failed with: %v", err)
+	if bytes.Equal(got, data) {
+		t.Fatal("expected the tampered bytes to differ from the original")
+	}
 }
 
 // 5. Join must not fetch the whole file up front.
@@ -334,6 +426,207 @@ func TestJoinContextCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Join did not return after context cancellation")
+	}
+}
+
+// joinGateMarker tags the caller context so foreground reads are recognisable
+// from Bee's background prefetch, which derives its context from
+// context.Background() and therefore never carries the marker.
+type joinGateMarker struct{}
+
+// joinGate serves foreground fetches (marked context) and background fetches on
+// the first-leaf path, and parks every other background fetch until its context
+// is done, recording how each parked fetch ended. The path must be served or
+// Bee's singleflight would make a foreground read wait on a parked prefetch.
+type joinGate struct {
+	g       storage.Getter
+	serve   map[string]bool
+	mu      sync.Mutex
+	sealed  bool
+	blocked int
+	errs    []error
+	wg      sync.WaitGroup
+	started chan struct{}
+	once    sync.Once
+}
+
+func newJoinGate(g storage.Getter, serve map[string]bool) *joinGate {
+	return &joinGate{g: g, serve: serve, started: make(chan struct{})}
+}
+
+func (b *joinGate) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	if ctx.Value(joinGateMarker{}) != nil || b.serve[a.ByteString()] {
+		return b.g.Get(ctx, a)
+	}
+	b.mu.Lock()
+	if b.sealed {
+		b.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	b.blocked++
+	b.wg.Add(1)
+	b.mu.Unlock()
+
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	err := ctx.Err()
+
+	b.mu.Lock()
+	b.errs = append(b.errs, err)
+	b.mu.Unlock()
+	b.wg.Done()
+	return nil, err
+}
+
+// seal stops new fetches from parking (they return the context error) so wg.Wait
+// cannot race with a later Add.
+func (b *joinGate) seal() {
+	b.mu.Lock()
+	b.sealed = true
+	b.mu.Unlock()
+}
+
+func (b *joinGate) recordedErrs() []error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]error(nil), b.errs...)
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, d time.Duration) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(d):
+		t.Fatal("timed out waiting for a background fetch to park")
+	}
+}
+
+// 6a. Close cancels the scope and releases Bee's background prefetches, which
+// ignore the joiner context.
+func TestJoinCloseStopsFetches(t *testing.T) {
+	const size = 3 << 20
+	data := seededBytes(t, size, 20)
+	mem := NewMemory()
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(data), redundancy.MEDIUM)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+
+	gate := newJoinGate(mem, firstLeafPath(t, mem, root))
+	ctx := context.WithValue(context.Background(), joinGateMarker{}, true)
+	rc, _, err := Join(ctx, gate, root, redundancy.MEDIUM)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	if _, err := io.ReadFull(rc, make([]byte, 64)); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	waitClosed(t, gate.started, 5*time.Second)
+
+	if err := rc.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	gate.seal()
+	waitOrFatal(t, &gate.wg, 2*time.Second)
+
+	errs := gate.recordedErrs()
+	if len(errs) == 0 {
+		t.Fatal("no background fetch was parked")
+	}
+	for i, e := range errs {
+		if !errors.Is(e, context.Canceled) {
+			t.Fatalf("parked fetch %d released with %v, want context.Canceled", i, e)
+		}
+	}
+}
+
+// 6b. Cancelling the caller context also releases parked background fetches.
+func TestJoinCallerCancelStopsFetches(t *testing.T) {
+	const size = 3 << 20
+	data := seededBytes(t, size, 21)
+	mem := NewMemory()
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(data), redundancy.MEDIUM)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+
+	gate := newJoinGate(mem, firstLeafPath(t, mem, root))
+	caller, cancelCaller := context.WithCancel(context.Background())
+	ctx := context.WithValue(caller, joinGateMarker{}, true)
+	rc, _, err := Join(ctx, gate, root, redundancy.MEDIUM)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	defer rc.Close()
+
+	if _, err := io.ReadFull(rc, make([]byte, 64)); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	waitClosed(t, gate.started, 5*time.Second)
+
+	cancelCaller()
+	gate.seal()
+	waitOrFatal(t, &gate.wg, 2*time.Second)
+
+	errs := gate.recordedErrs()
+	if len(errs) == 0 {
+		t.Fatal("no background fetch was parked")
+	}
+	for i, e := range errs {
+		if !errors.Is(e, context.Canceled) {
+			t.Fatalf("parked fetch %d released with %v, want context.Canceled", i, e)
+		}
+	}
+}
+
+// 6c. After Close the reader refuses reads but still reports its size.
+type joinReader interface {
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+	io.Closer
+	Size() int64
+}
+
+func TestJoinReadAfterClose(t *testing.T) {
+	const size = 1 << 20
+	data := seededBytes(t, size, 22)
+	mem := NewMemory()
+	root, err := Split(context.Background(), newSplitPutter(mem), bytes.NewReader(data), redundancy.NONE)
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+
+	rc, gotSize, err := Join(context.Background(), mem, root, redundancy.NONE)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	r, ok := rc.(joinReader)
+	if !ok {
+		t.Fatalf("Join reader does not implement ReadAt/Seek/Size: %T", rc)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+
+	if _, err := r.Read(make([]byte, 8)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Read after close: want os.ErrClosed, got %v", err)
+	}
+	if _, err := r.ReadAt(make([]byte, 8), 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("ReadAt after close: want os.ErrClosed, got %v", err)
+	}
+	if _, err := r.Seek(0, io.SeekStart); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Seek after close: want os.ErrClosed, got %v", err)
+	}
+	if got := r.Size(); got != int64(size) || got != gotSize {
+		t.Fatalf("Size after close = %d, want %d", got, size)
 	}
 }
 
