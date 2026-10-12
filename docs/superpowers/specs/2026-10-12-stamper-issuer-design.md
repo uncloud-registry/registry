@@ -21,7 +21,9 @@ durable locally and recoverable from Swarm.
   index and bumps it. Slots per bucket are `2^(depth-16)` (a depth 20 batch has 16).
 - When a bucket is full: immutable batches return `ErrBucketFull`; mutable batches wrap to 0 and
   overwrite older chunks.
-- `Stamper.Stamp(addr, idAddr)` looks up a `StampItem` keyed by `(batchID, chunk address)`. A hit
+- `Stamper.Stamp(addr, idAddr)` looks up a `StampItem` keyed by `(batchID, idAddr)`; the signature and bucket come from `addr`.
+  For a SOC, `idAddr = storage.IdentityAddress(ch)` differs per revision, so each revision gets its own slot.
+  The HTTP-facing `Stamper` in `internal/chunkstore` has the signature `Stamp(ctx, addr, idAddr)`. A hit
   reuses the stored index with a fresh timestamp; a miss calls `increment` and stores the item.
   It then signs `ToSignDigest(addr, batchID, index, timestamp)` with the owner key.
 - The item store is Bee's local `storage.Store`. We replace it, and keep the logic.

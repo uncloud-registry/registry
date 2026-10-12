@@ -30,7 +30,8 @@ type Store interface {
 - The HTTP adapter marshals `ch.Stamp()` into the `swarm-postage-stamp` header. A chunk with a nil
   stamp is rejected before any request is made.
 - Stamping is a decorator: `NewStampingPutter(next storage.Putter, s Stamper) storage.Putter`.
-  `Put` asks `s.Stamp(ctx, ch.Address())`, calls `ch.WithStamp(stamp)`, then `next.Put`.
+  `Put` computes `idAddr = storage.IdentityAddress(ch)` (the chunk address for a CAC, a content-sensitive
+  hash for a SOC), asks `s.Stamp(ctx, ch.Address(), idAddr)`, stamps a copy, then `next.Put`.
   `Stamper` is the seam to subsystem 2 (in the registry it calls the control plane).
 - Stamps are `swarm.Stamp`, built with `postage.NewStamp(batchID, index, timestamp, sig)`.
 
