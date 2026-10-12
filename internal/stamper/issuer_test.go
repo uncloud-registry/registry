@@ -791,6 +791,11 @@ func TestReserveBusyRetry(t *testing.T) {
 		}
 	})
 
+	// Deterministic contract: BEGIN IMMEDIATE blocks in the driver's busy
+	// handler until the external lock is released and returns SUCCESS even
+	// though the 50ms deadline already passed. The ctx check after BEGIN must
+	// still make Reserve return DeadlineExceeded and write nothing on EVERY
+	// run, not just when the driver happens to interrupt the wait.
 	t.Run("deadline-shorter-than-hold", func(t *testing.T) {
 		holderDB := openRawDB(t, dsn)
 		conn, err := holderDB.Conn(context.Background())
@@ -809,24 +814,166 @@ func TestReserveBusyRetry(t *testing.T) {
 		start := time.Now()
 		_, err = svc.Reserve(cctx, batchID, []Item{cac(addr(4, 1))})
 		elapsed := time.Since(start)
+		// Errorf, not Fatalf, so a wrong result still reports the durable-write
+		// violation below: on the old code a successful BEGIN after the deadline
+		// both returned nil and persisted the row.
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("got %v, want context.DeadlineExceeded", err)
+			t.Errorf("got %v, want context.DeadlineExceeded", err)
 		}
 		// The busy wait may run until the external lock is released; the
 		// important property is that the call returns a ctx error and writes
 		// nothing, not that it preempts the SQLite busy handler.
 		if elapsed > 2*time.Second {
-			t.Fatalf("Reserve did not honour the deadline: took %v", elapsed)
+			t.Errorf("Reserve did not honour the deadline: took %v", elapsed)
+		}
+		var n int
+		if err := db.QueryRow(`select count(*) from stamp_items where batch_id = ? and bucket = 4`, batchID[:]).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("deadline case wrote %d rows", n)
 		}
 	})
+}
 
-	// Nothing from the deadline case may be persisted.
-	var n int
-	if err := db.QueryRow(`select count(*) from stamp_items where batch_id = ? and bucket = 4`, batchID[:]).Scan(&n); err != nil {
+// ctx-boundary (b): cancelling (not merely expiring) the context while BEGIN
+// IMMEDIATE is blocked on an external lock must make the call return
+// context.Canceled once the lock is released, and write nothing. The
+// cancellation lands during the driver's busy wait, so it is the post-BEGIN
+// ctx check that observes it.
+func TestReserveCancelWhileBeginBlocked(t *testing.T) {
+	db, dsn := newIssuerTestDBAt(t)
+	batchID := i32(61)
+	insertBatchRow(t, db, batchID, 20, nil)
+	svc := NewService(db, Options{})
+
+	holderDB := openRawDB(t, dsn)
+	defer holderDB.Close()
+	conn, err := holderDB.Conn(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Fatalf("deadline case wrote %d rows", n)
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `begin immediate`); err != nil {
+		t.Fatal(err)
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.Reserve(cctx, batchID, []Item{cac(addr(5, 1))})
+		done <- err
+	}()
+
+	// The lock is held, so Reserve must pin a conn and block in BEGIN.
+	select {
+	case err := <-done:
+		t.Fatalf("Reserve returned before the lock was released: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	cancel()
+	time.Sleep(50 * time.Millisecond) // let cancellation land in the busy wait
+	_, _ = conn.ExecContext(context.Background(), `rollback`)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reserve did not return after the lock was released")
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("cancelled-while-BEGIN-blocked wrote %d rows", n)
+	}
+}
+
+// ctx-boundary (c): the ctx expires DURING the transaction body. The body
+// itself runs uncancellable, so it completes; the pre-COMMIT ctx check then
+// returns the ctx error and the deferred cleanup rolls back. Nothing durable,
+// the cache is reset, and the next Reserve gives the clean-run indexes.
+func TestReserveCtxCancelledDuringFn(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(62)
+	insertBatchRow(t, db, batchID, 20, nil)
+	svc := NewService(db, Options{})
+
+	cctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.reserveHook = func() { cancel() } // fires after BEGIN, inside the body
+
+	items := []Item{
+		{Addr: addr(0, 1), ID: i32(1)},
+		{Addr: addr(0, 2), ID: i32(2)},
+		{Addr: addr(1, 1), ID: i32(3)},
+	}
+	_, err := svc.Reserve(cctx, batchID, items)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("cancelled-during-fn wrote %d rows", n)
+	}
+	if hasState(svc, batchID) {
+		t.Fatal("cancelled-during-fn did not reset cached state")
+	}
+	svc.reserveHook = nil
+
+	res, err := svc.Reserve(context.Background(), batchID, items)
+	if err != nil {
+		t.Fatalf("clean rerun: %v", err)
+	}
+	if res[0].Index != 0 || res[1].Index != 1 || res[2].Index != 0 {
+		t.Fatalf("clean rerun indexes %d,%d,%d want 0,1,0", res[0].Index, res[1].Index, res[2].Index)
+	}
+	if res[0].Seq != 1 || res[1].Seq != 2 || res[2].Seq != 3 {
+		t.Fatalf("clean rerun seqs %d,%d,%d want 1,2,3", res[0].Seq, res[1].Seq, res[2].Seq)
+	}
+}
+
+// ctx-boundary (d): once the body has started it is unaffected by cancellation.
+// The hook cancels the ctx at the START of the body; the queries after the
+// cancel still work, as commitHook proves by reading the rows the body inserted
+// on the same pinned connection before the pre-COMMIT ctx check rolls them
+// back. Nothing is durable afterwards.
+func TestReserveBodyUncancellableAfterStart(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(63)
+	insertBatchRow(t, db, batchID, 20, nil)
+	svc := NewService(db, Options{})
+
+	cctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.reserveHook = func() { cancel() }
+
+	items := []Item{
+		{Addr: addr(0, 1), ID: i32(11)},
+		{Addr: addr(0, 2), ID: i32(12)},
+	}
+	var rowsInTx int
+	var afterCancelErr error
+	svc.commitHook = func(c *sql.Conn) error {
+		afterCancelErr = c.QueryRowContext(context.Background(),
+			`select count(*) from stamp_items where batch_id = ?`, batchID[:]).Scan(&rowsInTx)
+		return nil
+	}
+
+	_, err := svc.Reserve(cctx, batchID, items)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled at the pre-COMMIT check", err)
+	}
+	if afterCancelErr != nil {
+		t.Fatalf("query after cancel in the same transaction: %v", afterCancelErr)
+	}
+	if rowsInTx != len(items) {
+		t.Fatalf("body wrote %d rows after the cancel, want %d (body was interrupted)", rowsInTx, len(items))
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("cancelled call durably wrote %d rows", n)
+	}
+	if hasState(svc, batchID) {
+		t.Fatal("cancelled call did not reset cached state")
 	}
 }
 

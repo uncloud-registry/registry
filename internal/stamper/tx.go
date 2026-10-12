@@ -91,9 +91,12 @@ func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c
 			return
 		}
 		// context.WithoutCancel so a cancelled/deadline ctx cannot skip the
-		// rollback; its error is ignored because this attempt is discarded.
+		// rollback; the nested defer guarantees Close even if rollback panics.
+		// Every query helper closes its Rows before returning (defer rows.Close
+		// or Row.Scan's own deferred Close) and the body runs uncancellable, so
+		// no Rows holds this conn's close lock and Close cannot block.
+		defer func() { _ = conn.Close() }()
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
-		_ = conn.Close()
 	}()
 
 	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
@@ -103,7 +106,22 @@ func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c
 		return isBusyOrLocked(err), err
 	}
 
-	postCommit, fnErr := fn(ctx, conn)
+	// BEGIN IMMEDIATE can block inside SQLite's busy handler until the lock is
+	// released, by which time ctx may already be done. Never start work then:
+	// returning ctx.Err() makes the deferred cleanup roll the empty
+	// transaction back, so nothing durable is written.
+	if cerr := ctx.Err(); cerr != nil {
+		return false, cerr
+	}
+
+	// The body and the COMMIT run under a context that ignores cancellation:
+	// the transaction is short (bounded by MaxItemsPerRequest), a cancel
+	// mid-query is what panicked the driver, and COMMIT must not have an
+	// ambiguous cancelled-during-COMMIT outcome. The ctx checks around this
+	// block keep cancellation responsive.
+	txctx := context.WithoutCancel(ctx)
+
+	postCommit, fnErr := fn(txctx, conn)
 	if fnErr != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return false, cerr
@@ -122,10 +140,13 @@ func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c
 		}
 	}
 
-	if commitErr := s.execCommit(ctx, conn); commitErr != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return false, &commitError{cerr}
-		}
+	// The body is done: if ctx expired meanwhile, roll back via the deferred
+	// cleanup instead of committing; nothing durable.
+	if cerr := ctx.Err(); cerr != nil {
+		return false, cerr
+	}
+
+	if commitErr := s.execCommit(txctx, conn); commitErr != nil {
 		// A busy COMMIT leaves the transaction uncommitted, so a retry is safe.
 		if isBusyOrLocked(commitErr) {
 			return true, commitErr
