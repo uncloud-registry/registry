@@ -10,8 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
@@ -27,14 +30,14 @@ func testServer(t *testing.T, h http.HandlerFunc) (*httptest.Server, *Gateway) {
 	return srv, NewGateway(srv.URL, srv.Client())
 }
 
-// signedSOC builds a real signed single-owner chunk with a throwaway key.
-func signedSOC(t *testing.T) swarm.Chunk {
+// signedSOCOf builds a real signed single-owner chunk with a throwaway key.
+func signedSOCOf(t *testing.T, payload []byte) swarm.Chunk {
 	t.Helper()
 	key, err := crypto.GenerateSecp256k1Key()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped, err := cac.New([]byte("soc payload"))
+	wrapped, err := cac.New(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,9 +55,15 @@ func signedSOC(t *testing.T) swarm.Chunk {
 	return sch
 }
 
+func signedSOC(t *testing.T) swarm.Chunk {
+	t.Helper()
+	return signedSOCOf(t, []byte("soc payload"))
+}
+
 type putCapture struct {
 	method  string
 	path    string
+	rawq    string
 	body    []byte
 	ctype   string
 	stamp   string
@@ -68,6 +77,7 @@ func TestGatewayPutSendsCorrectRequest(t *testing.T) {
 		captured <- putCapture{
 			method:  r.Method,
 			path:    r.URL.Path,
+			rawq:    r.URL.RawQuery,
 			body:    b,
 			ctype:   r.Header.Get("Content-Type"),
 			stamp:   r.Header.Get("Swarm-Postage-Stamp"),
@@ -169,6 +179,58 @@ func TestGatewayPutUnavailable(t *testing.T) {
 	}
 }
 
+func TestClassifyStatuses(t *testing.T) {
+	permanent := map[int]bool{
+		http.StatusBadRequest:            true,
+		http.StatusUnauthorized:          true,
+		http.StatusPaymentRequired:       true,
+		http.StatusRequestEntityTooLarge: true,
+	}
+	codes := []int{
+		http.StatusOK,
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		http.StatusMovedPermanently,
+		http.StatusTemporaryRedirect,
+	}
+	for _, code := range codes {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			err := classify(code, []byte("body"), http.StatusOK)
+			if code == http.StatusOK {
+				if err != nil {
+					t.Fatalf("ok status returned %v, want nil", err)
+				}
+				return
+			}
+			if permanent[code] {
+				if !errors.Is(err, ErrPermanent) {
+					t.Fatalf("code %d: want ErrPermanent, got %v", code, err)
+				}
+				if errors.Is(err, ErrUnavailable) {
+					t.Fatalf("code %d: permanent marked unavailable: %v", code, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("code %d: want ErrUnavailable, got %v", code, err)
+			}
+			if errors.Is(err, ErrPermanent) {
+				t.Fatalf("code %d: unavailable marked permanent: %v", code, err)
+			}
+		})
+	}
+}
+
 func TestGatewayGetValidCAC(t *testing.T) {
 	ch := newStampedChunk(t, "get-me")
 	_, g := testServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -239,11 +301,20 @@ func TestGatewayGetSOC(t *testing.T) {
 	}
 }
 
-func TestGatewayPutSendsSOCBody(t *testing.T) {
-	bodyCh := make(chan []byte, 1)
+// TestGatewayPutSOCSendsWrappedBody replaces the old /chunks SOC assertion:
+// SOCs must go to POST /soc with the wrapped chunk data, not the full SOC bytes.
+func TestGatewayPutSOCSendsWrappedBody(t *testing.T) {
+	captured := make(chan putCapture, 1)
 	_, g := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		bodyCh <- b
+		captured <- putCapture{
+			method:  r.Method,
+			path:    r.URL.Path,
+			rawq:    r.URL.RawQuery,
+			body:    b,
+			stamp:   r.Header.Get("Swarm-Postage-Stamp"),
+			deferRq: r.Header.Get("Swarm-Deferred-Upload"),
+		}
 		w.WriteHeader(http.StatusCreated)
 	})
 
@@ -252,9 +323,36 @@ func TestGatewayPutSendsSOCBody(t *testing.T) {
 	if err := g.Put(context.Background(), sch); err != nil {
 		t.Fatal(err)
 	}
-	body := <-bodyCh
-	if !bytes.Equal(body, signed.Data()) {
-		t.Fatalf("body = %x, want SOC data %x", body, signed.Data())
+	c := <-captured
+	s, err := soc.FromChunk(sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.method != http.MethodPost {
+		t.Errorf("method = %s, want POST", c.method)
+	}
+	wantPath := "/soc/" + hex.EncodeToString(s.OwnerAddress()) + "/" + hex.EncodeToString(s.ID())
+	if c.path != wantPath {
+		t.Errorf("path = %s, want %s", c.path, wantPath)
+	}
+	if wantQ := "sig=" + hex.EncodeToString(s.Signature()); c.rawq != wantQ {
+		t.Errorf("query = %s, want %s", c.rawq, wantQ)
+	}
+	if !bytes.Equal(c.body, s.WrappedChunk().Data()) {
+		t.Fatalf("body = %x, want wrapped data %x", c.body, s.WrappedChunk().Data())
+	}
+	if bytes.Equal(c.body, sch.Data()) {
+		t.Fatal("body is the full SOC, want the wrapped chunk data")
+	}
+	if c.deferRq != "false" {
+		t.Errorf("Swarm-Deferred-Upload = %q, want false", c.deferRq)
+	}
+	sb, err := sch.Stamp().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.stamp != hex.EncodeToString(sb) {
+		t.Errorf("stamp header = %s, want %s", c.stamp, hex.EncodeToString(sb))
 	}
 }
 
@@ -290,11 +388,89 @@ func TestGatewayGetContextCanceled(t *testing.T) {
 	}
 }
 
+func TestGatewayPutClientTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(srv.Close)
+
+	g := NewGateway(srv.URL, &http.Client{Timeout: 50 * time.Millisecond})
+	ctx := context.Background()
+	err := g.Put(ctx, newStampedChunk(t, "timeout"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Fatalf("timeout marked permanent: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("caller context should still be live, got %v", ctx.Err())
+	}
+	var uerr *url.Error
+	if !errors.As(err, &uerr) {
+		t.Fatalf("underlying net error not inspectable, got %v", err)
+	}
+}
+
+func TestGatewayPutRejectsRedirect(t *testing.T) {
+	var bHits int32
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&bHits, 1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(serverB.Close)
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, serverB.URL+"/chunks", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(serverA.Close)
+
+	g := NewGateway(serverA.URL, serverA.Client())
+	err := g.Put(context.Background(), newStampedChunk(t, "redirect"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("redirect: want ErrUnavailable, got %v", err)
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Fatalf("redirect marked permanent: %v", err)
+	}
+	if n := atomic.LoadInt32(&bHits); n != 0 {
+		t.Fatalf("server B received %d requests, want 0", n)
+	}
+}
+
+func TestGatewayGetRejectsRedirect(t *testing.T) {
+	var bHits int32
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&bHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(serverB.Close)
+	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, serverB.URL+"/chunks/x", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(serverA.Close)
+
+	g := NewGateway(serverA.URL, serverA.Client())
+	_, err := g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("redirect: want ErrUnavailable, got %v", err)
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Fatalf("redirect marked permanent: %v", err)
+	}
+	if n := atomic.LoadInt32(&bHits); n != 0 {
+		t.Fatalf("server B received %d requests, want 0", n)
+	}
+}
+
 func TestGatewayGetRejectsOversizedBody(t *testing.T) {
 	_, g := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		buf := make([]byte, 32*1024)
-		for remaining := swarm.SocMaxChunkSize + 4096; remaining > 0; {
+		buf := make([]byte, 1024)
+		for remaining := swarm.SocMaxChunkSize + 1; remaining > 0; {
 			n := len(buf)
 			if n > remaining {
 				n = remaining
@@ -313,13 +489,19 @@ func TestGatewayGetRejectsOversizedBody(t *testing.T) {
 	if errors.Is(err, ErrPermanent) {
 		t.Fatalf("oversized response marked permanent: %v", err)
 	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error %q does not come from the explicit size check (missing %q)", err, "exceeds")
+	}
 }
 
 func TestGatewayReusesConnection(t *testing.T) {
 	var newConns int32
+	respBody := bytes.Repeat([]byte("x"), 2000)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
+		w.Write(respBody)
 	}))
 	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		if st == http.StateNew {
@@ -338,5 +520,159 @@ func TestGatewayReusesConnection(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&newConns); n != 1 {
 		t.Fatalf("server saw %d connections for 5 puts, want 1", n)
+	}
+}
+
+// TestBeeContractCACPut mirrors Bee's POST /chunks: cac.NewWithDataSpan(body)
+// must yield the same address the caller put.
+func TestBeeContractCACPut(t *testing.T) {
+	ch := newStampedChunk(t, "bee-cac-contract")
+	addrCh := make(chan swarm.Address, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer w.WriteHeader(http.StatusCreated)
+		if r.Method != http.MethodPost || r.URL.Path != "/chunks" {
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		parsed, err := cac.NewWithDataSpan(body)
+		if err != nil {
+			return
+		}
+		addrCh <- parsed.Address()
+	}))
+	t.Cleanup(srv.Close)
+
+	g := NewGateway(srv.URL, srv.Client())
+	if err := g.Put(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+	got := <-addrCh
+	if !got.Equal(ch.Address()) {
+		t.Fatalf("Bee would compute address %s, but chunk address is %s", got, ch.Address())
+	}
+}
+
+type socObservation struct {
+	err  error
+	addr swarm.Address
+}
+
+// TestBeeContractSOCPut mirrors Bee's POST /soc: decode owner/id/sig, wrap the
+// body as a CAC, rebuild the SOC and require soc.Valid with the original address.
+func TestBeeContractSOCPut(t *testing.T) {
+	payload := bytes.Repeat([]byte("p"), 100)
+	put := signedSOCOf(t, payload).WithStamp(fixedStamp())
+	want, err := soc.FromChunk(put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := make(chan socObservation, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer w.WriteHeader(http.StatusCreated)
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/soc/") {
+			obs <- socObservation{err: fmt.Errorf("unexpected %s %s", r.Method, r.URL.Path)}
+			return
+		}
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/soc/"), "/")
+		if len(parts) != 2 {
+			obs <- socObservation{err: fmt.Errorf("bad soc path %q", r.URL.Path)}
+			return
+		}
+		owner, err := hex.DecodeString(parts[0])
+		if err != nil {
+			obs <- socObservation{err: err}
+			return
+		}
+		id, err := hex.DecodeString(parts[1])
+		if err != nil {
+			obs <- socObservation{err: err}
+			return
+		}
+		sig, err := hex.DecodeString(r.URL.Query().Get("sig"))
+		if err != nil {
+			obs <- socObservation{err: err}
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		wrapped, err := cac.NewWithDataSpan(body)
+		if err != nil {
+			obs <- socObservation{err: fmt.Errorf("bee cac: %w", err)}
+			return
+		}
+		ss, err := soc.NewSigned(soc.ID(id), wrapped, owner, sig)
+		if err != nil {
+			obs <- socObservation{err: fmt.Errorf("bee soc.NewSigned: %w", err)}
+			return
+		}
+		sch, err := ss.Chunk()
+		if err != nil {
+			obs <- socObservation{err: err}
+			return
+		}
+		if !soc.Valid(sch) {
+			obs <- socObservation{err: errors.New("bee would reject: soc.Valid false")}
+			return
+		}
+		obs <- socObservation{addr: sch.Address()}
+	}))
+	t.Cleanup(srv.Close)
+
+	g := NewGateway(srv.URL, srv.Client())
+	if err := g.Put(context.Background(), put); err != nil {
+		t.Fatal(err)
+	}
+	o := <-obs
+	if o.err != nil {
+		t.Fatalf("Bee server rejected the request: %v", o.err)
+	}
+	if !o.addr.Equal(put.Address()) {
+		t.Fatalf("Bee would compute address %s, but chunk address is %s", o.addr, put.Address())
+	}
+	if !o.addr.Equal(func() swarm.Address { a, _ := want.Address(); return a }()) {
+		t.Fatal("rebuilt SOC address differs from FromChunk address")
+	}
+}
+
+// TestBeeContractSOCBytesToChunksDifferentAddress documents the bug that forces
+// SOCs onto /soc: sending the full SOC bytes to /chunks parses them as a CAC
+// with a completely different address.
+func TestBeeContractSOCBytesToChunksDifferentAddress(t *testing.T) {
+	sch := signedSOC(t)
+	if len(sch.Data()) > swarm.ChunkSize+swarm.SpanSize {
+		t.Fatalf("precondition: SOC longer than a CAC (%d bytes)", len(sch.Data()))
+	}
+	asCAC, err := cac.NewWithDataSpan(sch.Data())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asCAC.Address().Equal(sch.Address()) {
+		t.Fatal("expected the CAC parse of SOC bytes to yield a different address")
+	}
+	if !cac.Valid(asCAC) {
+		t.Fatal("parsed CAC should be internally valid, which is exactly why Bee misaccepts it")
+	}
+}
+
+func TestGatewayPutInvalidChunkNoRequest(t *testing.T) {
+	var calls int32
+	_, g := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusCreated)
+	})
+	badData := newStampedChunk(t, "mismatched-data").Data()
+	bad := swarm.NewChunk(
+		swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)),
+		badData,
+	).WithStamp(fixedStamp())
+
+	err := g.Put(context.Background(), bad)
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("want ErrPermanent, got %v", err)
+	}
+	if errors.Is(err, ErrUnavailable) {
+		t.Fatalf("invalid chunk marked unavailable: %v", err)
+	}
+	if n := atomic.LoadInt32(&calls); n != 0 {
+		t.Fatalf("server saw %d requests for an invalid chunk, want 0", n)
 	}
 }
