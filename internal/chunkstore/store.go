@@ -16,7 +16,10 @@ type Store interface {
 
 var ErrNoStamp = errors.New("chunkstore: chunk has no stamp")
 
-// Stamper issues a stamp for a chunk address (control plane client, Phase 2).
+// Stamper issues a stamp for a chunk (control plane client, Phase 2). addr is
+// the chunk address the stamp's signature covers; idAddr is the identity
+// address Bee keys its local stamp slots by, so distinct SOC revisions of one
+// identity get distinct slots.
 type Stamper interface {
-	Stamp(ctx context.Context, addr swarm.Address) (swarm.Stamp, error)
+	Stamp(ctx context.Context, addr, idAddr swarm.Address) (swarm.Stamp, error)
 }

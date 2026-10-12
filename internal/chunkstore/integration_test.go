@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,16 +123,15 @@ const (
 	envBucketDepth  = "STAMP_BUCKET_DEPTH"
 )
 
-// beeStampAdapter adapts Bee's two-address postage.Stamper to our one-address
-// Stamper. The stamping decorator knows only the chunk address; the gateway
-// validates the signature against that same address. Bee's second (identity)
-// address is a local idempotency key only.
+// beeStampAdapter adapts Bee's two-address postage.Stamper to our Stamper. Bee
+// signs addr (the gateway validates the signature against it) and keys its
+// local StampItem slots by idAddr, which for a SOC is storage.IdentityAddress.
 type beeStampAdapter struct {
 	inner postage.Stamper
 }
 
-func (a beeStampAdapter) Stamp(_ context.Context, addr swarm.Address) (swarm.Stamp, error) {
-	return a.inner.Stamp(addr, addr)
+func (a beeStampAdapter) Stamp(_ context.Context, addr, idAddr swarm.Address) (swarm.Stamp, error) {
+	return a.inner.Stamp(addr, idAddr)
 }
 
 func TestGatewayRoundTrip(t *testing.T) {
@@ -151,7 +151,7 @@ func TestGatewayRoundTrip(t *testing.T) {
 
 	gateways, err := GatewaysFromEnv()
 	if err != nil {
-		t.Fatalf("%s: %v", EnvGateways, err)
+		t.Fatalf("%s: %s", EnvGateways, redact(err.Error()))
 	}
 	batchID, err := parseHex32(os.Getenv(envBatchID))
 	if err != nil {
@@ -198,11 +198,11 @@ func TestGatewayRoundTrip(t *testing.T) {
 
 	for i, ch := range chunks {
 		if err := putter.Put(ctx, ch); err != nil {
-			t.Fatalf("gateway round trip: put chunk %d: %v", i, err)
+			t.Fatalf("gateway round trip: put chunk %d: %s", i, redact(err.Error()))
 		}
 		got, err := gws.Get(ctx, ch.Address())
 		if err != nil {
-			t.Fatalf("gateway round trip: get chunk %d: %v", i, err)
+			t.Fatalf("gateway round trip: get chunk %d: %s", i, redact(err.Error()))
 		}
 		if !got.Address().Equal(ch.Address()) {
 			t.Fatalf("chunk %d: address = %s, want %s", i, got.Address(), ch.Address())
@@ -212,14 +212,68 @@ func TestGatewayRoundTrip(t *testing.T) {
 		}
 	}
 
+	// Two revisions of one SOC identity: same owner and id, different payloads.
+	// Bee signs the chunk address but keys slots by the identity address, so
+	// the two stamps must land in different slots. A second revision may be
+	// rejected by the gateway as already existing, so put only the first; the
+	// identity check is on the stamps themselves.
+	socID := randomBytes(t, swarm.HashSize)
+	rev1 := signedSOCWith(t, signer, socID, randomBytes(t, 128))
+	rev2 := signedSOCWith(t, signer, socID, randomBytes(t, 128))
+	id1, err := storage.IdentityAddress(rev1)
+	if err != nil {
+		t.Fatalf("identity address revision 1: %s", redact(err.Error()))
+	}
+	id2, err := storage.IdentityAddress(rev2)
+	if err != nil {
+		t.Fatalf("identity address revision 2: %s", redact(err.Error()))
+	}
+	if id1.Equal(id2) {
+		t.Fatal("precondition: revisions share an identity address")
+	}
+	st1, err := stamper.Stamp(ctx, rev1.Address(), id1)
+	if err != nil {
+		t.Fatalf("stamp revision 1: %s", redact(err.Error()))
+	}
+	st2, err := stamper.Stamp(ctx, rev2.Address(), id2)
+	if err != nil {
+		t.Fatalf("stamp revision 2: %s", redact(err.Error()))
+	}
+	if bytes.Equal(st1.Index(), st2.Index()) {
+		t.Fatalf("revision stamps share index %x; identity address is not the slot key", st1.Index())
+	}
+	if err := putter.Put(ctx, rev1); err != nil {
+		t.Fatalf("gateway round trip: put SOC revision 1: %s", redact(err.Error()))
+	}
+
 	absent, err := cac.New(randomBytes(t, 64))
 	if err != nil {
 		t.Fatalf("absent chunk: %v", err)
 	}
 	if _, err := gws.Get(ctx, absent.Address()); !errors.Is(err, storage.ErrNotFound) {
-		t.Fatalf("get unwritten address: want storage.ErrNotFound, got %v", err)
+		t.Fatalf("get unwritten address: want storage.ErrNotFound, got %s", redact(err.Error()))
 	}
 }
+
+// signedSOCWith builds a signed SOC for a fixed owner key and id.
+func signedSOCWith(t *testing.T, signer crypto.Signer, id, payload []byte) swarm.Chunk {
+	t.Helper()
+	wrapped, err := cac.New(payload)
+	if err != nil {
+		t.Fatalf("soc wrapped chunk: %v", err)
+	}
+	sch, err := soc.New(soc.ID(id), wrapped).Sign(signer)
+	if err != nil {
+		t.Fatalf("soc sign: %v", err)
+	}
+	return sch
+}
+
+// redactURL matches anything that looks like a gateway URL in diagnostics.
+var redactURL = regexp.MustCompile(`https?://\S+`)
+
+// redact replaces URL-like substrings so gateway error text never leaks a URL.
+func redact(s string) string { return redactURL.ReplaceAllString(s, "<url>") }
 
 // randomBytes returns n cryptographically random bytes.
 func randomBytes(t *testing.T, n int) []byte {
@@ -247,6 +301,13 @@ func parseHex32(s string) ([]byte, error) {
 // loadOwnerKey reads a 32-byte secp256k1 private key from a hex file. The error
 // never echoes the file path contents.
 func loadOwnerKey(path string) (*ecdsa.PrivateKey, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, errors.New("cannot stat key file")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("owner key file is group/world-accessible; chmod 600 it")
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, errors.New("cannot read key file")
