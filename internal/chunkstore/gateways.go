@@ -1,0 +1,253 @@
+package chunkstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/storage"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
+)
+
+var _ Store = (*Gateways)(nil)
+
+// Config tunes failover, health and concurrency. A zero field means "use the
+// DefaultConfig value".
+type Config struct {
+	FailAfter     int
+	Cooldown      time.Duration
+	MaxConcurrent int
+	Attempts      int
+	Backoff       time.Duration
+}
+
+// DefaultConfig returns the production defaults.
+func DefaultConfig() Config {
+	return Config{
+		FailAfter:     3,
+		Cooldown:      30 * time.Second,
+		MaxConcurrent: 8,
+		Attempts:      3,
+		Backoff:       100 * time.Millisecond,
+	}
+}
+
+func withDefaults(c Config) Config {
+	d := DefaultConfig()
+	if c.FailAfter <= 0 {
+		c.FailAfter = d.FailAfter
+	}
+	if c.Cooldown <= 0 {
+		c.Cooldown = d.Cooldown
+	}
+	if c.MaxConcurrent <= 0 {
+		c.MaxConcurrent = d.MaxConcurrent
+	}
+	if c.Attempts <= 0 {
+		c.Attempts = d.Attempts
+	}
+	if c.Backoff <= 0 {
+		c.Backoff = d.Backoff
+	}
+	return c
+}
+
+type health struct {
+	fails int
+	until time.Time
+}
+
+// GatewayHealth is a read-only snapshot of one gateway's health for ops.
+type GatewayHealth struct {
+	URL          string
+	Fails        int
+	CoolingUntil time.Time
+}
+
+// Gateways is an ordered list of HTTP gateways with failover, health and a
+// global concurrency cap. An empty list fails every call.
+type Gateways struct {
+	gws    []*Gateway
+	cfg    Config
+	sem    chan struct{}
+	mu     sync.Mutex
+	health []health
+	now    func() time.Time
+}
+
+// NewGateways builds the list. Zero Config fields take DefaultConfig values.
+func NewGateways(gws []*Gateway, cfg Config) *Gateways {
+	cfg = withDefaults(cfg)
+	return &Gateways{
+		gws:    gws,
+		cfg:    cfg,
+		sem:    make(chan struct{}, cfg.MaxConcurrent),
+		health: make([]health, len(gws)),
+		now:    time.Now,
+	}
+}
+
+func (g *Gateways) Put(ctx context.Context, ch swarm.Chunk) error {
+	if len(g.gws) == 0 {
+		return fmt.Errorf("%w: no gateways configured", ErrUnavailable)
+	}
+	order := g.tryOrder()
+	var lastErr error
+	for attempt := 0; attempt < g.cfg.Attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		i := order[attempt%len(order)]
+		err := g.attemptPut(ctx, i, ch)
+		if err == nil {
+			g.succeed(i)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A permanent error is about the chunk or stamp, not the gateway.
+		if errors.Is(err, ErrPermanent) || errors.Is(err, ErrNoStamp) {
+			return err
+		}
+		if errors.Is(err, ErrUnavailable) {
+			g.fail(i)
+		}
+		lastErr = err
+		if attempt < g.cfg.Attempts-1 {
+			if err := sleepCtx(ctx, g.cfg.Backoff); err != nil {
+				return err
+			}
+		}
+	}
+	return fmt.Errorf("%w: all %d attempts failed: %v", ErrUnavailable, g.cfg.Attempts, lastErr)
+}
+
+func (g *Gateways) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	if len(g.gws) == 0 {
+		return nil, fmt.Errorf("%w: no gateways configured", ErrUnavailable)
+	}
+	var sawFailure, sawOther bool
+	notFound, tried := 0, 0
+	for _, i := range g.tryOrder() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ch, err := g.attemptGet(ctx, i, a)
+		tried++
+		if err == nil {
+			g.succeed(i)
+			return ch, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, storage.ErrNotFound):
+			notFound++
+		case errors.Is(err, ErrUnavailable), errors.Is(err, ErrPermanent):
+			g.fail(i)
+			sawFailure = true
+		default:
+			sawOther = true
+		}
+	}
+	if sawFailure || sawOther || tried == 0 || notFound != tried {
+		return nil, fmt.Errorf("%w: no gateway returned chunk %s", ErrUnavailable, a)
+	}
+	return nil, storage.ErrNotFound
+}
+
+func (g *Gateways) Health() []GatewayHealth {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]GatewayHealth, len(g.gws))
+	for i, gw := range g.gws {
+		out[i] = GatewayHealth{URL: gw.URL(), Fails: g.health[i].fails, CoolingUntil: g.health[i].until}
+	}
+	return out
+}
+
+// tryOrder lists gateway indexes: eligible ones in order, or every gateway
+// (still in order) when all are cooling down, so a call always makes a request.
+func (g *Gateways) tryOrder() []int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	order := make([]int, 0, len(g.gws))
+	var cooling []int
+	for i := range g.gws {
+		if g.health[i].until.After(now) {
+			cooling = append(cooling, i)
+		} else {
+			order = append(order, i)
+		}
+	}
+	if len(order) == 0 {
+		return cooling
+	}
+	return order
+}
+
+func (g *Gateways) succeed(i int) {
+	g.mu.Lock()
+	g.health[i] = health{}
+	g.mu.Unlock()
+}
+
+func (g *Gateways) fail(i int) {
+	g.mu.Lock()
+	h := &g.health[i]
+	h.fails++
+	if h.fails >= g.cfg.FailAfter {
+		h.until = g.now().Add(g.cfg.Cooldown)
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateways) attemptPut(ctx context.Context, i int, ch swarm.Chunk) error {
+	if err := g.guard(ctx); err != nil {
+		return err
+	}
+	err := g.gws[i].Put(ctx, ch)
+	g.release()
+	return err
+}
+
+func (g *Gateways) attemptGet(ctx context.Context, i int, a swarm.Address) (swarm.Chunk, error) {
+	if err := g.guard(ctx); err != nil {
+		return nil, err
+	}
+	ch, err := g.gws[i].Get(ctx, a)
+	g.release()
+	return ch, err
+}
+
+// guard holds one concurrency slot for the duration of a single gateway
+// request; it is released before any backoff sleep.
+func (g *Gateways) guard(ctx context.Context) error {
+	select {
+	case g.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *Gateways) release() { <-g.sem }
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return ctx.Err()
+	}
+}
