@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -17,7 +18,6 @@ const (
 	sqliteCodeBusy         = 5   // SQLITE_BUSY: database file is locked
 	sqliteCodeLocked       = 6   // SQLITE_LOCKED: table in the database is locked
 	sqliteCodeLockedShared = 262 // SQLITE_LOCKED | (1 << 8): shared-cache table lock
-	writeTxMaxAttempts     = 20
 )
 
 // isBusyOrLocked reports whether err is a SQLite busy/locked conflict that a
@@ -40,8 +40,10 @@ func isBusyOrLocked(err error) bool {
 		strings.Contains(msg, "sqlite_locked")
 }
 
-// waitBackoff sleeps base<<(attempt-1) (capped at max) or returns ctx.Err()
-// when the context is cancelled first.
+// waitBackoff sleeps a jittered exponential backoff (equal jitter: the delay is
+// randomised within the upper half of base<<(attempt-1), capped at max) or
+// returns ctx.Err() when the context is cancelled first. The jitter stops two
+// writers that keep colliding from retrying in lockstep and starving each other.
 func waitBackoff(ctx context.Context, attempt int, base, max time.Duration) error {
 	shift := attempt - 1
 	if shift > 16 {
@@ -50,6 +52,10 @@ func waitBackoff(ctx context.Context, attempt int, base, max time.Duration) erro
 	d := base << shift
 	if d > max {
 		d = max
+	}
+	if d > 0 {
+		half := d / 2
+		d = half + time.Duration(rand.Int63n(int64(half)+1))
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -68,18 +74,96 @@ type commitError struct{ err error }
 func (e *commitError) Error() string { return "stamper: commit: " + e.err.Error() }
 func (e *commitError) Unwrap() error { return e.err }
 
-// writeTx runs fn in a SQLite write transaction on ONE pinned connection.
-// The transaction opens with BEGIN IMMEDIATE so the write lock is taken up
-// front. fn returns a callback run ONLY after COMMIT succeeds, which is where
-// the caller folds its overlay into in-memory state. Busy/locked conflicts
-// retry the COMPLETE transaction on a fresh connection with a bounded backoff
-// honouring ctx; rollback is best-effort on every failure and the connection is
-// closed after each attempt.
+// runAttempt executes ONE write transaction attempt on a pinned connection and
+// reports whether the failure was retryable. A panic in fn, in the test hook or
+// in the post-commit fold propagates only after the deferred cleanup has rolled
+// the transaction back (best-effort) and closed the connection, so the physical
+// connection is never returned to the pool mid-transaction and no write lock is
+// left held.
+func (s *Service) runAttempt(ctx context.Context, fn func(ctx context.Context, c *sql.Conn) (func(), error)) (retry bool, err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		// context.WithoutCancel so a cancelled/deadline ctx cannot skip the
+		// rollback; its error is ignored because this attempt is discarded.
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
+		_ = conn.Close()
+	}()
+
+	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, cerr
+		}
+		return isBusyOrLocked(err), err
+	}
+
+	postCommit, fnErr := fn(ctx, conn)
+	if fnErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, cerr
+		}
+		return isBusyOrLocked(fnErr), fnErr
+	}
+
+	if s.commitHook != nil {
+		if hookErr := s.commitHook(conn); hookErr != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return false, cerr
+			}
+			// Nothing is durable yet: a busy conflict retries the whole
+			// closure; anything else is a hard failure.
+			return isBusyOrLocked(hookErr), hookErr
+		}
+	}
+
+	if _, commitErr := conn.ExecContext(ctx, `commit`); commitErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, &commitError{cerr}
+		}
+		// A busy COMMIT leaves the transaction uncommitted, so a retry is safe.
+		if isBusyOrLocked(commitErr) {
+			return true, commitErr
+		}
+		return false, &commitError{commitErr}
+	}
+
+	// The commit is durable from here. A post-commit test hook can report an
+	// error anyway, modelling a client that cannot tell whether it committed.
+	if s.afterCommitHook != nil {
+		if hookErr := s.afterCommitHook(conn); hookErr != nil {
+			return false, &commitError{hookErr}
+		}
+	}
+
+	if postCommit != nil {
+		postCommit()
+	}
+	done = true
+	_ = conn.Close()
+	return false, nil
+}
+
+// writeTx runs fn in a SQLite write transaction on ONE pinned connection. The
+// transaction opens with BEGIN IMMEDIATE so the write lock is taken up front.
+// fn returns a callback run ONLY after COMMIT succeeds, which is where the
+// caller folds its overlay into in-memory state. Busy/locked conflicts retry
+// the COMPLETE transaction on a fresh connection with a bounded, jittered
+// backoff honouring ctx and a total wall-clock MaxWait bound.
+//
+// Shared SQLite writers can still starve each other; the HTTP wiring task adds
+// a shared write gate (Options.WriteGate) rather than an arbiter here.
 func (s *Service) writeTx(ctx context.Context, fn func(ctx context.Context, c *sql.Conn) (func(), error)) error {
 	const (
 		baseBackoff = time.Millisecond
 		maxBackoff  = 50 * time.Millisecond
 	)
+	start := time.Now()
 	var attempt int
 	for {
 		if err := ctx.Err(); err != nil {
@@ -87,77 +171,18 @@ func (s *Service) writeTx(ctx context.Context, fn func(ctx context.Context, c *s
 		}
 		attempt++
 
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
+		retry, err := s.runAttempt(ctx, fn)
+		if err == nil {
+			return nil
+		}
+		if !retry {
 			return err
 		}
-
-		if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
-			_ = conn.Close()
-			if cerr := ctx.Err(); cerr != nil {
-				return cerr
-			}
-			if !isBusyOrLocked(err) {
-				return err
-			}
-			if attempt >= writeTxMaxAttempts {
-				return fmt.Errorf("stamper: write transaction: %w", err)
-			}
-			if werr := waitBackoff(ctx, attempt, baseBackoff, maxBackoff); werr != nil {
-				return werr
-			}
-			continue
+		if s.maxWait > 0 && time.Since(start) >= s.maxWait {
+			return fmt.Errorf("stamper: write lock not acquired within %s: %w", s.maxWait, ErrBusyTimeout)
 		}
-
-		postCommit, fnErr := fn(ctx, conn)
-		if fnErr != nil {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
-			_ = conn.Close()
-			if cerr := ctx.Err(); cerr != nil {
-				return cerr
-			}
-			if !isBusyOrLocked(fnErr) {
-				return fnErr
-			}
-			if attempt >= writeTxMaxAttempts {
-				return fmt.Errorf("stamper: write transaction: %w", fnErr)
-			}
-			if werr := waitBackoff(ctx, attempt, baseBackoff, maxBackoff); werr != nil {
-				return werr
-			}
-			continue
+		if werr := waitBackoff(ctx, attempt, baseBackoff, maxBackoff); werr != nil {
+			return werr
 		}
-
-		if s.commitHook != nil {
-			if hookErr := s.commitHook(conn); hookErr != nil {
-				_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
-				_ = conn.Close()
-				return &commitError{hookErr}
-			}
-		}
-
-		if _, commitErr := conn.ExecContext(ctx, `commit`); commitErr != nil {
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
-			_ = conn.Close()
-			if cerr := ctx.Err(); cerr != nil {
-				return &commitError{cerr}
-			}
-			if !isBusyOrLocked(commitErr) {
-				return &commitError{commitErr}
-			}
-			if attempt >= writeTxMaxAttempts {
-				return &commitError{fmt.Errorf("stamper: write transaction: %w", commitErr)}
-			}
-			if werr := waitBackoff(ctx, attempt, baseBackoff, maxBackoff); werr != nil {
-				return &commitError{werr}
-			}
-			continue
-		}
-
-		_ = conn.Close()
-		if postCommit != nil {
-			postCommit()
-		}
-		return nil
 	}
 }

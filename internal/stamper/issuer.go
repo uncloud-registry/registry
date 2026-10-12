@@ -18,7 +18,8 @@ var (
 	ErrBatchUnknown = errors.New("stamper: batch unknown")
 	ErrBatchExpired = errors.New("stamper: batch expired")
 	ErrTooManyItems = errors.New("stamper: too many items")
-	ErrIDConflict   = errors.New("stamper: id already reserved in another bucket")
+	ErrIDConflict   = errors.New("stamper: id already reserved with a different address")
+	ErrBusyTimeout  = errors.New("stamper: write lock wait timed out")
 )
 
 // Item is one reservation request: the bucket comes from Addr, the dedupe key
@@ -35,14 +36,27 @@ type Reservation struct {
 	Reused        bool
 }
 
-// Options tunes a Service. Now defaults to time.Now and IdleEvict to 10 minutes.
+// Options tunes a Service. Now defaults to time.Now, IdleEvict to 10 minutes
+// and MaxWait to 30 seconds.
 type Options struct {
 	Now       func() time.Time
 	IdleEvict time.Duration
+	// MaxWait bounds the total wall-clock time Reserve spends acquiring the
+	// SQLite write lock across all attempts; exceeding it returns ErrBusyTimeout.
+	MaxWait time.Duration
+	// WriteGate, when non-nil, is held for the whole transaction attempt loop so
+	// callers (e.g. the HTTP wiring) can serialise this writer with other
+	// writers through one shared gate.
+	WriteGate sync.Locker
 }
 
-// slot is one in-memory reservation: bucket plus the within-bucket counter.
-type slot struct{ bucket, idx uint32 }
+// slot is one in-memory reservation: bucket, within-bucket counter and the
+// original address. The address is kept so a reused ID can only be honoured for
+// the exact same address (+32 bytes per cached entry).
+type slot struct {
+	bucket, idx uint32
+	addr        [32]byte
+}
 
 // batchState is the lazily built in-memory index for one batch. Its mutex is
 // the per-batch single-writer lock, held across a whole Reserve call.
@@ -69,13 +83,23 @@ type Service struct {
 	db        *sql.DB
 	now       func() time.Time
 	idleEvict time.Duration
+	maxWait   time.Duration
+	writeGate sync.Locker
 
 	mu     sync.Mutex
 	states map[[32]byte]*batchState
 
 	// commitHook is TEST-ONLY: it runs immediately before COMMIT and, if it
-	// returns an error, forces the commit to fail. Production never sets it.
+	// returns an error, forces the commit to fail (nothing is durable). A
+	// busy-classified error retries the whole closure. Production never sets it.
 	commitHook func(c *sql.Conn) error
+	// afterCommitHook is TEST-ONLY: it runs immediately AFTER a real COMMIT and
+	// lets a test report an error even though the rows are durable, modelling a
+	// commit whose outcome is unknown to the client. Production never sets it.
+	afterCommitHook func(c *sql.Conn) error
+	// reserveHook is TEST-ONLY: it runs at the start of the transaction closure.
+	// Production never sets it.
+	reserveHook func()
 }
 
 // NewService builds a reservation Service. Idle batches are evicted lazily by a
@@ -85,6 +109,8 @@ func NewService(db *sql.DB, opts Options) *Service {
 		db:        db,
 		now:       opts.Now,
 		idleEvict: opts.IdleEvict,
+		maxWait:   opts.MaxWait,
+		writeGate: opts.WriteGate,
 		states:    map[[32]byte]*batchState{},
 	}
 	if s.now == nil {
@@ -92,6 +118,9 @@ func NewService(db *sql.DB, opts Options) *Service {
 	}
 	if s.idleEvict <= 0 {
 		s.idleEvict = 10 * time.Minute
+	}
+	if s.maxWait <= 0 {
+		s.maxWait = 30 * time.Second
 	}
 	return s
 }
@@ -118,10 +147,29 @@ func (s *Service) Reserve(ctx context.Context, batchID [32]byte, items []Item) (
 	s.sweepIdle(now)
 	st := s.acquire(batchID, now)
 	defer st.mu.Unlock()
+	// A panic must not leave a half-derived batch cached; drop it while the
+	// batch mutex is still held, then re-raise.
+	defer func() {
+		if r := recover(); r != nil {
+			st.reset()
+			panic(r)
+		}
+	}()
+
+	if s.writeGate != nil {
+		s.writeGate.Lock()
+		defer s.writeGate.Unlock()
+	}
 
 	var out []Reservation
 	err := s.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
-		batch, err := readBatch(ctx, c, batchID, now)
+		if s.reserveHook != nil {
+			s.reserveHook()
+		}
+		// Sample the clock inside the attempt, right before reading the batch
+		// row, so a wait on the batch mutex or a retry cannot serve a batch
+		// that expired in the meantime.
+		batch, err := readBatch(ctx, c, batchID, s.now())
 		if err != nil {
 			return nil, err
 		}
@@ -238,15 +286,15 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 	var lastSeq int64
 
 	rows, err := c.QueryContext(ctx,
-		`select seq, id_addr, bucket, idx from stamp_items where batch_id = ?`, batchID[:])
+		`select seq, id_addr, addr, bucket, idx from stamp_items where batch_id = ?`, batchID[:])
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var seq, bucket, idx int64
-		var raw []byte
-		if err := rows.Scan(&seq, &raw, &bucket, &idx); err != nil {
+		var raw, rawAddr []byte
+		if err := rows.Scan(&seq, &raw, &rawAddr, &bucket, &idx); err != nil {
 			return 0, nil, nil, err
 		}
 		if bucket < 0 || bucket >= int64(len(counts)) {
@@ -258,10 +306,14 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 		if len(raw) != 32 {
 			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored id_addr has length %d, want 32", batchID, len(raw))
 		}
-		var id [32]byte
+		if len(rawAddr) != 32 {
+			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored addr has length %d, want 32", batchID, len(rawAddr))
+		}
+		var id, a [32]byte
 		copy(id[:], raw)
+		copy(a[:], rawAddr)
 		b := uint32(bucket)
-		byID[id] = slot{b, uint32(idx)}
+		byID[id] = slot{bucket: b, idx: uint32(idx), addr: a}
 		if uint32(idx)+1 > counts[b] {
 			counts[b] = uint32(idx) + 1
 		}
@@ -296,15 +348,15 @@ func (b *batchState) reserve(ctx context.Context, c *sql.Conn, batch Batch, item
 	for _, it := range items {
 		bk := toBucket(batch.BucketDepth, it.Addr)
 		if sl, ok := b.byID[it.ID]; ok {
-			if sl.bucket != bk {
-				return nil, nil, fmt.Errorf("%w: id %x stored in bucket %d but addr hashes to %d", ErrIDConflict, it.ID, sl.bucket, bk)
+			if sl.addr != it.Addr {
+				return nil, nil, fmt.Errorf("%w: id %x stored with addr %x but presented addr %x", ErrIDConflict, it.ID, sl.addr, it.Addr)
 			}
 			out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: sl.bucket, Index: sl.idx, Reused: true})
 			continue
 		}
 		if sl, ok := pendingID[it.ID]; ok {
-			if sl.bucket != bk {
-				return nil, nil, fmt.Errorf("%w: id %x reserved earlier in this call in bucket %d but addr hashes to %d", ErrIDConflict, it.ID, sl.bucket, bk)
+			if sl.addr != it.Addr {
+				return nil, nil, fmt.Errorf("%w: id %x reserved earlier in this call with addr %x but presented addr %x", ErrIDConflict, it.ID, sl.addr, it.Addr)
 			}
 			out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: sl.bucket, Index: sl.idx, Reused: true})
 			continue
@@ -318,7 +370,7 @@ func (b *batchState) reserve(ctx context.Context, c *sql.Conn, batch Batch, item
 			return nil, nil, err
 		}
 		pendingCount[bk]++
-		pendingID[it.ID] = slot{bk, cnt}
+		pendingID[it.ID] = slot{bucket: bk, idx: cnt, addr: it.Addr}
 		out = append(out, Reservation{Addr: it.Addr, ID: it.ID, Bucket: bk, Index: cnt, Seq: nextSeq})
 	}
 
