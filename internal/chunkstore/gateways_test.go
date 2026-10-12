@@ -658,72 +658,6 @@ func TestGatewaysPanicSafeSemaphore(t *testing.T) {
 	}
 }
 
-// TestGatewaysSingleProbeAfterCooldown ensures only one caller probes a gateway
-// whose cooldown has expired; concurrent callers must see it as cooling.
-func TestGatewaysSingleProbeAfterCooldown(t *testing.T) {
-	release := make(chan struct{})
-	var closeRelease sync.Once
-	unblock := func() { closeRelease.Do(func() { close(release) }) }
-	arrived := make(chan struct{}, 16)
-	var hits int32
-	var phase atomic.Int32 // 0 = unavailable, 1 = block then not found
-
-	g0srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		if phase.Load() == 0 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		select {
-		case arrived <- struct{}{}:
-		default:
-		}
-		<-release
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(func() { unblock(); g0srv.Close() })
-	g1 := newBee(t)
-
-	cur := time.Now()
-	g := NewGateways([]*Gateway{NewGateway(g0srv.URL, g0srv.Client()), g1.gw}, Config{
-		FailAfter: 1, Cooldown: time.Hour, MaxConcurrent: 16,
-	})
-	g.now = func() time.Time { return cur }
-
-	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("prime failure: want ErrUnavailable, got %v", err)
-	}
-	if h := g.Health(); h[0].Fails != 1 {
-		t.Fatalf("prime: fails = %d, want 1", h[0].Fails)
-	}
-	primeHits := atomic.LoadInt32(&hits)
-
-	cur = cur.Add(2 * time.Hour) // past the cooldown
-	phase.Store(1)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = g.Get(context.Background(), swarm.ZeroAddress)
-		}()
-	}
-	select {
-	case <-arrived:
-	case <-time.After(5 * time.Second):
-		unblock()
-		waitOrFatal(t, &wg, 5*time.Second)
-		t.Fatal("no probe reached the cooling gateway")
-	}
-	unblock()
-
-	waitOrFatal(t, &wg, 5*time.Second)
-	if n := atomic.LoadInt32(&hits); n != primeHits+1 {
-		t.Fatalf("requests to cooling gateway = %d, want exactly 1 probe after %d", n-primeHits, primeHits)
-	}
-}
-
 // TestGatewaysNotFoundResetsFailureCount: a 404 proves the gateway answered,
 // so it must reset fails/until and stop a fail-404-fail sequence from cooling.
 func TestGatewaysNotFoundResetsFailureCount(t *testing.T) {
@@ -922,7 +856,7 @@ func TestGatewaysPerGatewayConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _, _ = g.attemptGet(context.Background(), i%3,
+			_, _ = g.attemptGet(context.Background(), i%3,
 				swarm.NewAddress(make([]byte, swarm.HashSize)))
 		}(i)
 	}
@@ -950,103 +884,6 @@ func waitOrFatal(t *testing.T, wg *sync.WaitGroup, d time.Duration) {
 	}
 }
 
-// waitFor polls cond until it holds or the deadline elapses.
-func waitFor(t *testing.T, cond func() bool, d time.Duration) {
-	t.Helper()
-	deadline := time.After(d)
-	for !cond() {
-		select {
-		case <-deadline:
-			t.Fatal("condition not met in time")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-}
-
-// TestGatewaysProbeNotBurnedBySibling: a healthy first gateway answers, so a
-// half-open sibling must not have its cooldown renewed (probe not burned).
-func TestGatewaysProbeNotBurnedBySibling(t *testing.T) {
-	g0, g1 := newBee(t), newBee(t)
-	cur := time.Now()
-	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{
-		FailAfter: 1, Cooldown: time.Hour, Attempts: 1, Backoff: time.Millisecond,
-	})
-	g.now = func() time.Time { return cur }
-	expired := cur.Add(-time.Minute)
-	g.mu.Lock()
-	g.health[1] = health{fails: 1, until: expired}
-	g.mu.Unlock()
-
-	if err := g.Put(context.Background(), newStampedChunk(t, "sibling")); err != nil {
-		t.Fatal(err)
-	}
-	if g0.hits.Load() != 1 || g1.hits.Load() != 0 {
-		t.Fatalf("hits g0=%d g1=%d, want 1/0", g0.hits.Load(), g1.hits.Load())
-	}
-	if h := g.Health(); !h[1].CoolingUntil.Equal(expired) {
-		t.Fatalf("sibling probe burned: until=%v, want %v", h[1].CoolingUntil, expired)
-	}
-}
-
-// TestGatewaysCancelledProbeNotBurned: a probe cancelled by the parent context
-// must not burn the half-open gateway; the next call probes it immediately.
-func TestGatewaysCancelledProbeNotBurned(t *testing.T) {
-	release := make(chan struct{})
-	var closeOnce sync.Once
-	unblock := func() { closeOnce.Do(func() { close(release) }) }
-	var g0hits int32
-	g0srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&g0hits, 1)
-		<-release
-		w.WriteHeader(http.StatusCreated)
-	}))
-	t.Cleanup(func() { unblock(); g0srv.Close() })
-	g1 := newBee(t)
-
-	cur := time.Now()
-	g := NewGateways([]*Gateway{NewGateway(g0srv.URL, g0srv.Client()), g1.gw}, Config{
-		FailAfter: 1, Cooldown: time.Hour, Attempts: 1,
-		Backoff: time.Millisecond, RequestTimeout: time.Hour,
-	})
-	g.now = func() time.Time { return cur }
-	expired := cur.Add(-time.Minute)
-	g.mu.Lock()
-	g.health[0] = health{fails: 1, until: expired}
-	g.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- g.Put(ctx, newStampedChunk(t, "probe-cancel")) }()
-	waitFor(t, func() bool { return atomic.LoadInt32(&g0hits) == 1 }, 5*time.Second)
-	cancel()
-	var err error
-	select {
-	case err = <-errCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled probe did not return")
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("want context.Canceled, got %v", err)
-	}
-	if h := g.Health(); h[0].CoolingUntil.After(cur) {
-		t.Fatalf("probe burned after cancel: until=%v, want <= %v", h[0].CoolingUntil, cur)
-	}
-
-	// The gateway is still half-open: the next call must probe it again.
-	doneCh := make(chan error, 1)
-	go func() { doneCh <- g.Put(context.Background(), newStampedChunk(t, "probe-again")) }()
-	waitFor(t, func() bool { return atomic.LoadInt32(&g0hits) == 2 }, 5*time.Second)
-	unblock()
-	select {
-	case err = <-doneCh:
-		if err != nil {
-			t.Fatalf("second probe: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("second probe did not finish")
-	}
-}
-
 func TestGatewaysCopiesSlice(t *testing.T) {
 	g0, g1 := newBee(t), newBee(t)
 	in := []*Gateway{g0.gw}
@@ -1055,4 +892,186 @@ func TestGatewaysCopiesSlice(t *testing.T) {
 	if g.gws[0] != g0.gw {
 		t.Fatal("NewGateways did not copy the input slice")
 	}
+}
+
+// TestGatewaysCooldownHerdBounded: after a cooldown expires many callers may
+// all probe at once, but the per-gateway limiter caps the herd at MaxConcurrent.
+// The server blocks every request, so with the limiter only MaxConcurrent can
+// ever be in flight; without it all herd callers pile up.
+func TestGatewaysCooldownHerdBounded(t *testing.T) {
+	const herd = 12
+	const limit = 3
+	var inFlight, peak int32
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	phase := atomic.Int32{} // 0 = unavailable, 1 = block until released
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if phase.Load() == 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		n := atomic.AddInt32(&inFlight, 1)
+		for {
+			m := atomic.LoadInt32(&peak)
+			if n <= m || atomic.CompareAndSwapInt32(&peak, m, n) {
+				break
+			}
+		}
+		<-release
+		atomic.AddInt32(&inFlight, -1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }); srv.Close() })
+
+	cur := time.Now()
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+		FailAfter: 1, Cooldown: time.Hour, MaxConcurrent: limit,
+	})
+	g.now = func() time.Time { return cur }
+
+	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("prime failure: want ErrUnavailable, got %v", err)
+	}
+	if h := g.Health(); h[0].Fails != 1 || h[0].CoolingUntil.IsZero() {
+		t.Fatalf("prime: gateway not cooling: %+v", h[0])
+	}
+
+	cur = cur.Add(2 * time.Hour) // past the cooldown
+	phase.Store(1)
+
+	var wg sync.WaitGroup
+	for i := 0; i < herd; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := g.Get(context.Background(), swarm.ZeroAddress); err == nil {
+				t.Errorf("get returned a chunk, want a result error")
+			}
+		}()
+	}
+
+	// Wait (bounded) until the limiter admits its cap, then let any surplus
+	// pile up before sampling the peak; release so all 12 can finish.
+	deadline := time.After(5 * time.Second)
+	for atomic.LoadInt32(&inFlight) < limit {
+		select {
+		case <-deadline:
+			releaseOnce.Do(func() { close(release) })
+			waitOrFatal(t, &wg, 5*time.Second)
+			t.Fatal("limiter never admitted its cap")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	got := atomic.LoadInt32(&peak)
+	releaseOnce.Do(func() { close(release) })
+	waitOrFatal(t, &wg, 5*time.Second)
+	if got != limit {
+		t.Fatalf("peak concurrent requests = %d, want %d (MaxConcurrent)", got, limit)
+	}
+}
+
+// TestGatewaysRecooldownAfterOneFailure: once a cooldown expires, one failure
+// re-cools the gateway immediately (the old fails count is not reset on
+// expiry), so later calls skip it while a healthy alternative exists.
+func TestGatewaysRecooldownAfterOneFailure(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	g0.status.Store(http.StatusServiceUnavailable)
+	cur := time.Now()
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{
+		FailAfter: 1, Cooldown: time.Hour, Attempts: 2, Backoff: time.Millisecond,
+	})
+	g.now = func() time.Time { return cur }
+	g.mu.Lock()
+	g.health[0] = health{fails: 1, until: cur.Add(-time.Minute)}
+	g.mu.Unlock()
+
+	if err := g.Put(context.Background(), newStampedChunk(t, "re-cool")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if h := g.Health(); !h[0].CoolingUntil.After(cur) {
+		t.Fatalf("one failure after expiry did not re-cool: %+v", h[0])
+	}
+	if g0.hits.Load() != 1 {
+		t.Fatalf("first gateway hits = %d, want 1", g0.hits.Load())
+	}
+
+	hits0 := g0.hits.Load()
+	if err := g.Put(context.Background(), newStampedChunk(t, "skip")); err != nil {
+		t.Fatalf("second put: %v", err)
+	}
+	if g0.hits.Load() != hits0 {
+		t.Fatalf("re-cooling gateway received a request: hits=%d want %d", g0.hits.Load(), hits0)
+	}
+}
+
+// TestGatewaysPutAlwaysMakesRequests: a cooling gateway is skipped while a
+// healthy alternative exists, but every attempt still makes exactly one
+// request; with all gateways cooling the request is made anyway.
+func TestGatewaysPutAlwaysMakesRequests(t *testing.T) {
+	t.Run("cooling-with-alternative", func(t *testing.T) {
+		g0, g1 := newBee(t), newBee(t)
+		cur := time.Now()
+		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{
+			FailAfter: 1, Cooldown: time.Hour, Attempts: 1, Backoff: time.Millisecond,
+		})
+		g.now = func() time.Time { return cur }
+		g.mu.Lock()
+		g.health[0] = health{fails: 1, until: cur.Add(time.Hour)}
+		g.mu.Unlock()
+
+		if err := g.Put(context.Background(), newStampedChunk(t, "alt")); err != nil {
+			t.Fatal(err)
+		}
+		if g0.hits.Load() != 0 || g1.hits.Load() != 1 {
+			t.Fatalf("hits g0=%d g1=%d, want 0/1", g0.hits.Load(), g1.hits.Load())
+		}
+	})
+
+	t.Run("all-cooling", func(t *testing.T) {
+		g0, g1 := newBee(t), newBee(t)
+		g0.status.Store(http.StatusServiceUnavailable)
+		g1.status.Store(http.StatusServiceUnavailable)
+		cur := time.Now()
+		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{
+			FailAfter: 1, Cooldown: time.Hour, Attempts: 1, Backoff: time.Millisecond,
+		})
+		g.now = func() time.Time { return cur }
+		cooling := cur.Add(time.Hour)
+		g.mu.Lock()
+		g.health[0] = health{fails: 1, until: cooling}
+		g.health[1] = health{fails: 1, until: cooling}
+		g.mu.Unlock()
+
+		if err := g.Put(context.Background(), newStampedChunk(t, "all")); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("want ErrUnavailable, got %v", err)
+		}
+		if total := g0.hits.Load() + g1.hits.Load(); total != 1 {
+			t.Fatalf("requests = %d, want exactly 1 while all cooling", total)
+		}
+	})
+}
+
+// TestGatewaysGetNotFoundOnlyIfAllAsked: NotFound is returned only when every
+// tried gateway answered 404; any other outcome is ErrUnavailable.
+func TestGatewaysGetNotFoundOnlyIfAllAsked(t *testing.T) {
+	t.Run("both-404", func(t *testing.T) {
+		g0, g1 := newBee(t), newBee(t)
+		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
+		if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("want ErrNotFound, got %v", err)
+		}
+	})
+	t.Run("503-then-404", func(t *testing.T) {
+		g0, g1 := newBee(t), newBee(t)
+		g0.status.Store(http.StatusServiceUnavailable)
+		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
+		_, err := g.Get(context.Background(), swarm.ZeroAddress)
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("want ErrUnavailable, got %v", err)
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("NotFound returned though presence was not disproven: %v", err)
+		}
+	})
 }
