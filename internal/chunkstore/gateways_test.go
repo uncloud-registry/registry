@@ -184,6 +184,12 @@ func TestGatewaysGetFailover(t *testing.T) {
 	g1.putDirect(t, ch)
 	before := g1.hits.Load()
 	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
+	// Seed a failure so the 404 must actively reset the count, not just leave
+	// it at zero.
+	g.fail(0)
+	if h := g.Health(); h[0].Fails != 1 {
+		t.Fatalf("seed: fails = %d, want 1", h[0].Fails)
+	}
 	got, err := g.Get(context.Background(), ch.Address())
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +201,7 @@ func TestGatewaysGetFailover(t *testing.T) {
 		t.Fatalf("hits g0=%d g1=%d, want 1/%d", g0.hits.Load(), g1.hits.Load(), before+1)
 	}
 	if h := g.Health(); h[0].Fails != 0 {
-		t.Fatalf("404 penalised health: %+v", h[0])
+		t.Fatalf("404 did not reset health: %+v", h[0])
 	}
 }
 
@@ -254,6 +260,8 @@ func TestGatewaysAllCoolingStillRequests(t *testing.T) {
 
 func TestGatewaysMaxConcurrent(t *testing.T) {
 	var inFlight, max int32
+	var releaseOnce sync.Once
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&inFlight, 1)
 		for {
@@ -262,11 +270,15 @@ func TestGatewaysMaxConcurrent(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		// Barrier: release once the cap is exercised, no timing overlap.
+		if n >= 2 {
+			releaseOnce.Do(func() { close(release) })
+		}
+		<-release
 		atomic.AddInt32(&inFlight, -1)
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }); srv.Close() })
 
 	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{MaxConcurrent: 2})
 	var wg sync.WaitGroup
@@ -277,11 +289,15 @@ func TestGatewaysMaxConcurrent(t *testing.T) {
 			_, _ = g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
 		}()
 	}
-	wg.Wait()
-	if m := atomic.LoadInt32(&max); m > 2 {
-		t.Fatalf("max in flight = %d, want <= 2", m)
-	} else if m < 2 {
-		t.Fatalf("max in flight = %d, want the cap to be exercised (2)", m)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gets did not finish")
+	}
+	if m := atomic.LoadInt32(&max); m != 2 {
+		t.Fatalf("max in flight = %d, want 2", m)
 	}
 }
 
@@ -320,9 +336,18 @@ func TestGatewaysCancelDuringBackoff(t *testing.T) {
 	errCh := make(chan error, 1)
 	begin := time.Now()
 	go func() { errCh <- g.Put(ctx, newStampedChunk(t, "cancel-backoff")) }()
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("put did not start a request")
+	}
 	cancel()
-	err := <-errCh
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not interrupt backoff within 5s")
+	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}
@@ -410,6 +435,108 @@ func TestGatewaysRace(t *testing.T) {
 	wg.Wait()
 }
 
+// hangingServer blocks every request until the test ends, so calls can only
+// finish via their own timeout/cancellation; the release channel keeps
+// httptest Close from hanging.
+func hangingServer(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		<-release
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	return srv, &hits
+}
+
+func TestGatewaysRequestTimeoutPut(t *testing.T) {
+	srv, hits := hangingServer(t)
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+		RequestTimeout: 30 * time.Millisecond, Backoff: time.Millisecond,
+	})
+	err := g.Put(context.Background(), newStampedChunk(t, "timeout"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Fatalf("timeout marked permanent: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("original deadline error not reachable: %v", err)
+	}
+	if n := atomic.LoadInt32(hits); n != 3 {
+		t.Fatalf("requests = %d, want exactly Attempts (3)", n)
+	}
+	if h := g.Health(); h[0].Fails != 3 {
+		t.Fatalf("health fails = %d, want 3", h[0].Fails)
+	}
+}
+
+func TestGatewaysRequestTimeoutGet(t *testing.T) {
+	srv, _ := hangingServer(t)
+	g1 := newBee(t)
+	ch := newStampedChunk(t, "timeout-get")
+	g1.putDirect(t, ch)
+
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client()), g1.gw}, Config{
+		RequestTimeout: 30 * time.Millisecond,
+	})
+	got, err := g.Get(context.Background(), ch.Address())
+	if err != nil {
+		t.Fatalf("get did not fall through to the healthy gateway: %v", err)
+	}
+	if !got.Address().Equal(ch.Address()) {
+		t.Fatalf("address = %s, want %s", got.Address(), ch.Address())
+	}
+	if h := g.Health(); h[0].Fails != 1 {
+		t.Fatalf("timed-out gateway fails = %d, want 1", h[0].Fails)
+	}
+}
+
+func TestGatewaysParentCancelDuringHang(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+
+	// A long per-request timeout so only the parent cancel can end the call.
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{RequestTimeout: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	begin := time.Now()
+	go func() { errCh <- g.Put(ctx, newStampedChunk(t, "parent-cancel")) }()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not start")
+	}
+	cancel()
+
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent cancel did not interrupt the hung request")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		t.Fatalf("returned after %v, want prompt cancellation", elapsed)
+	}
+	if h := g.Health(); h[0].Fails != 0 {
+		t.Fatalf("parent cancel penalised health: %+v", h[0])
+	}
+}
+
 func TestGatewaysEmptyList(t *testing.T) {
 	g := NewGateways(nil, Config{})
 	if err := g.Put(context.Background(), newStampedChunk(t, "none")); !errors.Is(err, ErrUnavailable) {
@@ -422,7 +549,7 @@ func TestGatewaysEmptyList(t *testing.T) {
 
 func TestGatewaysDefaultsFilled(t *testing.T) {
 	d := DefaultConfig()
-	want := Config{FailAfter: 3, Cooldown: 30 * time.Second, MaxConcurrent: 8, Attempts: 3, Backoff: 100 * time.Millisecond}
+	want := Config{FailAfter: 3, Cooldown: 30 * time.Second, MaxConcurrent: 8, Attempts: 3, Backoff: 100 * time.Millisecond, RequestTimeout: 30 * time.Second}
 	if d != want {
 		t.Fatalf("DefaultConfig = %+v, want %+v", d, want)
 	}
@@ -451,5 +578,337 @@ func TestGatewaysHealth(t *testing.T) {
 	_ = g.Put(context.Background(), newStampedChunk(t, "h2"))
 	if h := g.Health(); h[0].Fails != 2 || h[0].CoolingUntil.IsZero() {
 		t.Fatalf("after 2 failures: %+v, want cooling", h[0])
+	}
+}
+
+// roundTripFunc adapts a function to http.RoundTripper for fault injection.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestGatewaysPanicSafeSemaphore ensures a panicking transport does not leak a
+// concurrency slot: after MaxConcurrent+1 panics a normal call must complete.
+func TestGatewaysPanicSafeSemaphore(t *testing.T) {
+	var panics atomic.Bool
+	panics.Store(true)
+	hc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if panics.Load() {
+			panic("transport boom")
+		}
+		return &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	gw := NewGateway("http://example.invalid", hc)
+	g := NewGateways([]*Gateway{gw}, Config{MaxConcurrent: 2, Attempts: 1, Backoff: time.Millisecond})
+
+	chunks := make([]swarm.Chunk, 3)
+	for i := range chunks {
+		chunks[i] = newStampedChunk(t, fmt.Sprintf("panic-%d", i))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < len(chunks); i++ { // MaxConcurrent+1
+			func() {
+				defer func() { _ = recover() }()
+				_ = g.Put(context.Background(), chunks[i])
+			}()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrency slot leaked after transport panic (deadlock)")
+	}
+
+	panics.Store(false)
+	if err := g.Put(context.Background(), newStampedChunk(t, "after-panics")); err != nil {
+		t.Fatalf("normal call after panics: %v", err)
+	}
+}
+
+// TestGatewaysSingleProbeAfterCooldown ensures only one caller probes a gateway
+// whose cooldown has expired; concurrent callers must see it as cooling.
+func TestGatewaysSingleProbeAfterCooldown(t *testing.T) {
+	release := make(chan struct{})
+	var closeRelease sync.Once
+	unblock := func() { closeRelease.Do(func() { close(release) }) }
+	arrived := make(chan struct{}, 16)
+	var hits int32
+	var phase atomic.Int32 // 0 = unavailable, 1 = block then not found
+
+	g0srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if phase.Load() == 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		<-release
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(func() { unblock(); g0srv.Close() })
+	g1 := newBee(t)
+
+	cur := time.Now()
+	g := NewGateways([]*Gateway{NewGateway(g0srv.URL, g0srv.Client()), g1.gw}, Config{
+		FailAfter: 1, Cooldown: time.Hour, MaxConcurrent: 16,
+	})
+	g.now = func() time.Time { return cur }
+
+	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("prime failure: want ErrUnavailable, got %v", err)
+	}
+	if h := g.Health(); h[0].Fails != 1 {
+		t.Fatalf("prime: fails = %d, want 1", h[0].Fails)
+	}
+	primeHits := atomic.LoadInt32(&hits)
+
+	cur = cur.Add(2 * time.Hour) // past the cooldown
+	phase.Store(1)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.Get(context.Background(), swarm.ZeroAddress)
+		}()
+	}
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		unblock()
+		wg.Wait()
+		t.Fatal("no probe reached the cooling gateway")
+	}
+	unblock()
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe callers did not finish")
+	}
+	if n := atomic.LoadInt32(&hits); n != primeHits+1 {
+		t.Fatalf("requests to cooling gateway = %d, want exactly 1 probe after %d", n-primeHits, primeHits)
+	}
+}
+
+// TestGatewaysNotFoundResetsFailureCount: a 404 proves the gateway answered,
+// so it must reset fails/until and stop a fail-404-fail sequence from cooling.
+func TestGatewaysNotFoundResetsFailureCount(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+		FailAfter: 2, Attempts: 1, Backoff: time.Millisecond, Cooldown: time.Hour,
+	})
+	if err := g.Put(context.Background(), newStampedChunk(t, "nr-1")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("put 1: want ErrUnavailable, got %v", err)
+	}
+	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("get 2: want ErrNotFound, got %v", err)
+	}
+	if err := g.Put(context.Background(), newStampedChunk(t, "nr-2")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("put 3: want ErrUnavailable, got %v", err)
+	}
+	h := g.Health()
+	if h[0].Fails != 1 || !h[0].CoolingUntil.IsZero() {
+		t.Fatalf("404 did not reset the stale failure count: %+v", h[0])
+	}
+}
+
+// assertNoURLSecrets fails if a diagnostic embeds userinfo or a query value.
+func assertNoURLSecrets(t *testing.T, where, s string) {
+	t.Helper()
+	if strings.Contains(s, "secret") || strings.Contains(s, "key=abc") {
+		t.Fatalf("%s leaks URL secrets: %q", where, s)
+	}
+}
+
+func TestGatewaysNoURLSecrets(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	base := "http://user:secret@" + strings.TrimPrefix(srv.URL, "http://") + "/path?key=abc"
+	g := NewGateways([]*Gateway{NewGateway(base, srv.Client())}, Config{Attempts: 2, Backoff: time.Millisecond})
+
+	if err := g.Put(context.Background(), newStampedChunk(t, "secrets")); err == nil {
+		t.Fatal("expected a status error")
+	} else {
+		assertNoURLSecrets(t, "status error", err.Error())
+	}
+
+	// Transport errors arrive as *url.Error, which embeds the request URL.
+	srv.Close()
+	if err := g.Put(context.Background(), newStampedChunk(t, "secrets-2")); err == nil {
+		t.Fatal("expected a transport error")
+	} else {
+		assertNoURLSecrets(t, "transport error", err.Error())
+	}
+
+	h := g.Health()
+	if len(h) != 1 {
+		t.Fatalf("health len = %d, want 1", len(h))
+	}
+	assertNoURLSecrets(t, "health url", h[0].URL)
+	want := "http://" + strings.TrimPrefix(srv.URL, "http://") + "/path"
+	if h[0].URL != want {
+		t.Fatalf("health url = %q, want %q", h[0].URL, want)
+	}
+}
+
+func TestGatewaysPutErrorChain(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	g0.status.Store(http.StatusServiceUnavailable)
+	g1.status.Store(http.StatusInternalServerError)
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{Attempts: 3, Backoff: time.Millisecond})
+	err := g.Put(context.Background(), newStampedChunk(t, "chain"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "503") || !strings.Contains(msg, "500") {
+		t.Fatalf("per-attempt causes missing from %q", msg)
+	}
+}
+
+func TestGatewaysPutErrorChainCapped(t *testing.T) {
+	g0 := newBee(t)
+	g0.status.Store(http.StatusServiceUnavailable)
+	g := NewGateways([]*Gateway{g0.gw}, Config{Attempts: 7, Backoff: time.Millisecond})
+	err := g.Put(context.Background(), newStampedChunk(t, "chain-cap"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if n := strings.Count(err.Error(), "503"); n != 5 {
+		t.Fatalf("joined %d causes, want the last 5 only: %v", n, err)
+	}
+}
+
+func TestGatewaysGetErrorOutcomes(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	g0.status.Store(http.StatusServiceUnavailable)
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
+	_, err := g.Get(context.Background(), swarm.ZeroAddress)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "gateway 0:") || !strings.Contains(msg, "gateway 1: not found") {
+		t.Fatalf("per-gateway outcomes missing from %q", msg)
+	}
+}
+
+func TestGatewaysPutRotation(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	g0.status.Store(http.StatusServiceUnavailable)
+	g1.status.Store(http.StatusServiceUnavailable)
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{Attempts: 3, Backoff: time.Millisecond})
+	if err := g.Put(context.Background(), newStampedChunk(t, "rotate")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if h0, h1 := g0.hits.Load(), g1.hits.Load(); h0 != 2 || h1 != 1 {
+		t.Fatalf("hits g0=%d g1=%d, want 2/1 (g1,g2,g1 order)", h0, h1)
+	}
+}
+
+func TestGatewaysGetPermanentFailover(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	g0.status.Store(http.StatusBadRequest)
+	ch := newStampedChunk(t, "perm-get")
+	g1.putDirect(t, ch)
+	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
+	got, err := g.Get(context.Background(), ch.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Address().Equal(ch.Address()) {
+		t.Fatalf("address = %s, want %s", got.Address(), ch.Address())
+	}
+	if h := g.Health(); h[0].Fails != 1 {
+		t.Fatalf("permanent GET error did not count as a failure: %+v", h[0])
+	}
+}
+
+func TestGatewaysGlobalConcurrency(t *testing.T) {
+	var inFlight, peak int32
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&inFlight, 1)
+		for {
+			m := atomic.LoadInt32(&peak)
+			if n <= m || atomic.CompareAndSwapInt32(&peak, m, n) {
+				break
+			}
+		}
+		if n >= 2 {
+			releaseOnce.Do(func() { close(release) })
+		}
+		<-release
+		atomic.AddInt32(&inFlight, -1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	var srvs []*httptest.Server
+	var gws []*Gateway
+	for i := 0; i < 3; i++ {
+		srv := httptest.NewServer(handler)
+		srvs = append(srvs, srv)
+		gws = append(gws, NewGateway(srv.URL, srv.Client()))
+	}
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		for _, s := range srvs {
+			s.Close()
+		}
+	})
+
+	g := NewGateways(gws, Config{MaxConcurrent: 2})
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
+		}()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gets did not finish")
+	}
+	if m := atomic.LoadInt32(&peak); m != 2 {
+		t.Fatalf("peak across all gateways = %d, want 2", m)
+	}
+}
+
+func TestGatewaysCopiesSlice(t *testing.T) {
+	g0, g1 := newBee(t), newBee(t)
+	in := []*Gateway{g0.gw}
+	g := NewGateways(in, Config{})
+	in[0] = g1.gw
+	if g.gws[0] != g0.gw {
+		t.Fatal("NewGateways did not copy the input slice")
 	}
 }

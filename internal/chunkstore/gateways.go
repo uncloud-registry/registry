@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,21 +19,23 @@ var _ Store = (*Gateways)(nil)
 // Config tunes failover, health and concurrency. A zero field means "use the
 // DefaultConfig value".
 type Config struct {
-	FailAfter     int
-	Cooldown      time.Duration
-	MaxConcurrent int
-	Attempts      int
-	Backoff       time.Duration
+	FailAfter      int
+	Cooldown       time.Duration
+	MaxConcurrent  int
+	Attempts       int
+	Backoff        time.Duration
+	RequestTimeout time.Duration
 }
 
 // DefaultConfig returns the production defaults.
 func DefaultConfig() Config {
 	return Config{
-		FailAfter:     3,
-		Cooldown:      30 * time.Second,
-		MaxConcurrent: 8,
-		Attempts:      3,
-		Backoff:       100 * time.Millisecond,
+		FailAfter:      3,
+		Cooldown:       30 * time.Second,
+		MaxConcurrent:  8,
+		Attempts:       3,
+		Backoff:        100 * time.Millisecond,
+		RequestTimeout: 30 * time.Second,
 	}
 }
 
@@ -50,6 +55,9 @@ func withDefaults(c Config) Config {
 	}
 	if c.Backoff <= 0 {
 		c.Backoff = d.Backoff
+	}
+	if c.RequestTimeout <= 0 {
+		c.RequestTimeout = d.RequestTimeout
 	}
 	return c
 }
@@ -80,6 +88,7 @@ type Gateways struct {
 // NewGateways builds the list. Zero Config fields take DefaultConfig values.
 func NewGateways(gws []*Gateway, cfg Config) *Gateways {
 	cfg = withDefaults(cfg)
+	gws = slices.Clone(gws)
 	return &Gateways{
 		gws:    gws,
 		cfg:    cfg,
@@ -94,7 +103,7 @@ func (g *Gateways) Put(ctx context.Context, ch swarm.Chunk) error {
 		return fmt.Errorf("%w: no gateways configured", ErrUnavailable)
 	}
 	order := g.tryOrder()
-	var lastErr error
+	errs := make([]error, 0, g.cfg.Attempts)
 	for attempt := 0; attempt < g.cfg.Attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -115,14 +124,17 @@ func (g *Gateways) Put(ctx context.Context, ch swarm.Chunk) error {
 		if errors.Is(err, ErrUnavailable) {
 			g.fail(i)
 		}
-		lastErr = err
+		errs = append(errs, err)
 		if attempt < g.cfg.Attempts-1 {
 			if err := sleepCtx(ctx, g.cfg.Backoff); err != nil {
 				return err
 			}
 		}
 	}
-	return fmt.Errorf("%w: all %d attempts failed: %v", ErrUnavailable, g.cfg.Attempts, lastErr)
+	if len(errs) > 5 {
+		errs = errs[len(errs)-5:]
+	}
+	return fmt.Errorf("%w: all %d attempts failed: %w", ErrUnavailable, g.cfg.Attempts, errors.Join(errs...))
 }
 
 func (g *Gateways) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
@@ -131,6 +143,7 @@ func (g *Gateways) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error
 	}
 	var sawFailure, sawOther bool
 	notFound, tried := 0, 0
+	var outcomes []string
 	for _, i := range g.tryOrder() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -146,16 +159,21 @@ func (g *Gateways) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error
 		}
 		switch {
 		case errors.Is(err, storage.ErrNotFound):
+			// The gateway answered; a 404 is not a health failure.
+			g.succeed(i)
 			notFound++
+			outcomes = append(outcomes, fmt.Sprintf("gateway %d: not found", i))
 		case errors.Is(err, ErrUnavailable), errors.Is(err, ErrPermanent):
 			g.fail(i)
 			sawFailure = true
+			outcomes = append(outcomes, fmt.Sprintf("gateway %d: %v", i, err))
 		default:
 			sawOther = true
+			outcomes = append(outcomes, fmt.Sprintf("gateway %d: %v", i, err))
 		}
 	}
 	if sawFailure || sawOther || tried == 0 || notFound != tried {
-		return nil, fmt.Errorf("%w: no gateway returned chunk %s", ErrUnavailable, a)
+		return nil, fmt.Errorf("%w: no gateway returned chunk %s (%s)", ErrUnavailable, a, strings.Join(outcomes, "; "))
 	}
 	return nil, storage.ErrNotFound
 }
@@ -165,7 +183,7 @@ func (g *Gateways) Health() []GatewayHealth {
 	defer g.mu.Unlock()
 	out := make([]GatewayHealth, len(g.gws))
 	for i, gw := range g.gws {
-		out[i] = GatewayHealth{URL: gw.URL(), Fails: g.health[i].fails, CoolingUntil: g.health[i].until}
+		out[i] = GatewayHealth{URL: sanitizeURL(gw.URL()), Fails: g.health[i].fails, CoolingUntil: g.health[i].until}
 	}
 	return out
 }
@@ -179,11 +197,17 @@ func (g *Gateways) tryOrder() []int {
 	order := make([]int, 0, len(g.gws))
 	var cooling []int
 	for i := range g.gws {
-		if g.health[i].until.After(now) {
+		h := &g.health[i]
+		if h.until.After(now) {
 			cooling = append(cooling, i)
-		} else {
-			order = append(order, i)
+			continue
 		}
+		if h.fails >= g.cfg.FailAfter {
+			// Cooldown elapsed: the first caller claims the single probe,
+			// everyone else keeps seeing the gateway as cooling.
+			h.until = now.Add(g.cfg.Cooldown)
+		}
+		order = append(order, i)
 	}
 	if len(order) == 0 {
 		return cooling
@@ -208,35 +232,66 @@ func (g *Gateways) fail(i int) {
 }
 
 func (g *Gateways) attemptPut(ctx context.Context, i int, ch swarm.Chunk) error {
-	if err := g.guard(ctx); err != nil {
+	release, err := g.guard(ctx)
+	if err != nil {
 		return err
 	}
-	err := g.gws[i].Put(ctx, ch)
-	g.release()
-	return err
+	defer release()
+	rctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
+	defer cancel()
+	return g.timeoutErr(ctx, rctx, g.gws[i].Put(rctx, ch))
 }
 
 func (g *Gateways) attemptGet(ctx context.Context, i int, a swarm.Address) (swarm.Chunk, error) {
-	if err := g.guard(ctx); err != nil {
+	release, err := g.guard(ctx)
+	if err != nil {
 		return nil, err
 	}
-	ch, err := g.gws[i].Get(ctx, a)
-	g.release()
-	return ch, err
+	defer release()
+	rctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
+	defer cancel()
+	ch, err := g.gws[i].Get(rctx, a)
+	return ch, g.timeoutErr(ctx, rctx, err)
+}
+
+// timeoutErr maps a per-request deadline onto ErrUnavailable when the caller's
+// context is still live; a parent cancel or deadline stays a context error.
+func (g *Gateways) timeoutErr(ctx, rctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() == nil && rctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: request timed out after %s: %w", ErrUnavailable, g.cfg.RequestTimeout, err)
+	}
+	return err
 }
 
 // guard holds one concurrency slot for the duration of a single gateway
-// request; it is released before any backoff sleep.
-func (g *Gateways) guard(ctx context.Context) error {
+// request and returns a release func; callers defer it so a panicking
+// transport cannot leak the slot. It is released before any backoff sleep.
+func (g *Gateways) guard(ctx context.Context) (func(), error) {
 	select {
 	case g.sem <- struct{}{}:
-		return nil
+		return g.release, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
 func (g *Gateways) release() { <-g.sem }
+
+// sanitizeURL drops userinfo, query and fragment so diagnostics never leak
+// credentials; an unparseable URL becomes a placeholder.
+func sanitizeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "invalid-url"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.Redacted()
+}
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/ethersphere/bee/v2/pkg/cac"
@@ -134,6 +136,14 @@ func (g *Gateway) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error)
 func requestErr(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("gateway request: %w", ctxErr)
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		// net/http embeds the full request URL, which may carry userinfo or a
+		// query; keep the type but strip the URL so it never leaks.
+		clone := *ue
+		clone.URL = sanitizeURL(ue.URL)
+		err = &clone
 	}
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
