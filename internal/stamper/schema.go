@@ -22,24 +22,24 @@ type Batch struct {
 // consumes. Both are built from the same constants so they cannot drift.
 const (
 	createStampBatchesSQL = `CREATE TABLE stamp_batches (
-	batch_id     BLOB PRIMARY KEY CHECK (length(batch_id) = 32),
+	batch_id     BLOB NOT NULL PRIMARY KEY CHECK (length(batch_id) = 32 AND typeof(batch_id) = 'blob'),
 	registry_id  INTEGER NOT NULL REFERENCES registries(id),
 	depth        INTEGER NOT NULL CHECK (depth BETWEEN 17 AND 40),
 	bucket_depth INTEGER NOT NULL CHECK (bucket_depth = 16),
 	immutable    INTEGER NOT NULL CHECK (immutable = 1),
 	expires_at   TEXT,
-	snapshot_seq INTEGER NOT NULL DEFAULT 0,
+	snapshot_seq INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_seq >= 0),
 	snapshot_ref BLOB,
 	created_at   TEXT NOT NULL
 )`
 
 	createStampItemsSQL = `CREATE TABLE stamp_items (
-	batch_id BLOB NOT NULL REFERENCES stamp_batches(batch_id),
-	seq      INTEGER NOT NULL,
-	id_addr  BLOB NOT NULL CHECK (length(id_addr) = 32),
-	addr     BLOB NOT NULL CHECK (length(addr) = 32),
-	bucket   INTEGER NOT NULL,
-	idx      INTEGER NOT NULL,
+	batch_id BLOB NOT NULL REFERENCES stamp_batches(batch_id) CHECK (typeof(batch_id) = 'blob'),
+	seq      INTEGER NOT NULL CHECK (typeof(seq) = 'integer'),
+	id_addr  BLOB NOT NULL CHECK (length(id_addr) = 32 AND typeof(id_addr) = 'blob'),
+	addr     BLOB NOT NULL CHECK (length(addr) = 32 AND typeof(addr) = 'blob'),
+	bucket   INTEGER NOT NULL CHECK (typeof(bucket) = 'integer'),
+	idx      INTEGER NOT NULL CHECK (typeof(idx) = 'integer'),
 	PRIMARY KEY (batch_id, seq),
 	UNIQUE (batch_id, id_addr),
 	UNIQUE (batch_id, bucket, idx)
@@ -53,11 +53,68 @@ const (
 	// stampItemsNoDeleteTriggerSQL forbids returning a slot to the pool.
 	stampItemsNoDeleteTriggerSQL = `CREATE TRIGGER stamp_items_no_delete BEFORE DELETE ON stamp_items
 	FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'stamp_items rows are immutable: slots are never returned'); END`
+
+	// The three no_replace triggers close the REPLACE hole. INSERT OR REPLACE
+	// and REPLACE INTO resolve a conflict by DELETING the conflicting row, and
+	// SQLite fires the BEFORE DELETE trigger for that deletion only when
+	// PRAGMA recursive_triggers is on (it is off in production). So a REPLACE
+	// could rewrite a burned slot, or hand out the same index twice, before any
+	// UPDATE/DELETE trigger saw it. A BEFORE INSERT trigger fires before
+	// conflict resolution, so raising there aborts the statement with the
+	// conflicting row untouched. The WHEN subquery hits the table's own UNIQUE
+	// indexes; each guard is one indexed lookup. There is one trigger per
+	// uniqueness key so the error names which key collided.
+	//
+	// These also abort `INSERT ... ON CONFLICT DO NOTHING` when a conflicting
+	// row exists. That is acceptable: the stamper never uses DO NOTHING, only a
+	// plain INSERT (after a reuse read) or a reuse read.
+	stampItemsNoReplaceSeqTriggerSQL = `CREATE TRIGGER stamp_items_no_replace_seq BEFORE INSERT ON stamp_items
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_items WHERE batch_id = NEW.batch_id AND seq = NEW.seq)
+	BEGIN SELECT RAISE(ABORT, 'stamp_items: a reservation already exists for this (batch_id, seq)'); END`
+
+	stampItemsNoReplaceIDTriggerSQL = `CREATE TRIGGER stamp_items_no_replace_id BEFORE INSERT ON stamp_items
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_items WHERE batch_id = NEW.batch_id AND id_addr = NEW.id_addr)
+	BEGIN SELECT RAISE(ABORT, 'stamp_items: a reservation already exists for this (batch_id, id_addr)'); END`
+
+	stampItemsNoReplaceSlotTriggerSQL = `CREATE TRIGGER stamp_items_no_replace_slot BEFORE INSERT ON stamp_items
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_items WHERE batch_id = NEW.batch_id AND bucket = NEW.bucket AND idx = NEW.idx)
+	BEGIN SELECT RAISE(ABORT, 'stamp_items: this (batch_id, bucket, idx) slot is already burned'); END`
+
+	// stampBatchesGuardTriggerSQL freezes the batch parameters. Only
+	// snapshot_seq and snapshot_ref may change, and only forward. expires_at is
+	// the Phase 4 top-up exception: a top-up may extend a batch, so expires_at
+	// may move later or from NULL to a value, but never earlier and never to
+	// NULL. `IS NOT` treats NULL correctly on both sides.
+	stampBatchesGuardTriggerSQL = `CREATE TRIGGER stamp_batches_guard_params BEFORE UPDATE ON stamp_batches
+	FOR EACH ROW WHEN (
+		NEW.batch_id     IS NOT OLD.batch_id  OR
+		NEW.registry_id  IS NOT OLD.registry_id OR
+		NEW.depth        IS NOT OLD.depth OR
+		NEW.bucket_depth IS NOT OLD.bucket_depth OR
+		NEW.immutable    IS NOT OLD.immutable OR
+		NEW.created_at   IS NOT OLD.created_at
+	)
+	BEGIN SELECT RAISE(ABORT, 'stamp_batches: batch parameters are immutable'); END`
+
+	stampBatchesExpiresAtTriggerSQL = `CREATE TRIGGER stamp_batches_expires_at_forward BEFORE UPDATE ON stamp_batches
+	FOR EACH ROW WHEN (
+		NEW.expires_at IS NOT OLD.expires_at AND
+		(NEW.expires_at IS NULL OR (OLD.expires_at IS NOT NULL AND NEW.expires_at < OLD.expires_at))
+	)
+	BEGIN SELECT RAISE(ABORT, 'stamp_batches: expires_at may only move later or from NULL to a value'); END`
+
+	stampBatchesSnapshotSeqTriggerSQL = `CREATE TRIGGER stamp_batches_snapshot_seq_forward BEFORE UPDATE ON stamp_batches
+	FOR EACH ROW WHEN NEW.snapshot_seq < OLD.snapshot_seq
+	BEGIN SELECT RAISE(ABORT, 'stamp_batches: snapshot_seq must not decrease'); END`
 )
 
 // SchemaSQL is the complete stamper schema as one runnable script.
 const SchemaSQL = createStampBatchesSQL + ";\n" + createStampItemsSQL + ";\n" +
-	stampItemsNoUpdateTriggerSQL + ";\n" + stampItemsNoDeleteTriggerSQL
+	stampItemsNoUpdateTriggerSQL + ";\n" + stampItemsNoDeleteTriggerSQL + ";\n" +
+	stampItemsNoReplaceSeqTriggerSQL + ";\n" + stampItemsNoReplaceIDTriggerSQL + ";\n" +
+	stampItemsNoReplaceSlotTriggerSQL + ";\n" +
+	stampBatchesGuardTriggerSQL + ";\n" + stampBatchesExpiresAtTriggerSQL + ";\n" +
+	stampBatchesSnapshotSeqTriggerSQL
 
 // SchemaStatements is SchemaSQL split into individual statements, the form the
 // control-plane migration runner accepts.
@@ -66,4 +123,10 @@ var SchemaStatements = []string{
 	createStampItemsSQL,
 	stampItemsNoUpdateTriggerSQL,
 	stampItemsNoDeleteTriggerSQL,
+	stampItemsNoReplaceSeqTriggerSQL,
+	stampItemsNoReplaceIDTriggerSQL,
+	stampItemsNoReplaceSlotTriggerSQL,
+	stampBatchesGuardTriggerSQL,
+	stampBatchesExpiresAtTriggerSQL,
+	stampBatchesSnapshotSeqTriggerSQL,
 }

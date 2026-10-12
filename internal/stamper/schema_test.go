@@ -2,6 +2,8 @@ package stamper
 
 import (
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"testing"
@@ -299,4 +301,341 @@ func TestSchemaBatchSnapshotColumnsUpdatable(t *testing.T) {
 	if seq != 8192 || len(ref) != 32 || ref[0] != 0xAB {
 		t.Fatalf("snapshot columns not persisted: seq=%d ref=%x", seq, ref)
 	}
+}
+
+// openSchemaTestDBRecursive is openSchemaTestDB on a single pooled connection
+// with PRAGMA recursive_triggers pinned to the wanted value: the pragma is
+// per-connection, and a REPLACE only reaches the BEFORE DELETE trigger when it
+// is on, so the tests must control it explicitly.
+func openSchemaTestDBRecursive(t *testing.T, recursive int) *sql.DB {
+	t.Helper()
+	name := fmt.Sprintf("stamper_rec_%s_%d", strings.ReplaceAll(t.Name(), "/", "_"), recursive)
+	db, err := sql.Open("sqlite", "file:"+name+"?mode=memory&cache=shared&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`create table registries (id integer primary key autoincrement)`); err != nil {
+		t.Fatalf("create registries stub: %v", err)
+	}
+	if _, err := db.Exec(SchemaSQL); err != nil {
+		t.Fatalf("install stamper schema: %v", err)
+	}
+	if _, err := db.Exec(`insert into registries (id) values (1)`); err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA recursive_triggers = %d", recursive)); err != nil {
+		t.Fatalf("set recursive_triggers: %v", err)
+	}
+	var got int
+	if err := db.QueryRow(`PRAGMA recursive_triggers`).Scan(&got); err != nil {
+		t.Fatalf("read recursive_triggers: %v", err)
+	}
+	if got != recursive {
+		t.Fatalf("recursive_triggers = %d, want %d", got, recursive)
+	}
+	return db
+}
+
+// dumpItems renders every stamp_items row as stable text so a test can prove a
+// rejected write left the table byte-identical.
+func dumpItems(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	rows, err := db.Query(`select batch_id, seq, id_addr, addr, bucket, idx from stamp_items
+		order by batch_id, seq, id_addr, addr, bucket, idx`)
+	if err != nil {
+		t.Fatalf("dump stamp_items: %v", err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var batchID, idAddr, addr []byte
+		var seq, bucket, idx int
+		if err := rows.Scan(&batchID, &seq, &idAddr, &addr, &bucket, &idx); err != nil {
+			t.Fatalf("scan stamp_items: %v", err)
+		}
+		fmt.Fprintf(&b, "%s/%d/%s/%s/%d/%d\n",
+			hex.EncodeToString(batchID), seq, hex.EncodeToString(idAddr), hex.EncodeToString(addr), bucket, idx)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// TestSchemaReplaceCannotRewriteReservations is the REPLACE-safety invariant.
+// SQLite resolves a REPLACE conflict by deleting the conflicting row, and it
+// only fires the DELETE triggers for that deletion when recursive_triggers is
+// on (it is off in production). The BEFORE INSERT guard triggers must therefore
+// abort the statement before conflict resolution, with recursive_triggers both
+// off and on. Each statement is run against a conflict on each of the three
+// uniqueness keys and the original row must survive byte-identical.
+//
+// Note: the guard triggers also make `INSERT ... ON CONFLICT DO NOTHING` abort
+// when a conflicting row exists. That is acceptable: the stamper never issues a
+// DO NOTHING insert, only a plain INSERT or a reuse read.
+func TestSchemaReplaceCannotRewriteReservations(t *testing.T) {
+	styles := []struct{ name, sql string }{
+		{"insert-or-replace", `insert or replace into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, ?, ?)`},
+		{"replace-into", `replace into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, ?, ?)`},
+		{"upsert-do-update", `insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, ?, ?) on conflict do update set addr = excluded.addr`},
+	}
+	// The seed row is (batch, seq, id, addr, bucket, idx) = (1, 1, 1, 1, 0, 0).
+	// Each candidate collides with the seed on exactly one uniqueness key.
+	keys := []struct {
+		name        string
+		seq         int
+		id, addr    byte
+		bucket, idx int
+	}{
+		{"batch-seq", 1, 2, 2, 0, 1},
+		{"batch-id_addr", 2, 1, 2, 0, 1},
+		{"batch-bucket-idx", 2, 2, 2, 0, 0},
+	}
+	for _, rec := range []int{0, 1} {
+		for _, style := range styles {
+			for _, key := range keys {
+				t.Run(fmt.Sprintf("rt%d/%s/%s", rec, style.name, key.name), func(t *testing.T) {
+					db := openSchemaTestDBRecursive(t, rec)
+					seedBatch(t, db, 1)
+					seedItem(t, db, 1, 1, 1, 1, 0, 0)
+					before := dumpItems(t, db)
+					_, err := db.Exec(style.sql, blob32(1), key.seq, blob32(key.id), blob32(key.addr), key.bucket, key.idx)
+					if err == nil {
+						t.Fatalf("%s conflicting on %s must be refused", style.name, key.name)
+					}
+					if after := dumpItems(t, db); after != before {
+						t.Fatalf("rows changed after refused %s on %s:\n--- before ---\n%s--- after ---\n%s",
+							style.name, key.name, before, after)
+					}
+				})
+			}
+		}
+	}
+}
+
+// intBlob32 returns a 32-byte BLOB whose last 8 bytes are v big-endian, giving
+// the bulk test distinct id_addr and addr values per row.
+func intBlob32(v int) []byte {
+	out := make([]byte, 32)
+	binary.BigEndian.PutUint64(out[24:], uint64(v))
+	return out
+}
+
+// TestSchemaBulkInsertTwentyThousand is the performance sanity check: the
+// BEFORE INSERT guard triggers add an indexed lookup per key, and a real
+// reservation batch (20,000 slots in one transaction) must still commit.
+func TestSchemaBulkInsertTwentyThousand(t *testing.T) {
+	db := openSchemaTestDB(t)
+	seedBatch(t, db, 1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	stmt, err := tx.Prepare(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, 0, ?)`)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	for i := 1; i <= 20000; i++ {
+		if _, err := stmt.Exec(blob32(1), i, intBlob32(i), intBlob32(i+100000), i-1); err != nil {
+			t.Fatalf("insert row %d: %v", i, err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatalf("close stmt: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit 20000 inserts: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`select count(*) from stamp_items where batch_id = ?`, blob32(1)).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 20000 {
+		t.Fatalf("expected 20000 rows, got %d", n)
+	}
+}
+
+// TestSchemaReservationLookupsUseIndexes proves the guard triggers' three
+// lookups each use an existing UNIQUE index rather than scanning the table.
+func TestSchemaReservationLookupsUseIndexes(t *testing.T) {
+	db := openSchemaTestDB(t)
+	seedBatch(t, db, 1)
+	seedItem(t, db, 1, 1, 1, 1, 0, 0)
+	lit := "x'" + strings.Repeat("00", 32) + "'"
+	queries := []struct{ name, sql string }{
+		{"seq", `select 1 from stamp_items where batch_id = ` + lit + ` and seq = 1`},
+		{"id_addr", `select 1 from stamp_items where batch_id = ` + lit + ` and id_addr = ` + lit},
+		{"bucket_idx", `select 1 from stamp_items where batch_id = ` + lit + ` and bucket = 0 and idx = 0`},
+	}
+	for _, q := range queries {
+		rows, err := db.Query(`explain query plan ` + q.sql)
+		if err != nil {
+			t.Fatalf("%s: explain: %v", q.name, err)
+		}
+		var plan string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("%s: scan plan: %v", q.name, err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("plan %s:\n%s", q.name, plan)
+		upper := strings.ToUpper(plan)
+		if !strings.Contains(upper, "USING") || !strings.Contains(upper, "INDEX") || strings.Contains(upper, "SCAN") {
+			t.Fatalf("%s lookup does not use an index:\n%s", q.name, plan)
+		}
+	}
+}
+
+// TestSchemaBatchParametersImmutable guards the batch parameter columns: every
+// one must be rejected on UPDATE, expires_at may only move later, snapshot_seq
+// may only grow, and the two snapshot fields stay writable.
+func TestSchemaBatchParametersImmutable(t *testing.T) {
+	newDB := func(t *testing.T) *sql.DB {
+		db := openSchemaTestDB(t)
+		if _, err := db.Exec(`insert into registries (id) values (2)`); err != nil {
+			t.Fatalf("seed second registry: %v", err)
+		}
+		seedBatch(t, db, 1)
+		return db
+	}
+
+	guarded := []struct {
+		column string
+		sql    string
+		args   []any
+	}{
+		{"batch_id", `update stamp_batches set batch_id = ? where batch_id = ?`, []any{blob32(2), blob32(1)}},
+		{"registry_id", `update stamp_batches set registry_id = 2 where batch_id = ?`, []any{blob32(1)}},
+		{"depth", `update stamp_batches set depth = 18 where batch_id = ?`, []any{blob32(1)}},
+		{"bucket_depth", `update stamp_batches set bucket_depth = 15 where batch_id = ?`, []any{blob32(1)}},
+		{"immutable", `update stamp_batches set immutable = 0 where batch_id = ?`, []any{blob32(1)}},
+		{"created_at", `update stamp_batches set created_at = '2027-01-01T00:00:00Z' where batch_id = ?`, []any{blob32(1)}},
+	}
+	for _, tc := range guarded {
+		t.Run(tc.column, func(t *testing.T) {
+			db := newDB(t)
+			if _, err := db.Exec(tc.sql, tc.args...); err == nil {
+				t.Fatalf("updating guarded column %s must be refused", tc.column)
+			}
+		})
+	}
+
+	t.Run("expires_at", func(t *testing.T) {
+		db := newDB(t)
+		if _, err := db.Exec(`update stamp_batches set expires_at = '2026-05-01T00:00:00Z' where batch_id = ?`, blob32(1)); err != nil {
+			t.Fatalf("NULL -> value must be allowed: %v", err)
+		}
+		if _, err := db.Exec(`update stamp_batches set expires_at = '2026-06-01T00:00:00Z' where batch_id = ?`, blob32(1)); err != nil {
+			t.Fatalf("value -> later value must be allowed: %v", err)
+		}
+		if _, err := db.Exec(`update stamp_batches set expires_at = '2026-05-15T00:00:00Z' where batch_id = ?`, blob32(1)); err == nil {
+			t.Fatal("value -> earlier value must be refused")
+		}
+		if _, err := db.Exec(`update stamp_batches set expires_at = NULL where batch_id = ?`, blob32(1)); err == nil {
+			t.Fatal("value -> NULL must be refused")
+		}
+		var got string
+		if err := db.QueryRow(`select expires_at from stamp_batches where batch_id = ?`, blob32(1)).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != "2026-06-01T00:00:00Z" {
+			t.Fatalf("expires_at moved after refused writes: %q", got)
+		}
+	})
+
+	t.Run("snapshot_seq", func(t *testing.T) {
+		db := newDB(t)
+		if _, err := db.Exec(`update stamp_batches set snapshot_seq = 5 where batch_id = ?`, blob32(1)); err != nil {
+			t.Fatalf("snapshot_seq increase must be allowed: %v", err)
+		}
+		if _, err := db.Exec(`update stamp_batches set snapshot_seq = 3 where batch_id = ?`, blob32(1)); err == nil {
+			t.Fatal("snapshot_seq decrease must be refused")
+		}
+		if _, err := db.Exec(`update stamp_batches set snapshot_seq = -1 where batch_id = ?`, blob32(1)); err == nil {
+			t.Fatal("negative snapshot_seq must be refused")
+		}
+		var seq int
+		if err := db.QueryRow(`select snapshot_seq from stamp_batches where batch_id = ?`, blob32(1)).Scan(&seq); err != nil {
+			t.Fatal(err)
+		}
+		if seq != 5 {
+			t.Fatalf("snapshot_seq moved after refused writes: %d", seq)
+		}
+	})
+
+	t.Run("snapshot_fields_writable", func(t *testing.T) {
+		db := newDB(t)
+		if _, err := db.Exec(`update stamp_batches set snapshot_seq = 9, snapshot_ref = ? where batch_id = ?`,
+			blob32(0xCD), blob32(1)); err != nil {
+			t.Fatalf("snapshot fields must remain writable: %v", err)
+		}
+	})
+}
+
+// TestSchemaColumnTyping pins NOT NULL and typeof() on the identity columns:
+// NULL and TEXT batch_id/addr/id_addr, and non-integer TEXT seq/bucket/idx, are
+// all refused. Each case gets a fresh database so a case that wrongly succeeds
+// cannot contaminate the next one.
+func TestSchemaColumnTyping(t *testing.T) {
+	text32 := strings.Repeat("a", 32)
+
+	badBatches := []struct {
+		name string
+		id   any
+	}{
+		{"null batch_id", nil},
+		{"text batch_id", text32},
+	}
+	for _, tc := range badBatches {
+		t.Run("stamp_batches/"+tc.name, func(t *testing.T) {
+			db := openSchemaTestDB(t)
+			if _, err := db.Exec(`insert into stamp_batches
+				(batch_id, registry_id, depth, bucket_depth, immutable, created_at)
+				values (?, 1, 17, 16, 1, '2026-01-01T00:00:00Z')`, tc.id); err == nil {
+				t.Fatalf("%s must be refused", tc.name)
+			}
+		})
+	}
+
+	badItems := []struct {
+		name                  string
+		batchID, idAddr, addr any
+		seq, bucket, idx      any
+	}{
+		{"null batch_id", nil, blob32(1), blob32(1), 1, 0, 0},
+		{"text batch_id", text32, blob32(1), blob32(1), 1, 0, 0},
+		{"text addr", blob32(1), blob32(1), text32, 1, 0, 0},
+		{"text id_addr", blob32(1), text32, blob32(1), 1, 0, 0},
+		{"text seq", blob32(1), blob32(1), blob32(1), "not-an-int", 0, 0},
+		{"text bucket", blob32(1), blob32(1), blob32(1), 1, "not-an-int", 0},
+		{"text idx", blob32(1), blob32(1), blob32(1), 1, 0, "not-an-int"},
+	}
+	for _, tc := range badItems {
+		t.Run("stamp_items/"+tc.name, func(t *testing.T) {
+			db := openSchemaTestDB(t)
+			seedBatch(t, db, 1)
+			if _, err := db.Exec(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx)
+				values (?, ?, ?, ?, ?, ?)`, tc.batchID, tc.seq, tc.idAddr, tc.addr, tc.bucket, tc.idx); err == nil {
+				t.Fatalf("%s must be refused", tc.name)
+			}
+		})
+	}
+
+	t.Run("stamp_items/valid", func(t *testing.T) {
+		db := openSchemaTestDB(t)
+		seedBatch(t, db, 1)
+		if _, err := db.Exec(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx)
+			values (?, 99, ?, ?, 0, 99)`, blob32(1), blob32(9), blob32(9)); err != nil {
+			t.Fatalf("valid integer/blob row must be accepted: %v", err)
+		}
+	})
 }
