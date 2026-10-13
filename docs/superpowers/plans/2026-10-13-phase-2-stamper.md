@@ -455,7 +455,26 @@ holds the batch lock while writing to the sink. Compaction: after `SNAPSHOT_COMP
 
 ---
 
-### Task 2.8: Restore with margin
+### Task 2.8a: Persistent bucket floors (added after reading 2.8 against the schema)
+
+The restore margin ("advance every bucket by RESTORE_MARGIN") cannot be stored as rows: every
+`stamp_items` row needs a real `addr`, the addr decides the bucket, and a synthetic row would be
+replayed into the wrong bucket by the next snapshot. So the margin is stored separately and
+`deriveState` honours it, otherwise a restart after a restore would forget it and re-issue a
+slot inside the margin.
+
+- Migration 19 (new; 18 stays as is): `stamp_floors(batch_id BLOB REFERENCES stamp_batches,
+  epoch INTEGER, floors BLOB, PRIMARY KEY(batch_id, epoch))`. `floors` is `1<<bucket_depth`
+  little-endian uint32 values (256 KiB at depth 16). Append-only (BEFORE UPDATE/DELETE/REPLACE
+  triggers, like `stamp_items`); `epoch` strictly increasing per batch; blob length checked.
+- `deriveState`: `counts[b] = max(max(idx)+1 over rows, max over epochs of floors[b])`. A floor
+  never lowers a counter. A floor value above the bucket's `1<<(depth-bucket_depth)` capacity is
+  accepted (the bucket is simply full, `ErrBucketFull`); it is never an error.
+- The `ensureLoaded` stale probe also compares the max floor epoch, so a floor written behind the
+  service's back is noticed.
+
+### Task 2.8b: Restore with margin (below)
+
 
 **Files:** `internal/stamper/restore.go`, `restore_test.go`.
 
