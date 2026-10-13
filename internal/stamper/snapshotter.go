@@ -29,7 +29,11 @@ type SnapshotOptions struct {
 	Every             uint64        // default 8192
 	Interval          time.Duration // default 10m
 	MaxSegmentEntries int           // default 8192
-	Now               func() time.Time
+	// CompactSegmentEntries is the largest entry count CompactBatch merges a
+	// run of entry segments into; default 65536. It must be at least
+	// MaxSegmentEntries so merging never has to split a segment.
+	CompactSegmentEntries int
+	Now                   func() time.Time
 }
 
 // SnapshotResult reports what one SnapshotBatch call wrote.
@@ -73,6 +77,15 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	}
 	if opts.MaxSegmentEntries <= 0 {
 		opts.MaxSegmentEntries = 8192
+	}
+	if opts.CompactSegmentEntries <= 0 {
+		opts.CompactSegmentEntries = 65536
+	}
+	// A compaction input segment is at most MaxSegmentEntries entries, so the
+	// cap must be at least that: otherwise merging would have to split one
+	// segment into several and could return more segments than it was given.
+	if opts.CompactSegmentEntries < opts.MaxSegmentEntries {
+		opts.CompactSegmentEntries = opts.MaxSegmentEntries
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
