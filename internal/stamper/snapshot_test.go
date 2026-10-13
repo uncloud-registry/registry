@@ -535,3 +535,15 @@ func TestMemorySinkConcurrentPuts(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A chain whose oldest segment does not start at seq 1 is missing the entries
+// before it; replaying it would hand out wrong bucket indexes.
+func TestChainRootMustStartAtSeqOne(t *testing.T) {
+	batchID := testBatchID(0xBB)
+	sink := newWalkSink()
+	root := Segment{FirstSeq: 5, BatchID: batchID, Root: &BatchParams{Depth: 20, BucketDepth: 16, Immutable: true}, Entries: testEntries(2, 1)}
+	rootRef := sink.mustPut(t, batchID, root)
+	if _, err := WalkChain(context.Background(), sink, batchID, rootRef, 0); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("root at seq 5: err = %v, want ErrChainBroken", err)
+	}
+}

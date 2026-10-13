@@ -273,6 +273,11 @@ func WalkChain(ctx context.Context, sink SegmentSink, batchID [32]byte, head swa
 		}
 		segments = append(segments, seg)
 		if seg.Previous == ([32]byte{}) {
+			// The oldest segment must start the log, or earlier entries are
+			// missing and replayed indexes would be wrong.
+			if seg.FirstSeq != 1 {
+				return nil, fmt.Errorf("stamper: walk chain: root %s starts at seq %d, not 1: %w", ref, seg.FirstSeq, ErrChainBroken)
+			}
 			for i, j := 0, len(segments)-1; i < j; i, j = i+1, j-1 {
 				segments[i], segments[j] = segments[j], segments[i]
 			}
