@@ -455,6 +455,21 @@ holds the batch lock while writing to the sink. Compaction: after `SNAPSHOT_COMP
 
 ---
 
+### Task 2.7 split (decided while briefing 2.7c)
+
+2.7a (codec, walker, sink) and 2.7b (append-only snapshotter) are merged. The rest of 2.7 is:
+
+- **2.7c1: compaction.** `PlanCompaction` (pure) merges runs of adjacent entry segments up to a
+  larger cap and KEEPS every restore marker at its position; a compacted chain must replay to the
+  identical rows AND counters (a naive "one full segment" would drop the markers' advances and
+  hand out used slots after the next restore). `Snapshotter.CompactBatch` writes the new chain,
+  publishes its head, then CAS-updates `snapshot_ref` only (`snapshot_seq` unchanged). Either chain
+  replays identically, so a crash between publish and update is harmless.
+- **2.7c2: the loop and the tail bound.** `Snapshotter.Run`, count-based trigger, and a HARD tail
+  bound (`Options.MaxTail`): Reserve refuses with `ErrSnapshotBehind` when the unsnapshotted tail
+  already exceeds it, so the restore margin's guarantee holds. Worst-case tail = MaxTail + the
+  largest single Reserve call. `MarginForTail(n)` computes the margin from the balls-in-bins table.
+
 ### Task 2.8a: Persistent bucket floors (added after reading 2.8 against the schema)
 
 The restore margin ("advance every bucket by RESTORE_MARGIN") cannot be stored as rows: every
