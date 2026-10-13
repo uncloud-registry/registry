@@ -323,7 +323,7 @@ func TestChainWalk(t *testing.T) {
 	data2 := Segment{Previous: prevOf(restoreRef), FirstSeq: 6, BatchID: batchID, Entries: testEntries(2, 3)}
 	data2Ref := sink.mustPut(t, batchID, data2)
 
-	got, err := WalkChain(ctx, sink, batchID, data2Ref, 0)
+	got, err := WalkChain(ctx, sink, batchID, data2Ref, 0, 0)
 	if err != nil {
 		t.Fatalf("WalkChain: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestChainLoop(t *testing.T) {
 	b := Segment{Previous: prevOf(refA), FirstSeq: 1, BatchID: batchID, Entries: testEntries(1, 1)}
 	sink.putAt(refB, mustEncode(t, b))
 
-	if _, err := WalkChain(ctx, sink, batchID, refA, 0); !errors.Is(err, ErrChainBroken) {
+	if _, err := WalkChain(ctx, sink, batchID, refA, 0, 0); !errors.Is(err, ErrChainBroken) {
 		t.Fatalf("loop error = %v, want ErrChainBroken", err)
 	} else if !strings.Contains(err.Error(), "revisited") {
 		t.Fatalf("loop error = %v, want the loop message", err)
@@ -368,7 +368,7 @@ func TestChainTooLong(t *testing.T) {
 		prev = newest
 	}
 
-	if _, err := WalkChain(ctx, sink, batchID, newest, 3); !errors.Is(err, ErrChainBroken) {
+	if _, err := WalkChain(ctx, sink, batchID, newest, 3, 0); !errors.Is(err, ErrChainBroken) {
 		t.Fatalf("too-long error = %v, want ErrChainBroken", err)
 	} else if !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("too-long error = %v, want the hop-count message", err)
@@ -387,7 +387,7 @@ func TestChainBatchIDMismatch(t *testing.T) {
 	bad := Segment{Previous: prevOf(rootRef), FirstSeq: 1, BatchID: other, Entries: testEntries(1, 1)}
 	badRef := sink.mustPut(t, other, bad)
 
-	_, err := WalkChain(ctx, sink, batchID, badRef, 0)
+	_, err := WalkChain(ctx, sink, batchID, badRef, 0, 0)
 	if !errors.Is(err, ErrBadSegment) {
 		t.Fatalf("mismatch error = %v, want wrapping ErrBadSegment", err)
 	}
@@ -407,13 +407,13 @@ func TestChainContiguityGapAndOverlap(t *testing.T) {
 
 	t.Run("gap", func(t *testing.T) {
 		sink, head := build(t, 4) // root covers seq 1,2; expected child 3
-		if _, err := WalkChain(ctx, sink, batchID, head, 0); !errors.Is(err, ErrChainBroken) {
+		if _, err := WalkChain(ctx, sink, batchID, head, 0, 0); !errors.Is(err, ErrChainBroken) {
 			t.Fatalf("gap error = %v, want ErrChainBroken", err)
 		}
 	})
 	t.Run("overlap", func(t *testing.T) {
 		sink, head := build(t, 2) // expected 3
-		if _, err := WalkChain(ctx, sink, batchID, head, 0); !errors.Is(err, ErrChainBroken) {
+		if _, err := WalkChain(ctx, sink, batchID, head, 0, 0); !errors.Is(err, ErrChainBroken) {
 			t.Fatalf("overlap error = %v, want ErrChainBroken", err)
 		}
 	})
@@ -425,7 +425,7 @@ func TestChainMissingSegment(t *testing.T) {
 	sink := newWalkSink()
 	missing := testAddr(0x7E)
 
-	_, err := WalkChain(ctx, sink, batchID, swarm.NewAddress(missing[:]), 0)
+	_, err := WalkChain(ctx, sink, batchID, swarm.NewAddress(missing[:]), 0, 0)
 	if !errors.Is(err, ErrSegmentNotFound) {
 		t.Fatalf("missing error = %v, want wrapping ErrSegmentNotFound", err)
 	}
@@ -439,7 +439,7 @@ func TestChainCancelled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := WalkChain(ctx, sink, batchID, head, 0); !errors.Is(err, context.Canceled) {
+	if _, err := WalkChain(ctx, sink, batchID, head, 0, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled error = %v, want wrapping context.Canceled", err)
 	}
 }
@@ -543,7 +543,80 @@ func TestChainRootMustStartAtSeqOne(t *testing.T) {
 	sink := newWalkSink()
 	root := Segment{FirstSeq: 5, BatchID: batchID, Root: &BatchParams{Depth: 20, BucketDepth: 16, Immutable: true}, Entries: testEntries(2, 1)}
 	rootRef := sink.mustPut(t, batchID, root)
-	if _, err := WalkChain(context.Background(), sink, batchID, rootRef, 0); !errors.Is(err, ErrChainBroken) {
+	if _, err := WalkChain(context.Background(), sink, batchID, rootRef, 0, 0); !errors.Is(err, ErrChainBroken) {
 		t.Fatalf("root at seq 5: err = %v, want ErrChainBroken", err)
+	}
+}
+
+func TestSegmentRootAndRestoreRejected(t *testing.T) {
+	s := Segment{FirstSeq: 1, BatchID: testBatchID(0xC1), Restore: true, Advance: 3,
+		Root: &BatchParams{Depth: 20, BucketDepth: 16, Immutable: true}}
+	if _, err := EncodeSegment(s); !errors.Is(err, ErrBadSegment) {
+		t.Fatalf("encode root+restore: %v, want ErrBadSegment", err)
+	}
+	// Hand-built bytes: a valid root header with the restore bit and advance set.
+	data := mustEncode(t, Segment{FirstSeq: 1, BatchID: s.BatchID, Root: s.Root, Entries: testEntries(1, 1)})
+	data = data[:segmentHeaderRoot]
+	data[5] |= 2
+	putU16(data, 52, 3)
+	putU32(data, segCountOff, 0)
+	if _, err := DecodeSegment(data, s.BatchID); !errors.Is(err, ErrBadSegment) {
+		t.Fatalf("decode root+restore: %v, want ErrBadSegment", err)
+	}
+}
+
+func TestChainEntryBudget(t *testing.T) {
+	ctx := context.Background()
+	batchID := testBatchID(0xC2)
+	sink := newWalkSink()
+	root := Segment{FirstSeq: 1, BatchID: batchID, Root: &BatchParams{Depth: 17, BucketDepth: 16, Immutable: true}, Entries: testEntries(4, 1)}
+	rootRef := sink.mustPut(t, batchID, root)
+	next := Segment{Previous: prevOf(rootRef), FirstSeq: 5, BatchID: batchID, Entries: testEntries(4, 2)}
+	head := sink.mustPut(t, batchID, next)
+
+	if _, err := WalkChain(ctx, sink, batchID, head, 0, 7); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("8 entries with budget 7: err = %v, want ErrChainBroken", err)
+	}
+	if got, err := WalkChain(ctx, sink, batchID, head, 0, 8); err != nil || len(got) != 2 {
+		t.Fatalf("8 entries with budget 8: %v, %d segments", err, len(got))
+	}
+}
+
+// A chain cannot hold more reservations than the batch has slots.
+func TestChainEntriesExceedBatchCapacity(t *testing.T) {
+	ctx := context.Background()
+	batchID := testBatchID(0xC3)
+	sink := newWalkSink()
+	capacity := 1 << 17
+	root := Segment{FirstSeq: 1, BatchID: batchID, Root: &BatchParams{Depth: 17, BucketDepth: 16, Immutable: true}, Entries: testEntries(capacity, 1)}
+	rootRef := sink.mustPut(t, batchID, root)
+	over := Segment{Previous: prevOf(rootRef), FirstSeq: uint64(capacity) + 1, BatchID: batchID, Entries: testEntries(1, 2)}
+	head := sink.mustPut(t, batchID, over)
+	if _, err := WalkChain(ctx, sink, batchID, head, 0, 0); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("capacity+1 entries: err = %v, want ErrChainBroken", err)
+	}
+	if _, err := WalkChain(ctx, sink, batchID, rootRef, 0, 0); err != nil {
+		t.Fatalf("exactly capacity entries: %v", err)
+	}
+}
+
+func TestMemorySinkHeadIsCopied(t *testing.T) {
+	ctx := context.Background()
+	m := &MemorySink{}
+	batchID := testBatchID(0xC4)
+	ref := testSwarmAddr(0x77)
+	want := append([]byte(nil), ref.Bytes()...)
+	if err := m.PublishHead(ctx, batchID, ref); err != nil {
+		t.Fatal(err)
+	}
+	ref.Bytes()[0] ^= 0xff // caller reuses its buffer after publishing
+	got, ok, err := m.ReadHead(ctx, batchID)
+	if err != nil || !ok || !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("head after caller mutation = %x, want %x (%v)", got.Bytes(), want, err)
+	}
+	got.Bytes()[0] ^= 0xff // reader mutates what it was handed
+	again, _, _ := m.ReadHead(ctx, batchID)
+	if !bytes.Equal(again.Bytes(), want) {
+		t.Fatal("ReadHead handed out the stored slice")
 	}
 }

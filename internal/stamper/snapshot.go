@@ -107,6 +107,9 @@ func validateSegment(s Segment, count int) error {
 	if s.Restore && s.Advance == 0 {
 		return badSegment("restore flag set with a zero advance")
 	}
+	if s.Restore && root {
+		return badSegment("restore marker with the root flag: a marker needs a predecessor")
+	}
 	if s.Restore && count != 0 {
 		return badSegment("restore marker carries %d entries", count)
 	}
@@ -242,14 +245,17 @@ func DecodeSegment(data []byte, batchID [32]byte) (Segment, error) {
 // is revisited, that the hop count stays within maxSegments, and that the
 // segments are contiguous (each FirstSeq equals the predecessor's
 // FirstSeq + entry count). A non-positive maxSegments means defaultMaxSegments.
-func WalkChain(ctx context.Context, sink SegmentSink, batchID [32]byte, head swarm.Address, maxSegments int) ([]Segment, error) {
+// Total entries are capped at the batch's slot count (1<<depth, from the root)
+// and at maxEntries when that is non-zero, so a hostile sink cannot make the
+// walk retain unbounded memory; the caller (restore) supplies a practical limit.
+func WalkChain(ctx context.Context, sink SegmentSink, batchID [32]byte, head swarm.Address, maxSegments int, maxEntries uint64) ([]Segment, error) {
 	if maxSegments <= 0 {
 		maxSegments = defaultMaxSegments
 	}
 	visited := make(map[string]struct{})
 	ref := head
 	segments := make([]Segment, 0, 8)
-	var newestFirst uint64
+	var newestFirst, total uint64
 	for len(segments) < maxSegments {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("stamper: walk chain: %w", err)
@@ -271,10 +277,17 @@ func WalkChain(ctx context.Context, sink SegmentSink, batchID [32]byte, head swa
 		if len(segments) > 0 && newestFirst != seg.FirstSeq+uint64(len(seg.Entries)) {
 			return nil, fmt.Errorf("stamper: walk chain: contiguity break at %s: %w", ref, ErrChainBroken)
 		}
+		total += uint64(len(seg.Entries))
+		if maxEntries != 0 && total > maxEntries {
+			return nil, fmt.Errorf("stamper: walk chain: more than %d entries: %w", maxEntries, ErrChainBroken)
+		}
 		segments = append(segments, seg)
 		if seg.Previous == ([32]byte{}) {
 			// The oldest segment must start the log, or earlier entries are
 			// missing and replayed indexes would be wrong.
+			if seg.Root != nil && total > uint64(1)<<seg.Root.Depth {
+				return nil, fmt.Errorf("stamper: walk chain: %d entries exceed the batch's %d slots: %w", total, uint64(1)<<seg.Root.Depth, ErrChainBroken)
+			}
 			if seg.FirstSeq != 1 {
 				return nil, fmt.Errorf("stamper: walk chain: root %s starts at seq %d, not 1: %w", ref, seg.FirstSeq, ErrChainBroken)
 			}
@@ -335,7 +348,7 @@ func (m *MemorySink) PublishHead(ctx context.Context, batchID [32]byte, ref swar
 	if m.heads == nil {
 		m.heads = make(map[string]swarm.Address)
 	}
-	m.heads[string(batchID[:])] = ref
+	m.heads[string(batchID[:])] = swarm.NewAddress(append([]byte(nil), ref.Bytes()...))
 	m.mu.Unlock()
 	return nil
 }
@@ -348,7 +361,7 @@ func (m *MemorySink) ReadHead(_ context.Context, batchID [32]byte) (swarm.Addres
 	if !ok {
 		return swarm.ZeroAddress, false, nil
 	}
-	return ref, true, nil
+	return swarm.NewAddress(append([]byte(nil), ref.Bytes()...)), true, nil
 }
 
 // ReadSegment returns the stored segment, or an error wrapping
