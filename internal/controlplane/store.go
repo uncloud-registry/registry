@@ -25,12 +25,23 @@ type Store struct {
 	// Store against other writers that share the same gate (e.g. a
 	// stamper.Service on the same database). It is optional and nil by default.
 	//
-	// HONEST LIMIT: about ten direct s.DB.ExecContext / s.DB.BeginTx writes in
-	// the control plane (feed_signer_store.go:1084,1219,1257; outbox.go:505;
-	// publication_execution.go:388,463; store.go:316,413,471,674,903,986,1066)
-	// bypass withWriteTx and therefore the gate. They are short, mostly
-	// single-statement writes and rely on SQLite's busy_timeout; they are not
-	// rewritten by the stamper endpoint task.
+	// HONEST LIMIT: about a dozen direct s.DB.ExecContext / s.DB.BeginTx writes
+	// in the control plane bypass withWriteTx and therefore the gate: the
+	// single-statement inserts CreateUser, CreateMembership, and CreateInvite;
+	// the feed-signer store updaters ExtendFeedSignerLease,
+	// ReleaseFeedSignerOperation, and AbandonFeedSignerOperationForRetry;
+	// updateProvisioningState (MarkRegistryReady / MarkRegistryFailed) in the
+	// outbox; and MarkPublicationExecutionReplaceable and
+	// ReconcilePublicationExecutionSucceeded in publication execution. They are
+	// short and rely on SQLite's busy_timeout; they are not rewritten by the
+	// stamper endpoint task.
+	//
+	// Four of them (CreateRegistry, UpdateMembershipPermissions, the legacy
+	// feed-key migration migrateLegacyFeedKey, and the key re-encryption
+	// ReencryptRegistryFeedKey) run explicit deferred transactions
+	// (s.DB.BeginTx), so they can hold SQLite's write lock while the stamper
+	// waits in BEGIN IMMEDIATE already holding the gate: a convoy risk
+	// (mutual waiting), not a deadlock.
 	//
 	// The gate is NOT context-aware: a goroutine waiting on it ignores its
 	// request deadline.

@@ -11,6 +11,11 @@ import (
 	"github.com/uncloud-registry/registry/internal/spec"
 )
 
+// errFeedKeySourceNotReady is the data-free error SignerFor returns for a
+// registry whose provisioning state is not ready. Its text carries no key or
+// address material, so every key-source failure still maps to 503 unavailable.
+var errFeedKeySourceNotReady = errors.New("stamper key source: registry is not ready")
+
 // FeedKeySource adapts the control plane's encrypted feed-key store to the
 // stamper.KeySource contract: it returns a Bee signer for a registry's feed
 // key, decrypted per call and never cached. The signer is only handed to the
@@ -38,6 +43,12 @@ func (s *FeedKeySource) SignerFor(ctx context.Context, registryID int64) (crypto
 	row, err := s.Service.Store.FindRegistryByID(ctx, registryID)
 	if err != nil {
 		return nil, fmt.Errorf("stamper key source: %w", err)
+	}
+	// Refuse a non-ready registry BEFORE any key material is touched: a
+	// provisioning/failed registry has no published policy yet, so it must
+	// never sign stamps. The error carries no key or address material.
+	if row.ProvisioningState != ProvisioningStateReady {
+		return nil, errFeedKeySourceNotReady
 	}
 	storedOwner := spec.NormalizeOwner(row.FeedOwnerAddress)
 
