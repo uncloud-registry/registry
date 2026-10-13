@@ -1,0 +1,254 @@
+package stamper
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math/rand"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/swarm"
+)
+
+// guardSink counts ReadHead calls and can be told to fail them, so a test can
+// prove Reserve consults the head at most once and fails closed when it cannot.
+type guardSink struct {
+	*MemorySink
+	reads   int32
+	readErr error
+}
+
+func (g *guardSink) ReadHead(ctx context.Context, batchID [32]byte) (swarm.Address, bool, error) {
+	atomic.AddInt32(&g.reads, 1)
+	if g.readErr != nil {
+		return swarm.ZeroAddress, false, g.readErr
+	}
+	return g.MemorySink.ReadHead(ctx, batchID)
+}
+
+// (a) Empty DB + a sink that already holds a head: Reserve and StampMany are
+// refused with ErrRestoreRequired and write nothing.
+func TestReserveGuardEmptyBatchWithHead(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9101)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+
+	sink := &MemorySink{}
+	if err := sink.PublishHead(ctx, batchID, testSwarmAddr(7)); err != nil {
+		t.Fatalf("publish head: %v", err)
+	}
+	svc := NewService(db, Options{Heads: sink})
+
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))}); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("Reserve error = %v, want ErrRestoreRequired", err)
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("Reserve wrote %d rows, want 0", n)
+	}
+
+	// StampMany shares reserveCore via reserveStamped.
+	svc2 := NewService(db, Options{Heads: sink, Keys: newFakeKeySource(t)})
+	if _, err := svc2.StampMany(ctx, 1, batchID, []Item{cac(addr(1, 2))}); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("StampMany error = %v, want ErrRestoreRequired", err)
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("StampMany wrote %d rows, want 0", n)
+	}
+}
+
+// (b) A fresh batch and an empty sink reserve and snapshot normally: there is no
+// head yet, so the root guard must not fire.
+func TestReserveGuardFreshBatchNoHead(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9102)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+
+	sink := &MemorySink{}
+	svc := NewService(db, Options{Heads: sink})
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))}); err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	if n := countRows(t, db, batchID); n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
+	}
+
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	res, err := sn.SnapshotBatch(ctx, batchID, true)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if res.Segments != 1 || res.Entries != 1 {
+		t.Fatalf("result = %+v, want one segment with one entry", res)
+	}
+	if _, ok, _ := sink.ReadHead(ctx, batchID); !ok {
+		t.Fatal("snapshot published no head")
+	}
+}
+
+// (c) RestoreBatch still works without calling Reserve, and the restored Service
+// then reserves fine with counters at or above the original plus the margin.
+func TestReserveGuardAfterRestore(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9103)
+	const depth = 20
+
+	rng := rand.New(rand.NewSource(7))
+	items := buildRestoreItems(rng, 300, 0)
+	sink := snapshotInto(t, batchID, depth, items)
+
+	head, ok, err := sink.ReadHead(ctx, batchID)
+	if err != nil || !ok {
+		t.Fatalf("read head = (%v, %v)", ok, err)
+	}
+	segs, err := WalkChain(ctx, sink, batchID, head, 0, 0)
+	if err != nil {
+		t.Fatalf("walk chain: %v", err)
+	}
+	replay, err := ReplayChain(segs, 16, depth)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	var bucket uint32
+	found := false
+	for b, c := range replay.Counts {
+		if c > 0 {
+			bucket, found = uint32(b), true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no occupied bucket in the source chain")
+	}
+
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, depth, nil)
+	svc := NewService(db, Options{Heads: sink})
+	if _, err := svc.RestoreBatch(ctx, sink, batchID, RestoreOptions{}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	res, err := svc.Reserve(ctx, batchID, []Item{cac(addr(uint16(bucket), 111))})
+	if err != nil {
+		t.Fatalf("Reserve after restore: %v", err)
+	}
+	want := replay.Counts[bucket] + 3
+	if res[0].Index < want {
+		t.Fatalf("idx = %d, want >= %d (original %d + margin 3)", res[0].Index, want, replay.Counts[bucket])
+	}
+}
+
+// (d) A restore that fails at COMMIT leaves the DB empty while the sink head
+// survives: Reserve must refuse it with ErrRestoreRequired. This is the
+// original blocker.
+func TestReserveGuardFailedRestore(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9104)
+	const depth = 20
+
+	rng := rand.New(rand.NewSource(11))
+	items := buildRestoreItems(rng, 400, 0)
+	sink := snapshotInto(t, batchID, depth, items)
+
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, depth, nil)
+	svc := NewService(db, Options{Heads: sink})
+	svc.commitHook = func(*sql.Conn) error { return errors.New("simulated crash before commit") }
+	if _, err := svc.RestoreBatch(ctx, sink, batchID, RestoreOptions{}); err == nil {
+		t.Fatal("want the simulated restore failure")
+	}
+	svc.commitHook = nil
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("failed restore left %d rows, want 0", n)
+	}
+
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))}); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("Reserve error = %v, want ErrRestoreRequired", err)
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("Reserve after failed restore wrote %d rows, want 0", n)
+	}
+}
+
+// (e) A batch with rows, snapshot_seq 0 and a pre-existing head: the snapshotter
+// refuses to write a root and leaves the head and the database untouched.
+func TestSnapshotGuardRootWithHead(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9105)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 3)
+
+	sink := &countingSink{MemorySink: &MemorySink{}}
+	existing := testSwarmAddr(9)
+	if err := sink.MemorySink.PublishHead(ctx, batchID, existing); err != nil {
+		t.Fatalf("publish head: %v", err)
+	}
+	sn := NewSnapshotter(NewService(db, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("snapshot error = %v, want ErrRestoreRequired", err)
+	}
+	if sink.puts != 0 || sink.publishes != 0 {
+		t.Fatalf("root guard wrote: puts=%d publishes=%d", sink.puts, sink.publishes)
+	}
+	head, ok, _ := sink.ReadHead(ctx, batchID)
+	if !ok || !head.Equal(existing) {
+		t.Fatal("head changed on a refused root snapshot")
+	}
+	if seq, ref := snapState(t, db, batchID); seq != 0 || ref != nil {
+		t.Fatalf("refused root snapshot moved the database: seq=%d ref=%x", seq, ref)
+	}
+}
+
+// (f) A ReadHead failure makes Reserve fail closed: it returns the error and
+// writes no rows, rather than assuming there is no head.
+func TestReserveGuardReadHeadError(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9106)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+
+	readErr := errors.New("sink unavailable")
+	sink := &guardSink{MemorySink: &MemorySink{}, readErr: readErr}
+	svc := NewService(db, Options{Heads: sink})
+
+	_, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))})
+	if err == nil || !errors.Is(err, readErr) {
+		t.Fatalf("Reserve error = %v, want wrapping %v", err, readErr)
+	}
+	if errors.Is(err, ErrRestoreRequired) {
+		t.Fatal("fail-open: got ErrRestoreRequired instead of the read error")
+	}
+	if n := countRows(t, db, batchID); n != 0 {
+		t.Fatalf("fail-closed Reserve wrote %d rows, want 0", n)
+	}
+}
+
+// (g) Once the cached state proves the batch non-empty, the guard adds no sink
+// read: 50 Reserves on a loaded, non-empty batch consult the head at most once.
+func TestReserveGuardNoSinkReadWhenLoaded(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9107)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 1)
+
+	sink := &guardSink{MemorySink: &MemorySink{}}
+	svc := NewService(db, Options{Heads: sink})
+	for i := 0; i < 50; i++ {
+		a := addr(uint16(i+1), uint16(i+1))
+		if _, err := svc.Reserve(ctx, batchID, []Item{cac(a)}); err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+	}
+	if got := atomic.LoadInt32(&sink.reads); got > 1 {
+		t.Fatalf("ReadHead calls = %d, want at most 1", got)
+	}
+	if n := countRows(t, db, batchID); n != 51 {
+		t.Fatalf("rows = %d, want 51", n)
+	}
+}

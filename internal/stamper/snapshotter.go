@@ -133,6 +133,21 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		return SnapshotResult{}, nil
 	}
 
+	// A root segment (snapshot_seq 0) starts an empty chain. If the sink already
+	// holds a head, this database lost the reservations the head names (a wiped
+	// DB, or a restore that failed before commit); writing a root would publish
+	// over the old chain and orphan it. Refuse instead: RestoreBatch is the way
+	// out. A normal first snapshot has no head and proceeds.
+	if snapSeq == 0 {
+		_, ok, err := s.sink.ReadHead(ctx, batchID)
+		if err != nil {
+			return SnapshotResult{}, fmt.Errorf("stamper: snapshot: read head: %w", err)
+		}
+		if ok {
+			return SnapshotResult{}, fmt.Errorf("stamper: snapshot: batch %x: %w", batchID, ErrRestoreRequired)
+		}
+	}
+
 	var result SnapshotResult
 	curSeq := snapSeq
 	curRef := snapRef

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
 // MaxItemsPerRequest bounds one Reserve call; the client pages.
@@ -25,7 +27,21 @@ var (
 	// the call may return later than MaxWait by up to one connection
 	// busy_timeout plus one backoff.
 	ErrBusyTimeout = errors.New("stamper: write lock wait timed out")
+	// ErrRestoreRequired is returned when a batch has no rows and no floors but
+	// the sink already holds a snapshot head for it. The database lost the
+	// reservations the head names (a wiped DB, or a restore that failed before
+	// commit), so handing out slot indexes from zero would reuse slots the lost
+	// data used and a later snapshot would publish a new root over the old
+	// chain, orphaning it. The batch must be restored before it can be reserved.
+	ErrRestoreRequired = errors.New("stamper: batch is empty but a snapshot head exists: restore required")
 )
+
+// HeadReader reads the snapshot head a sink holds for a batch. SegmentSink
+// satisfies it. Production wiring MUST set Options.Heads to the sink the
+// Snapshotter writes to; a nil Heads disables the empty-batch restore guard.
+type HeadReader interface {
+	ReadHead(ctx context.Context, batchID [32]byte) (swarm.Address, bool, error)
+}
 
 // Item is one reservation request: the bucket comes from Addr, the dedupe key
 // from ID. A CAC has ID == Addr.
@@ -64,6 +80,12 @@ type Options struct {
 	// Keys yields the signer used to sign stamps for a registry. A nil Keys
 	// makes StampMany fail with "no key source"; Reserve does not use it.
 	Keys KeySource
+	// Heads reads the snapshot head a batch's sink holds. Production wiring MUST
+	// set it (to the same sink the Snapshotter publishes to): a nil Heads
+	// disables the empty-batch restore guard, so a batch whose database was
+	// wiped while its sink head survived could be reserved into again. Reserve
+	// does not use Keys; SnapshotBatch reads the sink directly.
+	Heads HeadReader
 }
 
 // slot is one in-memory reservation: bucket, within-bucket counter and the
@@ -117,6 +139,9 @@ type Service struct {
 
 	// keys is the signer source for StampMany (never used by Reserve).
 	keys KeySource
+	// heads is the snapshot-head reader for the empty-batch restore guard
+	// (never used when nil).
+	heads HeadReader
 	// tsMu guards lastTS, the process-wide monotonic nanosecond timestamp.
 	tsMu   sync.Mutex
 	lastTS int64
@@ -158,6 +183,7 @@ func NewService(db *sql.DB, opts Options) *Service {
 		maxWait:   opts.MaxWait,
 		writeGate: opts.WriteGate,
 		keys:      opts.Keys,
+		heads:     opts.Heads,
 		states:    map[[32]byte]*batchState{},
 	}
 	if s.now == nil {
@@ -236,6 +262,34 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 			panic(r)
 		}
 	}()
+
+	// Restore guard: a batch whose database is empty but whose sink already
+	// holds a snapshot head must be restored first. Reserving into it would
+	// hand out slot indexes from zero again, reusing slots the lost data used,
+	// and the next snapshot would publish a new root over the old chain. The
+	// check runs before the WriteGate and never calls the sink while the gate
+	// is held. It is skipped once the cached state proves the batch non-empty
+	// (loaded with a positive max seq), so a busy batch costs one count query
+	// only on its first reservation.
+	if s.heads != nil && (!st.loaded || st.lastSeq == 0) {
+		var resident int64
+		if err := s.db.QueryRowContext(ctx,
+			`select (select count(*) from stamp_items where batch_id = ?) + (select count(*) from stamp_floors where batch_id = ?)`,
+			batchID[:], batchID[:]).Scan(&resident); err != nil {
+			return nil, nil, fmt.Errorf("stamper: reserve guard: batch %x: %w", batchID, err)
+		}
+		if resident == 0 {
+			_, ok, err := s.heads.ReadHead(ctx, batchID)
+			if err != nil {
+				// Fail closed: an unreadable head is treated as one that may
+				// exist, so an empty batch is never reserved into blindly.
+				return nil, nil, fmt.Errorf("stamper: reserve guard: batch %x: %w", batchID, err)
+			}
+			if ok {
+				return nil, nil, fmt.Errorf("%w: batch %x", ErrRestoreRequired, batchID)
+			}
+		}
+	}
 
 	if s.writeGate != nil {
 		s.writeGate.Lock()
