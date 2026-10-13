@@ -122,6 +122,11 @@ type Service struct {
 	// reserveHook is TEST-ONLY: it runs at the start of the transaction closure.
 	// Production never sets it.
 	reserveHook func()
+	// beforeTimestampHook is TEST-ONLY: with wantTS it runs AFTER the commit and
+	// the fold but BEFORE the per-reservation timestamps are taken, while the
+	// per-batch mutex (and WriteGate, if any) are still held. Production never
+	// sets it.
+	beforeTimestampHook func()
 	// foldHook is TEST-ONLY: it runs at the start of the post-commit fold, after
 	// COMMIT has made the rows durable, so a test can panic there. Production
 	// never sets it.
@@ -163,16 +168,33 @@ func toBucket(bucketDepth uint8, addr [32]byte) uint32 {
 }
 
 // Reserve commits reservations for items, in order, in one transaction. It is
-// all-or-nothing: any error leaves no rows and no in-memory change.
+// all-or-nothing: any error leaves no rows and no in-memory change. It does not
+// allocate timestamps; StampMany uses reserveStamped for that.
 func (s *Service) Reserve(ctx context.Context, batchID [32]byte, items []Item) ([]Reservation, error) {
+	res, _, err := s.reserveCore(ctx, batchID, items, false)
+	return res, err
+}
+
+// reserveStamped is Reserve plus one strictly increasing nanosecond timestamp
+// per reservation, allocated while the per-batch mutex (and WriteGate) are still
+// held and only after a successful commit. A later call on the same batch (a
+// reuse) therefore always observes a larger timestamp, so its re-stamp is never
+// rejected as older by Bee's reserve (prev >= curr).
+func (s *Service) reserveStamped(ctx context.Context, batchID [32]byte, items []Item) ([]Reservation, []int64, error) {
+	return s.reserveCore(ctx, batchID, items, true)
+}
+
+// reserveCore is the one transaction path shared by Reserve and reserveStamped.
+// With wantTS it takes timestamps under the batch mutex after the commit.
+func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Item, wantTS bool) ([]Reservation, []int64, error) {
 	if len(items) > MaxItemsPerRequest {
-		return nil, ErrTooManyItems
+		return nil, nil, ErrTooManyItems
 	}
 	if len(items) == 0 {
-		return []Reservation{}, nil
+		return []Reservation{}, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	now := s.now()
@@ -224,9 +246,31 @@ func (s *Service) Reserve(ctx context.Context, batchID [32]byte, items []Item) (
 		// Any failure (including an ambiguous commit) drops the cached state;
 		// a reload from the DB resolves whatever actually happened.
 		st.reset()
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+
+	if !wantTS {
+		return out, nil, nil
+	}
+
+	// Timestamps are taken under the per-batch mutex and the WriteGate AFTER the
+	// commit: a later call on the same batch blocks here, so it cannot take a
+	// smaller timestamp than one already handed out. A failure here leaves the
+	// just-committed rows burned and resets the cache, like the other
+	// post-commit failure paths; timestamps are only returned on success.
+	if s.beforeTimestampHook != nil {
+		s.beforeTimestampHook()
+	}
+	timestamps := make([]int64, len(out))
+	for i := range out {
+		ts, err := s.nextTS()
+		if err != nil {
+			st.reset()
+			return nil, nil, err
+		}
+		timestamps[i] = ts
+	}
+	return out, timestamps, nil
 }
 
 // sweepIdle drops cached batches whose last use is older than IdleEvict.

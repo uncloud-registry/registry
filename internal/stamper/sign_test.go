@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"sync"
@@ -539,9 +540,13 @@ func TestStampManySigningFailureBurnsSlots(t *testing.T) {
 		{Addr: addr(0x3002, 1), ID: i32(5003)},
 	}
 
+	// Injected deterministic clocks, never wall-clock: the retry must get a later
+	// timestamp than the clean run even if the system clock is adjusted backwards
+	// between the two Services.
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	cleanBatch := i32(1020)
 	insertBatchRow(t, db, cleanBatch, 20, nil)
-	clean := NewService(db, Options{Keys: newFakeKeySource(t)})
+	clean := NewService(db, Options{Keys: newFakeKeySource(t), Now: func() time.Time { return base }})
 	cleanStamps, err := clean.StampMany(ctx, 1, cleanBatch, items)
 	if err != nil {
 		t.Fatalf("clean run: %v", err)
@@ -552,7 +557,7 @@ func TestStampManySigningFailureBurnsSlots(t *testing.T) {
 	insertBatchRow(t, db, failBatch, 20, nil)
 	ks := newFakeKeySource(t)
 	ks.failSign = 2
-	svc := NewService(db, Options{Keys: ks})
+	svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return base.Add(2 * time.Second) }})
 	stamps, err := svc.StampMany(ctx, 1, failBatch, items)
 	if err == nil {
 		t.Fatal("expected the injected sign failure to surface")
@@ -581,7 +586,8 @@ func TestStampManySigningFailureBurnsSlots(t *testing.T) {
 	if n := countRows(t, db, failBatch); n != len(items) {
 		t.Fatalf("retry wrote a row: count=%d want %d", n, len(items))
 	}
-	// New timestamps: the retry ran later than the clean run.
+	// New timestamps: the fail Service's injected clock is later than the clean
+	// Service's, so this does not depend on wall-clock time.
 	var cleanTS, retryTS postage.Stamp
 	if err := cleanTS.UnmarshalBinary(cleanStamps[0]); err != nil {
 		t.Fatal(err)
@@ -801,4 +807,162 @@ func TestStampManyConcurrentRace(t *testing.T) {
 	if total != goroutines*calls*perCall {
 		t.Fatalf("got %d stamps, want %d", total, goroutines*calls*perCall)
 	}
+}
+
+// TestStampManyConcurrentSameIDTimestampOrder pins per-batch issuance order.
+// A commits a NEW reservation for X and pauses between its commit and its
+// timestamp allocation; B then stamps the SAME X (a reuse). On the fixed code
+// the timestamp is allocated under the per-batch mutex, so B blocks until A's
+// timestamp is handed out and B is necessarily newer. On the old code A had
+// already released the mutex when it paused, so B runs first and takes the
+// SMALLER timestamp, which Bee's reserve (prev >= curr) then rejects.
+func TestStampManyConcurrentSameIDTimestampOrder(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(1100)
+	insertBatchRow(t, db, batchID, 20, nil)
+	ks := newFakeKeySource(t)
+	base := time.Unix(1_700_000_000, 0)
+	svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return base }})
+	ctx := context.Background()
+
+	item := cac(addr(0x7001, 1))
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var hookCalls int32
+	svc.beforeTimestampHook = func() {
+		// Only the first caller (A) pauses; a later caller (B) must not block
+		// here, so the old code's missing mutual exclusion is observable.
+		if atomic.AddInt32(&hookCalls, 1) == 1 {
+			close(paused)
+			<-resume
+		}
+	}
+
+	type result struct {
+		ts  uint64
+		idx [2]uint32
+		err error
+	}
+	stamp := func() result {
+		stamps, err := svc.StampMany(ctx, 1, batchID, []Item{item})
+		if err != nil {
+			return result{err: err}
+		}
+		var s postage.Stamp
+		if err := s.UnmarshalBinary(stamps[0]); err != nil {
+			return result{err: err}
+		}
+		b, idx := postage.BucketIndexFromBytes(s.Index())
+		return result{ts: postage.TimestampFromBytes(s.Timestamp()), idx: [2]uint32{b, idx}}
+	}
+
+	aCh := make(chan result, 1)
+	go func() { aCh <- stamp() }()
+
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("A never reached the point between its commit and its timestamp allocation")
+	}
+
+	bCh := make(chan result, 1)
+	go func() { bCh <- stamp() }()
+
+	// While A is paused on the fixed code it still holds the per-batch mutex,
+	// so B cannot finish; on the old code B proceeds and finishes.
+	select {
+	case r := <-bCh:
+		t.Fatalf("B completed while A held the batch mutex after its commit: %+v", r)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	close(resume)
+	ra := <-aCh
+	rb := <-bCh
+	if ra.err != nil || rb.err != nil {
+		t.Fatalf("stamps: A err=%v B err=%v", ra.err, rb.err)
+	}
+	if ra.idx != rb.idx {
+		t.Fatalf("reuse changed the slot: A=%v B=%v", ra.idx, rb.idx)
+	}
+	if rb.ts <= ra.ts {
+		t.Fatalf("timestamp order violated: B=%d not newer than A=%d", rb.ts, ra.ts)
+	}
+}
+
+// TestStampManyTimestampRange pins the clock-range guard: a clock at or before
+// the Unix epoch, and a lastTS already at the int64 maximum, both fail with
+// errTimestampRange after the commit, never wrapping or signing; the slots stay
+// burned and a retry with a good clock reuses the same indexes.
+func TestStampManyTimestampRange(t *testing.T) {
+	db := newIssuerTestDB(t)
+	ctx := context.Background()
+
+	t.Run("epoch-clock", func(t *testing.T) {
+		batchID := i32(1110)
+		insertBatchRow(t, db, batchID, 20, nil)
+		ks := newFakeKeySource(t)
+		svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return time.Unix(0, 0) }})
+		items := []Item{
+			{Addr: addr(0x7101, 1), ID: i32(7001)},
+			{Addr: addr(0x7101, 2), ID: i32(7002)},
+		}
+		if _, err := svc.StampMany(ctx, 1, batchID, items); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("got %v, want errTimestampRange", err)
+		}
+		if ks.signs() != 0 {
+			t.Fatalf("range error still signed %d times", ks.signs())
+		}
+		if n := countRows(t, db, batchID); n != len(items) {
+			t.Fatalf("range error left %d rows, want %d burned", n, len(items))
+		}
+
+		// A good clock retry reuses the burned indexes.
+		svc.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
+		stamps, err := svc.StampMany(ctx, 1, batchID, items)
+		if err != nil {
+			t.Fatalf("retry with a good clock: %v", err)
+		}
+		got := stampSlots(t, stamps)
+		if got[0] != [2]uint32{0x7101, 0} || got[1] != [2]uint32{0x7101, 1} {
+			t.Fatalf("retry slots = %v, want [{0x7101 0} {0x7101 1}]", got)
+		}
+		if n := countRows(t, db, batchID); n != len(items) {
+			t.Fatalf("retry wrote rows: count=%d want %d", n, len(items))
+		}
+	})
+
+	t.Run("negative-clock", func(t *testing.T) {
+		batchID := i32(1111)
+		insertBatchRow(t, db, batchID, 20, nil)
+		ks := newFakeKeySource(t)
+		svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return time.Unix(-1, 0) }})
+		if _, err := svc.StampMany(ctx, 1, batchID, []Item{cac(addr(0x7102, 1))}); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("got %v, want errTimestampRange", err)
+		}
+		if ks.signs() != 0 {
+			t.Fatalf("range error still signed %d times", ks.signs())
+		}
+		if n := countRows(t, db, batchID); n != 1 {
+			t.Fatalf("range error left %d rows, want 1 burned", n)
+		}
+	})
+
+	t.Run("lastTS-maxint", func(t *testing.T) {
+		batchID := i32(1112)
+		insertBatchRow(t, db, batchID, 20, nil)
+		ks := newFakeKeySource(t)
+		svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return time.Unix(1_700_000_000, 0) }})
+		svc.lastTS = math.MaxInt64
+		if _, err := svc.StampMany(ctx, 1, batchID, []Item{cac(addr(0x7103, 1))}); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("got %v, want errTimestampRange", err)
+		}
+		if svc.lastTS != math.MaxInt64 {
+			t.Fatalf("lastTS changed on wrap: %d", svc.lastTS)
+		}
+		if n := countRows(t, db, batchID); n != 1 {
+			t.Fatalf("wrap error left %d rows, want 1 burned", n)
+		}
+	})
 }

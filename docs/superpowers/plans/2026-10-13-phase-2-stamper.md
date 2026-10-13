@@ -261,10 +261,13 @@ func (s *Service) StampMany(ctx context.Context, registryID int64, batchID [32]b
 ```
 
 `StampMany` = ownership check (batch's `registry_id == registryID`, else `ErrForbidden`) →
-`Reserve` → for each reservation, `ts := now`, `postage.ToSignDigest(addr, batchID, indexBytes,
+`SignerFor` → `Reserve` → for each reservation, `ts := now`, `postage.ToSignDigest(addr, batchID, indexBytes,
 ts)`, `signer.Sign`, assemble with `postage.NewStamp(...).MarshalBinary()`. A reused reservation
 gets a fresh timestamp. Signing failure after commit returns an error and leaves the slots burned
-(the client retries and gets the same indexes).
+(the client retries and gets the same indexes). The ordering is ownership, signer, `Reserve`, sign:
+`SignerFor` runs before `Reserve` so a key-source failure burns no slot, at the cost that an expired
+or bucket-full request still fetches a signer. The timestamps are allocated under the per-batch
+mutex right after the commit, so a later reuse on the same batch is never older.
 
 - [ ] **Step 1: Failing tests.**
   1. **Oracle:** for 200 random addresses (CAC and SOC cases), every stamp unmarshals with

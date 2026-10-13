@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/postage"
@@ -18,6 +19,11 @@ var ErrForbidden = errors.New("stamper: batch belongs to another registry")
 // errNoKeySource is returned when StampMany is called on a Service built with a
 // nil Options.Keys.
 var errNoKeySource = errors.New("stamper: no key source")
+
+// errTimestampRange is returned when no strictly increasing nanosecond
+// timestamp can be produced: the clock is at or before the Unix epoch
+// (UnixNano <= 0), or lastTS is at the int64 maximum so lastTS+1 would wrap.
+var errTimestampRange = errors.New("stamper: timestamp out of range")
 
 // KeySource yields the signer for a registry's feed key. The caller must not
 // retain the returned signer beyond the call.
@@ -34,20 +40,35 @@ func indexBytes(bucket, index uint32) []byte {
 	return buf
 }
 
-// nextTS returns an 8-byte big-endian, strictly increasing nanosecond timestamp
-// shared across all batches. A clock that steps backwards across a process
-// restart can still yield a timestamp earlier than a previously issued one;
-// that is accepted, because timestamps only order stamps of the same chunk.
-func (s *Service) nextTS() []byte {
+// nextTS returns the next strictly increasing nanosecond timestamp shared
+// across all batches. A clock that steps backwards across a process restart can
+// still yield a timestamp earlier than a previously issued one; that is
+// accepted, because timestamps only order stamps of the same chunk. A clock
+// reading at or before the Unix epoch, or lastTS at the int64 maximum, has no
+// valid successor: then nextTS returns errTimestampRange and leaves lastTS
+// unchanged, never wrapping or going backwards.
+func (s *Service) nextTS() (int64, error) {
 	s.tsMu.Lock()
 	defer s.tsMu.Unlock()
 	now := s.now().UnixNano()
+	if now < 1 {
+		return 0, errTimestampRange
+	}
 	if now <= s.lastTS {
+		if s.lastTS == math.MaxInt64 {
+			return 0, errTimestampRange
+		}
 		now = s.lastTS + 1
 	}
 	s.lastTS = now
-	buf := make([]byte, postage.IndexSize)
-	binary.BigEndian.PutUint64(buf, uint64(now))
+	return now, nil
+}
+
+// timestampBytes renders a UnixNano timestamp as the 8-byte big-endian form the
+// stamp digest and the serialised stamp use.
+func timestampBytes(ts int64) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, uint64(ts))
 	return buf
 }
 
@@ -83,29 +104,39 @@ func (s *Service) StampMany(ctx context.Context, registryID int64, batchID [32]b
 	if s.keys == nil {
 		return nil, errNoKeySource
 	}
-	// The signer is fetched once per call, after the ownership check and before
-	// Reserve, so a key problem burns no slot. It is never stored on the Service
-	// and not retained beyond this call.
+	// The signer is fetched once per call, after the ownership check and BEFORE
+	// reserveStamped, so a key-source failure burns no slot. The cost of this
+	// ordering is that an expired or bucket-full request still fetches a signer.
+	// It is never stored on the Service and not retained beyond this call.
 	signer, err := s.keys.SignerFor(ctx, registryID)
 	if err != nil {
 		return nil, fmt.Errorf("stamper: key source: %w", err)
 	}
 
-	res, err := s.Reserve(ctx, batchID, items)
+	// reserveStamped commits the slots and allocates one timestamp per
+	// reservation under the per-batch mutex, after the commit, so concurrent
+	// calls on the same batch observe timestamps in commit order.
+	res, timestamps, err := s.reserveStamped(ctx, batchID, items)
 	if err != nil {
+		if errors.Is(err, errTimestampRange) {
+			// No timestamp could be produced after the commit: the slots stay
+			// burned and a retry reuses the same indexes.
+			return nil, fmt.Errorf("stamper: stamp timestamp: %w", err)
+		}
 		return nil, err
 	}
 
-	// Sign everything before assembling (and returning) any stamp: a single
-	// failure or a cancelled context yields no stamps, and the slots already
-	// committed stay burned.
+	// Sign everything before assembling (and returning) any stamp: ctx is
+	// checked before each signature, so a cancellation stops the loop before the
+	// next sign. A cancel that arrives during the FINAL signature may still
+	// return the complete set. The slots already committed stay burned.
 	stamps := make([][]byte, len(res))
 	for i, r := range res {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		idx := indexBytes(r.Bucket, r.Index)
-		ts := s.nextTS()
+		ts := timestampBytes(timestamps[i])
 		digest, err := postage.ToSignDigest(r.Addr[:], batchID[:], idx, ts)
 		if err != nil {
 			return nil, fmt.Errorf("stamper: sign digest: %w", err)
