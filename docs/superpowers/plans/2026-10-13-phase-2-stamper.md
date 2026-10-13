@@ -358,7 +358,11 @@ response stamps.
 
 ### Task 2.6: Windowed stamping putter
 
-**HARD REQUIREMENTS carried from the 2.2 to 2.4 reviews (do not start 2.6 without them):**
+**MEASURED in Task 2.6a** (see the stamper spec, "Measured limits"): cold load is the only multi-second
+case; pre-warm at start (Task 2.9), window 512, no gate or admission change. The requirements
+below are satisfied by that measurement and decision.
+
+**HARD REQUIREMENTS carried from the 2.2 to 2.4 reviews (kept for the record):**
 - Before any registry push path calls the stamper, MEASURE on a depth-20 batch: cold load of a
   well-used batch, a full 2048-item `StampMany`, and a feed-update commit waiting behind it. The
   shared `WriteGate` is not context-aware and is held through the cold scan, up to 2048 inserts and
@@ -497,6 +501,15 @@ without colliding on `UNIQUE(batch_id, id_addr)`. The restore path is a separate
 ### Task 2.9: Utilization and expiry reads
 
 **Files:** `internal/stamper/utilization.go`, `utilization_test.go`.
+
+**Also in this task (from the 2.6a measurements):** pre-warm the issuer state for every batch
+that is not expired, at control-plane start, before the listeners accept traffic (a new
+`Service.Prewarm(ctx)`; the cold load costs about 5 ms per 1000 rows and holds the shared write
+gate, so it must never happen inside a request). Idle eviction must not drop a batch that stamped
+within the last 24 hours (raise `IdleEvict` for batches, or exempt recently used ones), otherwise
+the stall returns after a quiet period. Test: after `Prewarm`, the first `Reserve` on a large
+batch runs without a state load (assert via the loaded flag or a load counter) and a gated write
+issued during it is not stalled by a load.
 
 ```go
 type BatchInfo struct{ RemainingBalance, PricePerBlock *big.Int; BlockTime time.Duration }

@@ -208,3 +208,43 @@ and above left out because the slot cost is high next to a 16-slot bucket.
    management batch); a larger N needs a larger margin.
 2. Single-instance control plane is assumed. High availability would need a different locking
    story and is out of scope here.
+
+## Measured limits (Task 2.6a)
+
+Measured with `UNCLOUD_MEASURE=1 go test ./internal/controlplane -run TestMeasureStamper -v` on an
+Apple M1 Pro (8 cores), race detector off, real SQLite file, depth-20 batch (about 1M slots; the
+2.5M-row case used depth 22). Run-to-run variation is 10 to 30 percent. "Gate stall" is how long an
+ordinary gated write (`withWriteTx`) waits when issued behind a `StampMany`.
+
+| Rows in batch | Cold load | Heap | Warm 2048 `StampMany` | Warm 512 | Gate stall: cold 2048 | warm 2048 | warm 512 |
+|---|---|---|---|---|---|---|---|
+| 0 | 1 ms | 0.2 MB | 250 ms | n/m | 106 ms | 88 ms | n/m |
+| 100k | 190 ms | 10 MB | 350 ms | 96 ms | 462 ms | 170 ms | 57 ms |
+| 500k | 1.25 s | 80 MB | 472 ms | 123 ms | 1.7 s | 355 ms | 83 ms |
+| 900k | 2.7 s | 103 MB | 661 ms | 139 ms | 5.9 s | 593 ms | 130 ms |
+| 2.5M (depth 22) | 12.6 s | 320 MB | 1.07 s | 213 ms | n/m (see below) | 981 ms | 136 ms |
+
+n/m = not measured. The 2.5M cold stall probe did not contend and is discarded; the cold 2048
+call took 15.1 s end to end, which is the gate hold time. Client-side `RecoverBatchOwner` for one
+2048-item page costs about 400 ms and does not grow with batch size.
+
+Conclusions (these are decisions, not suggestions):
+
+1. The cold state load is the only multi-second case. It costs about 5 ms per 1000 rows and
+   holds the shared write gate while it runs. A depth-22 batch near 60 percent full (2.5M rows)
+   holds the gate for about 15 s, which is the internal server's read and write timeout.
+2. Pre-warm every active batch at control-plane start, outside any request and before the
+   listeners accept traffic, so no request ever pays the load. Resident cost is about 130 bytes
+   per row (320 MB at 2.5M). Idle eviction must not evict a batch that has stamped in the last
+   day, or the stall returns after a quiet period. (Implemented in Task 2.9.)
+3. Cap pages at 2048 on the wire (unchanged) and the putter's window at 512 (Task 2.6). A warm
+   512 window holds the gate for 100 to 215 ms, so a feed commit waits at most that long. A
+   context-aware gate is not needed at these numbers and is not built.
+4. No separate admission limit is built. The per-batch mutex already admits one reservation per
+   batch at a time.
+5. The registry must verify returned stamps while uploading the previous window, not in series
+   with it: verification of a full page costs about 400 ms.
+
+Not measured: a loaded production host; a real feed commit (the probe is a trivial write); the
+race detector's cost; any batch beyond depth 22. Rerun the test on pop-os before the first real
+push path ships.
