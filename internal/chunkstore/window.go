@@ -56,6 +56,13 @@ var errWindowClosed = errors.New("chunkstore: windowed putter closed")
 // contention is not expected. Put copies the caller's chunk, so the caller's
 // buffer is free to reuse as soon as Put returns.
 //
+// Context ownership: values on the caller's ctx do not reach uploads. A
+// Put/Flush ctx governs only stamping and how long THAT call waits; the
+// background uploads run on a putter-owned context and outlive the call that
+// started them until they finish, fail, or Close cancels them. A cancelled
+// request therefore never turns a started (or pending) upload into silent data
+// loss: the group records the shortfall and the putter goes sticky.
+//
 // Slot burn: a window whose stamping succeeded but whose uploads failed keeps
 // its slots reserved at the control plane; a retry of the same chunks reuses
 // them because the control plane keys slots by identity address.
@@ -64,6 +71,9 @@ type WindowedPutter struct {
 	stamper     BatchStamper
 	window      int
 	concurrency int
+
+	life       context.Context
+	lifeCancel context.CancelCauseFunc
 
 	mu       sync.Mutex
 	buf      []buffered
@@ -95,11 +105,14 @@ func NewWindowedPutter(next storage.Putter, s BatchStamper, window, concurrency 
 	case concurrency > maxConcurrency:
 		concurrency = maxConcurrency
 	}
+	life, lifeCancel := context.WithCancelCause(context.Background())
 	return &WindowedPutter{
 		next:        next,
 		stamper:     s,
 		window:      window,
 		concurrency: concurrency,
+		life:        life,
+		lifeCancel:  lifeCancel,
 		seen:        make(map[string]int),
 	}
 }
@@ -156,8 +169,12 @@ func (w *WindowedPutter) Flush(ctx context.Context) error {
 
 // Close cancels in-flight work, waits for the upload workers to exit, and
 // returns the sticky error if any. It is safe to call multiple times and after
-// Flush. After Close, Put returns an error.
+// Flush. After Close, Put returns an error. Cancelling the putter-owned context
+// first means an in-flight upload group cannot end as a silent success; Close
+// reports the abandoned work even though it does not make the putter sticky
+// (new chunks are refused with errWindowClosed, not the upload error).
 func (w *WindowedPutter) Close() error {
+	w.lifeCancel(errWindowClosed)
 	w.mu.Lock()
 	w.closed = true
 	w.buf = nil
@@ -173,6 +190,9 @@ func (w *WindowedPutter) Close() error {
 			w.inflight = nil
 		}
 		err := w.sticky
+		if err == nil {
+			err = grp.err()
+		}
 		w.mu.Unlock()
 		return err
 	}
@@ -197,6 +217,12 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 		}
 		return nil
 	}
+	// A public Flush that arrives with a dead ctx must not detach and stamp a
+	// window it can never wait for: the buffered chunks would look stored.
+	if final && ctx.Err() != nil {
+		w.sticky = fmt.Errorf("window of %d chunks not stamped: %w", len(w.buf), ctx.Err())
+		return w.sticky
+	}
 
 	buf := w.buf
 	w.buf = nil
@@ -220,7 +246,13 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	// (c) wait for the previous window's uploads; return their sticky error.
 	if w.inflight != nil {
 		if err := w.awaitInflightLocked(ctx); err != nil {
-			return err
+			// A real upload error is already sticky and stays first; a ctx
+			// error here means this stamped window may never be uploaded, so
+			// it, too, must be sticky.
+			if w.sticky == nil {
+				w.sticky = fmt.Errorf("window of %d chunks stamped but not uploaded (slots stay reserved): %w", len(buf), err)
+			}
+			return w.sticky
 		}
 		if w.sticky != nil {
 			return w.sticky
@@ -231,8 +263,8 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	for i, b := range buf {
 		chunks[i] = b.ch.WithStamp(stamps[i])
 	}
-	// (d) start this window's uploads in the background.
-	w.inflight = w.startUploads(ctx, chunks)
+	// (d) start this window's uploads in the background, owned by the putter.
+	w.inflight = w.startUploads(chunks)
 	if final {
 		return w.awaitInflightLocked(ctx)
 	}
@@ -282,6 +314,7 @@ type uploadGroup struct {
 
 	mu   sync.Mutex
 	errv error
+	put  int // successful next.Put calls in this group
 	wg   sync.WaitGroup
 }
 
@@ -300,6 +333,19 @@ func (g *uploadGroup) setErr(err error) {
 	g.stopOnce.Do(func() { close(g.stop) })
 }
 
+// noteStored records one chunk the worker successfully handed to next.
+func (g *uploadGroup) noteStored() {
+	g.mu.Lock()
+	g.put++
+	g.mu.Unlock()
+}
+
+func (g *uploadGroup) stored() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.put
+}
+
 func (g *uploadGroup) stopped() bool {
 	select {
 	case <-g.stop:
@@ -310,10 +356,11 @@ func (g *uploadGroup) stopped() bool {
 }
 
 // startUploads launches up to w.concurrency workers over chunks and returns
-// immediately. The workers use a context derived from ctx; cancel() (used by
-// Close) releases them.
-func (w *WindowedPutter) startUploads(ctx context.Context, chunks []swarm.Chunk) *uploadGroup {
-	grpCtx, cancel := context.WithCancel(ctx)
+// immediately. The workers run on a context derived from the putter's lifetime
+// (NOT from any caller's ctx), so uploads outlive the Put/Flush that triggered
+// them; cancel() (used by Close) releases them.
+func (w *WindowedPutter) startUploads(chunks []swarm.Chunk) *uploadGroup {
+	grpCtx, cancel := context.WithCancel(w.life)
 	grp := &uploadGroup{done: make(chan struct{}), stop: make(chan struct{}), cancel: cancel}
 	work := make(chan swarm.Chunk)
 
@@ -358,6 +405,7 @@ func (w *WindowedPutter) startUploads(ctx context.Context, chunks []swarm.Chunk)
 						grp.setErr(fmt.Errorf("upload %s: %w", ch.Address(), err))
 						return
 					}
+					grp.noteStored()
 				}
 			}
 		}()
@@ -365,6 +413,13 @@ func (w *WindowedPutter) startUploads(ctx context.Context, chunks []swarm.Chunk)
 
 	go func() {
 		grp.wg.Wait()
+		// A group that stopped without an explicit error (its own ctx was
+		// cancelled) still owes the caller the chunks it did not store; record
+		// that so the shortfall can never look like success.
+		if grp.err() == nil && grp.stored() != len(chunks) {
+			grp.setErr(fmt.Errorf("uploads incomplete: %d of %d chunks stored: %w",
+				grp.stored(), len(chunks), context.Cause(grpCtx)))
+		}
 		// Release the derived context so a long-lived parent (e.g.
 		// context.Background) does not retain this window's children.
 		grp.cancel()

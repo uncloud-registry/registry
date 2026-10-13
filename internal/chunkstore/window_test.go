@@ -655,8 +655,10 @@ func TestWindowedPutterCancelDuringFlush(t *testing.T) {
 		t.Fatal("Flush did not return promptly after cancel")
 	}
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("close: %v", err)
+	// Close cancels the uploads still blocked on the gate; they are abandoned,
+	// so Close reports that rather than a silent nil.
+	if err := w.Close(); err == nil {
+		t.Fatal("close after cancelled flush = nil, want the abandoned-upload error")
 	}
 	waitGoroutines(t, baseline)
 }
@@ -838,4 +840,173 @@ func TestWindowedPutterClamps(t *testing.T) {
 				tc.win, tc.conc, w.window, w.concurrency, tc.wantWin, tc.wantConc)
 		}
 	}
+}
+
+// recvTimeout receives from ch or fails the test after d.
+func recvTimeout[T any](t *testing.T, ch <-chan T, d time.Duration) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(d):
+		var zero T
+		t.Fatalf("timed out after %s waiting on channel", d)
+		return zero
+	}
+}
+
+// ---------------------------------------------------------------------------
+// (k) An upload group that ends because its ctx was cancelled must never be
+// silent: the failure is sticky, so Flush/Put/Close afterwards cannot report
+// success while chunks are missing.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterCancelledUploadIsNeverSilent(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const window = 2
+	chunks := testChunks(t, 4)
+	gate := make(chan struct{})
+	np := &recordPutter{gate: gate}
+	fs := &fakeBatchStamper{}
+	w := NewWindowedPutter(np, fs, window, 1)
+
+	// Window 1 (chunks 0,1) starts uploading and its single worker blocks.
+	if err := w.Put(context.Background(), chunks[0]); err != nil {
+		t.Fatalf("put 0: %v", err)
+	}
+	if err := w.Put(context.Background(), chunks[1]); err != nil {
+		t.Fatalf("put 1: %v", err)
+	}
+	waitFor(t, "window 1 uploading", 3*time.Second, func() bool { return np.callCount() == 1 })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := w.Put(ctx, chunks[2]); err != nil {
+		t.Fatalf("put 2: %v", err)
+	}
+	// Chunk 3 fills window 2: it stamps, then waits for window 1, which is
+	// blocked on the gate.
+	putDone := make(chan error, 1)
+	go func() { putDone <- w.Put(ctx, chunks[3]) }()
+	waitFor(t, "window 2 stamped", 3*time.Second, func() bool { return fs.callCount() == 2 })
+
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := recvTimeout(t, putDone, 3*time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("put 3 = %v, want an error wrapping context.Canceled", err)
+	}
+
+	// Release window 1. Window 2 was stamped but never uploaded; the failure
+	// must remain visible.
+	close(gate)
+	if err := w.Flush(context.Background()); err == nil {
+		t.Fatal("Flush returned nil while window 2 is missing")
+	}
+	if err := w.Put(context.Background(), chunks[0]); err == nil {
+		t.Fatal("Put after the missing-chunk failure returned nil")
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("Close after the missing-chunk failure returned nil")
+	}
+	waitGoroutines(t, baseline)
+}
+
+// ---------------------------------------------------------------------------
+// (l) Uploads outlive the request ctx that started them: cancelling the ctx
+// after Put returns does not abort the background uploads.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterUploadsOutliveRequestCtx(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const window = 2
+	chunks := testChunks(t, 2)
+	gate := make(chan struct{})
+	np := &recordPutter{gate: gate}
+	w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := w.Put(ctx, chunks[0]); err != nil {
+		t.Fatalf("put 0: %v", err)
+	}
+	if err := w.Put(ctx, chunks[1]); err != nil {
+		t.Fatalf("put 1: %v", err)
+	}
+	// The request's context is gone the moment the filling Put returned.
+	cancel()
+	waitFor(t, "uploads started", 3*time.Second, func() bool { return np.callCount() >= 1 })
+
+	// The uploads are the putter's now: releasing the gate stores everything.
+	close(gate)
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got := np.storedLen(); got != len(chunks) {
+		t.Fatalf("stored = %d, want %d", got, len(chunks))
+	}
+	waitGoroutines(t, baseline)
+}
+
+// ---------------------------------------------------------------------------
+// (m) A public Flush entered with an already-cancelled ctx is sticky: the
+// putter does not silently look clean afterwards.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterFlushWithCancelledCtxIsSticky(t *testing.T) {
+	const window = 2
+	chunks := testChunks(t, 1)
+	np := &recordPutter{}
+	w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+	if err := w.Put(context.Background(), chunks[0]); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := w.Flush(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Flush(cancelled) = %v, want an error wrapping context.Canceled", err)
+	}
+	if err := w.Flush(context.Background()); err == nil {
+		t.Fatal("Flush(background) returned nil; the cancelled flush was not sticky")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// (n) Close abandons in-flight and buffered work; when it does, nothing
+// reports success. Close is not sticky: new chunks are refused with
+// errWindowClosed, and storedLen is short of what was Put.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterCloseAbandonsWorkNotSilently(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	const window = 2
+	chunks := testChunks(t, 3)
+	gate := make(chan struct{})
+	np := &recordPutter{gate: gate}
+	w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+	if err := w.Put(context.Background(), chunks[0]); err != nil {
+		t.Fatalf("put 0: %v", err)
+	}
+	if err := w.Put(context.Background(), chunks[1]); err != nil {
+		t.Fatalf("put 1: %v", err)
+	}
+	waitFor(t, "window 1 uploading", 3*time.Second, func() bool { return np.callCount() == 1 })
+	// Chunk 2 stays buffered: Close must abandon it too.
+	if err := w.Put(context.Background(), chunks[2]); err != nil {
+		t.Fatalf("put 2: %v", err)
+	}
+
+	// Close cancels the in-flight window; because work was abandoned it must
+	// not report success.
+	if err := w.Close(); err == nil {
+		t.Fatal("Close returned nil after abandoning in-flight uploads")
+	}
+	// Close leaves the putter closed, not sticky: new chunks are refused with
+	// errWindowClosed.
+	if err := w.Put(context.Background(), chunks[0]); !errors.Is(err, errWindowClosed) {
+		t.Fatalf("Put after Close = %v, want errWindowClosed", err)
+	}
+	if got := np.storedLen(); got >= len(chunks) {
+		t.Fatalf("stored = %d, want fewer than %d (Close abandons unflushed work)", got, len(chunks))
+	}
+	waitGoroutines(t, baseline)
 }
