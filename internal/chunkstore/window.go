@@ -83,6 +83,7 @@ type WindowedPutter struct {
 	seen     map[string]int
 	inflight *uploadGroup
 	sticky   error
+	closeErr bool // sticky was set by Close's own cancellation
 	closed   bool
 }
 
@@ -129,6 +130,9 @@ func (w *WindowedPutter) Put(ctx context.Context, ch swarm.Chunk) error {
 	defer w.mu.Unlock()
 	w.harvestLocked()
 	if w.sticky != nil {
+		if w.closeErr {
+			return errWindowClosed
+		}
 		return w.sticky
 	}
 	if w.closed {
@@ -197,19 +201,34 @@ func (w *WindowedPutter) Close() error {
 		if w.inflight == grp {
 			w.inflight = nil
 		}
-		err := w.sticky
-		if err == nil {
-			if gerr := grp.err(); gerr != nil && !grp.closedByPutter() {
-				err = gerr
-			}
+		if gerr := grp.err(); gerr != nil {
+			w.setStickyLocked(gerr, grp.closedByPutter())
 		}
+		err := w.closeResultLocked()
 		w.mu.Unlock()
 		return err
 	}
 	w.mu.Lock()
-	err := w.sticky
+	err := w.closeResultLocked()
 	w.mu.Unlock()
 	return err
+}
+
+// closeResultLocked is the sticky failure unless Close's own cancellation
+// caused it.
+func (w *WindowedPutter) closeResultLocked() error {
+	if w.closeErr {
+		return nil
+	}
+	return w.sticky
+}
+
+// setStickyLocked records the first failure and notes whether it was caused by
+// the putter being closed, which Close must not report as a failure.
+func (w *WindowedPutter) setStickyLocked(err error, byClose bool) {
+	if w.sticky == nil {
+		w.sticky, w.closeErr = err, byClose
+	}
 }
 
 // harvestLocked adopts the error of an already-finished upload group into
@@ -223,8 +242,8 @@ func (w *WindowedPutter) harvestLocked() {
 	}
 	select {
 	case <-grp.done:
-		if err := grp.err(); err != nil && w.sticky == nil {
-			w.sticky = err
+		if err := grp.err(); err != nil {
+			w.setStickyLocked(err, grp.closedByPutter())
 		}
 		w.inflight = nil
 	default:
@@ -236,6 +255,9 @@ func (w *WindowedPutter) harvestLocked() {
 func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	w.harvestLocked()
 	if w.sticky != nil {
+		if w.closeErr {
+			return errWindowClosed
+		}
 		return w.sticky
 	}
 	if w.closed {
@@ -250,7 +272,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	// A public Flush that arrives with a dead ctx must not detach and stamp a
 	// window it can never wait for: the buffered chunks would look stored.
 	if final && ctx.Err() != nil {
-		w.sticky = fmt.Errorf("window of %d chunks not stamped: %w", len(w.buf), ctx.Err())
+		w.setStickyLocked(fmt.Errorf("window of %d chunks not stamped: %w", len(w.buf), ctx.Err()), w.life.Err() != nil)
 		return w.sticky
 	}
 
@@ -271,7 +293,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	}
 	stamps, err := w.stamper.StampMany(sctx, items)
 	if err != nil {
-		w.sticky = fmt.Errorf("stamp window of %d chunks first %s: %w", len(buf), buf[0].ch.Address(), err)
+		w.setStickyLocked(fmt.Errorf("stamp window of %d chunks first %s: %w", len(buf), buf[0].ch.Address(), err), w.life.Err() != nil)
 		return w.sticky
 	}
 	if err := checkWindowStamps(stamps, len(buf), buf[0].ch.Address()); err != nil {
@@ -285,9 +307,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 			// A real upload error is already sticky and stays first; a ctx
 			// error here means this stamped window may never be uploaded, so
 			// it, too, must be sticky.
-			if w.sticky == nil {
-				w.sticky = fmt.Errorf("window of %d chunks stamped but not uploaded (slots stay reserved): %w", len(buf), err)
-			}
+			w.setStickyLocked(fmt.Errorf("window of %d chunks stamped but not uploaded (slots stay reserved): %w", len(buf), err), w.life.Err() != nil)
 			return w.sticky
 		}
 		if w.sticky != nil {
@@ -318,8 +338,8 @@ func (w *WindowedPutter) awaitInflightLocked(ctx context.Context) error {
 	}
 	select {
 	case <-grp.done:
-		if err := grp.err(); err != nil && w.sticky == nil {
-			w.sticky = err
+		if err := grp.err(); err != nil {
+			w.setStickyLocked(err, grp.closedByPutter())
 		}
 		w.inflight = nil
 		return w.sticky

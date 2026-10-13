@@ -730,7 +730,9 @@ func TestWindowedPutterCloseInterruptsBlockedCalls(t *testing.T) {
 		closeStart := time.Now()
 		closeDone := make(chan error, 1)
 		go func() { closeDone <- w.Close() }()
-		_ = recvTimeout(t, closeDone, 500*time.Millisecond)
+		if cerr := recvTimeout(t, closeDone, 500*time.Millisecond); cerr != nil {
+			t.Fatalf("Close returned its own cancellation: %v", cerr)
+		}
 		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
 			t.Fatalf("Close returned after %s, want < 500ms", elapsed)
 		}
@@ -758,7 +760,9 @@ func TestWindowedPutterCloseInterruptsBlockedCalls(t *testing.T) {
 		closeStart := time.Now()
 		closeDone := make(chan error, 1)
 		go func() { closeDone <- w.Close() }()
-		_ = recvTimeout(t, closeDone, 500*time.Millisecond)
+		if cerr := recvTimeout(t, closeDone, 500*time.Millisecond); cerr != nil {
+			t.Fatalf("Close returned its own cancellation: %v", cerr)
+		}
 		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
 			t.Fatalf("Close returned after %s, want < 500ms", elapsed)
 		}
