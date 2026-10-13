@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
@@ -18,15 +19,31 @@ import (
 // margin is persisted as a stamp_floors row so it survives a restart.
 const DefaultRestoreMargin uint16 = 3
 
-// restoreInsertChunk bounds how many stamp_items rows one prepared statement
-// inserts before it is closed and reopened.
-const restoreInsertChunk = 5000
+// restoreInsertChunk bounds how many stamp_items rows one multi-row INSERT
+// statement carries before the next statement starts.
+const restoreInsertChunk = 500
+
+// restoreInsertColumns is the number of bound parameters per row tuple.
+const restoreInsertColumns = 6
+
+// DefaultRestoreMaxEntries bounds the chain walk when RestoreOptions.MaxEntries
+// is zero: 1<<23 entries is far above any realistic snapshot chain while still
+// capping the memory one restore replays.
+const DefaultRestoreMaxEntries = 1 << 23
 
 // ErrRestore is wrapped by every RestoreBatch failure.
 var ErrRestore = errors.New("stamper: restore failed")
 
+// ErrRestoreHeadStale is returned (wrapped, together with ErrRestore) when a
+// restore committed to the database but could not publish the sink head. The
+// database is fully restored and consistent; only the sink head is stale, until
+// the next SnapshotBatch writes a segment whose Previous is the committed
+// snapshot_ref and so heals the head.
+var ErrRestoreHeadStale = errors.New("stamper: restore head stale after commit")
+
 // RestoreOptions tunes one RestoreBatch. Margin 0 takes DefaultRestoreMargin.
-// MaxSegments and MaxEntries bound the chain walk (0 takes their own default).
+// MaxSegments 0 takes WalkChain's default; MaxEntries 0 takes
+// DefaultRestoreMaxEntries.
 type RestoreOptions struct {
 	Margin      uint16
 	MaxSegments int
@@ -53,7 +70,17 @@ func restoreError(inner error, format string, args ...any) error {
 
 // RestoreBatch rebuilds an empty batch's reservation log from its snapshot
 // chain, applies the margin as a persisted floor, and publishes a restore
-// marker BEFORE the database commit. It refuses any batch that is not empty.
+// marker AFTER the database commit.
+//
+// The ordering is: PutSegment(marker) (the marker is unreachable until it is
+// published), then the write transaction (rows + floor + snapshot_seq/ref =
+// markerRef), then PublishHead(markerRef). Publishing last means two Services
+// can no longer leave the head pointing at a marker the database lost. If the
+// publish fails after a successful commit, RestoreBatch returns the
+// RestoreResult together with ErrRestoreHeadStale (which also wraps
+// ErrRestore): the database is restored and consistent, and the head is stale
+// until the next SnapshotBatch, whose segment chains on the committed
+// snapshot_ref and so heals the head. It refuses any batch that is not empty.
 //
 // Locking follows Reserve and the Snapshotter: the per-batch snapshot lock,
 // then the per-batch state mutex, then (only around the transaction) the
@@ -62,6 +89,10 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 	margin := opts.Margin
 	if margin == 0 {
 		margin = DefaultRestoreMargin
+	}
+	maxEntries := opts.MaxEntries
+	if maxEntries == 0 {
+		maxEntries = DefaultRestoreMaxEntries
 	}
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, restoreError(err, "context")
@@ -111,7 +142,7 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 		return RestoreResult{}, restoreError(nil, "no snapshot head")
 	}
 
-	segs, err := WalkChain(ctx, sink, batchID, head, opts.MaxSegments, opts.MaxEntries)
+	segs, err := WalkChain(ctx, sink, batchID, head, opts.MaxSegments, maxEntries)
 	if err != nil {
 		st.reset()
 		return RestoreResult{}, restoreError(err, "walk chain")
@@ -132,6 +163,17 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 		return RestoreResult{}, restoreError(nil, "snapshot chain holds no entries")
 	}
 
+	// The floor is the restored counters plus the margin, computed directly
+	// from the one replay rather than replaying the chain a second time with
+	// the marker appended. addSaturating clamps at MaxUint32, exactly as the
+	// marker replay would (TestRestoreFloorMatchesMarkerReplay pins the
+	// equality).
+	floorCounts := make([]uint32, len(res.Counts))
+	for b, c := range res.Counts {
+		floorCounts[b] = addSaturating(c, uint32(margin))
+	}
+	floor := floorsBlobLE(floorCounts)
+
 	var prev [32]byte
 	copy(prev[:], head.Bytes())
 	marker := Segment{
@@ -146,63 +188,44 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 		st.reset()
 		return RestoreResult{}, restoreError(err, "encode marker")
 	}
+	// Put the marker first so it is durable on the sink before the commit, but
+	// leave it unpublished: it is unreachable from the head until PublishHead.
 	markerRef, err := sink.PutSegment(ctx, batchID, data)
 	if err != nil {
 		st.reset()
 		return RestoreResult{}, restoreError(err, "put marker")
 	}
 
-	// Replaying the chain WITH the marker gives the floor: it is the restored
-	// state by construction, so the two can never disagree.
-	all := make([]Segment, 0, len(segs)+1)
-	all = append(all, segs...)
-	all = append(all, marker)
-	res2, err := ReplayChain(all, batch.BucketDepth, batch.Depth)
-	if err != nil {
-		st.reset()
-		return RestoreResult{}, restoreError(err, "replay chain with marker")
-	}
-	if len(res2.Rows) != len(res.Rows) {
-		st.reset()
-		return RestoreResult{}, restoreError(nil, "replay with marker changed the row count")
-	}
-	for i := range res.Rows {
-		if res.Rows[i] != res2.Rows[i] {
-			st.reset()
-			return RestoreResult{}, restoreError(nil, "replay with marker changed row %d", i)
+	var writeErr error
+	func() {
+		// Released by this defer even if writeTx panics, so the gate cannot leak.
+		if g := s.writeGate; g != nil {
+			g.Lock()
+			defer g.Unlock()
 		}
-	}
-
-	// Publish BEFORE the commit: a crash here leaves an empty batch that
-	// restores again from the marker (with a larger margin), never a stamping
-	// batch without a marker.
-	if err := sink.PublishHead(ctx, batchID, markerRef); err != nil {
-		st.reset()
-		return RestoreResult{}, restoreError(err, "publish marker")
-	}
-
-	floor := floorsBlobLE(res2.Counts)
-
-	if g := s.writeGate; g != nil {
-		g.Lock()
-	}
-	writeErr := s.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
-		return nil, s.applyRestore(ctx, c, batchID, res.Rows, floor, markerRef, res.LastSeq)
-	})
-	if g := s.writeGate; g != nil {
-		g.Unlock()
-	}
+		writeErr = s.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
+			return nil, s.applyRestore(ctx, c, batchID, res.Rows, floor, markerRef, res.LastSeq)
+		})
+	}()
 	if writeErr != nil {
 		st.reset()
 		return RestoreResult{}, restoreError(writeErr, "commit restore")
 	}
 
-	// The next Reserve reloads the rebuilt rows and floor.
+	// The rows are durable: the next Reserve reloads the rebuilt rows and floor.
 	st.reset()
 
 	var headOut [32]byte
 	copy(headOut[:], markerRef.Bytes())
-	return RestoreResult{Rows: len(res.Rows), LastSeq: res.LastSeq, Margin: margin, Head: headOut}, nil
+	result := RestoreResult{Rows: len(res.Rows), LastSeq: res.LastSeq, Margin: margin, Head: headOut}
+
+	if err := sink.PublishHead(ctx, batchID, markerRef); err != nil {
+		// The database is restored and consistent; only the head is stale. A
+		// later SnapshotBatch chains on snapshot_ref (the marker), so the head
+		// heals without a second restore.
+		return result, restoreError(errors.Join(ErrRestoreHeadStale, err), "publish marker after commit")
+	}
+	return result, nil
 }
 
 // readBatchForRestore reads the frozen batch parameters and the snapshot cursor.
@@ -286,18 +309,19 @@ func (s *Service) applyRestore(ctx context.Context, c *sql.Conn, batchID [32]byt
 		if end > len(rows) {
 			end = len(rows)
 		}
-		stmt, err := c.PrepareContext(ctx,
-			`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, ?, ?, ?, ?, ?)`)
-		if err != nil {
-			return err
-		}
-		for _, r := range rows[start:end] {
-			if _, err := stmt.ExecContext(ctx, batchID[:], int64(r.Seq), r.ID[:], r.Addr[:], int64(r.Bucket), int64(r.Idx)); err != nil {
-				_ = stmt.Close()
-				return err
+		n := end - start
+		var query strings.Builder
+		query.WriteString(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values `)
+		args := make([]any, 0, n*restoreInsertColumns)
+		for i := start; i < end; i++ {
+			if i > start {
+				query.WriteByte(',')
 			}
+			query.WriteString("(?, ?, ?, ?, ?, ?)")
+			r := rows[i]
+			args = append(args, batchID[:], int64(r.Seq), r.ID[:], r.Addr[:], int64(r.Bucket), int64(r.Idx))
 		}
-		if err := stmt.Close(); err != nil {
+		if _, err := c.ExecContext(ctx, query.String(), args...); err != nil {
 			return err
 		}
 	}

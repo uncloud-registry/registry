@@ -425,8 +425,9 @@ func TestRestoreSecondGeneration(t *testing.T) {
 	}
 }
 
-// 5. Crash between publish and commit: the DB stays empty, the head is the
-// marker, and a retry restores with 2x the margin.
+// 5. Crash during the commit, after the marker segment is put but before it is
+// published: the head is unchanged and the database stays empty. A retry
+// restores with ONE margin, because the abandoned marker was never reachable.
 func TestRestoreCrashBetweenPublishAndCommit(t *testing.T) {
 	ctx := context.Background()
 	batchID := i32(8005)
@@ -462,16 +463,12 @@ func TestRestoreCrashBetweenPublishAndCommit(t *testing.T) {
 		t.Fatalf("crash changed snapshot state: %d %x", seq, ref)
 	}
 	newHead, ok, _ := sink.ReadHead(ctx, batchID)
-	if !ok || newHead.Equal(origHead) {
-		t.Fatal("head is not the marker")
-	}
-	segs := chainSegments(t, ctx, sink, batchID)
-	last := segs[len(segs)-1]
-	if !last.Restore || last.Advance != 3 {
-		t.Fatalf("head is not a restore marker: %+v", last)
+	if !ok || !newHead.Equal(origHead) {
+		t.Fatal("head changed on a failed commit")
 	}
 
-	// Retry: counters are the original plus 2x the margin.
+	// Retry: the head still names the original chain, so counters are the
+	// original plus exactly one margin.
 	origCounts := restoreBucketCounts(t, db1, batchID)
 	if _, err := svc2.RestoreBatch(ctx, sink, batchID, RestoreOptions{}); err != nil {
 		t.Fatalf("retry: %v", err)
@@ -482,8 +479,140 @@ func TestRestoreCrashBetweenPublishAndCommit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reserve bucket %d: %v", bucket, err)
 		}
-		if r[0].Index != want+6 {
-			t.Fatalf("bucket %d idx = %d, want %d", bucket, r[0].Index, want+6)
+		if r[0].Index != want+3 {
+			t.Fatalf("bucket %d idx = %d, want %d", bucket, r[0].Index, want+3)
+		}
+	}
+}
+
+// 5b. PublishHead fails after a successful commit: RestoreBatch returns the
+// RestoreResult and ErrRestoreHeadStale (also ErrRestore), the database is
+// fully restored, and a later Reserve + SnapshotBatch heals the head by
+// chaining on the committed snapshot_ref (the marker), so the chain walk
+// replays to exactly the database rows.
+func TestRestorePublishHeadStaleAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(8015)
+	const depth = 20
+	rng := rand.New(rand.NewSource(19))
+	items := buildRestoreItems(rng, 600, 10)
+	sink := snapshotInto(t, batchID, depth, items)
+	origHead, _, _ := sink.ReadHead(ctx, batchID)
+
+	failPublish := true
+	sink.BeforePublish = func(context.Context) error {
+		if failPublish {
+			return errors.New("publish down")
+		}
+		return nil
+	}
+
+	db2, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db2, batchID, depth, nil)
+	svc2 := NewService(db2, Options{})
+	res, err := svc2.RestoreBatch(ctx, sink, batchID, RestoreOptions{})
+	if err == nil {
+		t.Fatal("want publish error")
+	}
+	if !errors.Is(err, ErrRestoreHeadStale) || !errors.Is(err, ErrRestore) {
+		t.Fatalf("want ErrRestoreHeadStale + ErrRestore, got %v", err)
+	}
+	if res.Rows != len(items) || res.Margin != 3 {
+		t.Fatalf("result = %+v, want rows %d margin 3", res, len(items))
+	}
+	// The database is fully restored.
+	if got := len(readRestoreRows(t, db2, batchID)); got != len(items) {
+		t.Fatalf("restored rows = %d, want %d", got, len(items))
+	}
+	if restoreFloorCount(t, db2, batchID) != 1 {
+		t.Fatal("floor not written")
+	}
+	if seq, ref := snapState(t, db2, batchID); seq != int64(res.LastSeq) ||
+		!swarm.NewAddress(ref).Equal(swarm.NewAddress(res.Head[:])) {
+		t.Fatalf("snapshot state = (%d, %x), want (%d, marker)", seq, ref, res.LastSeq)
+	}
+	// But the head is stale: unchanged from before the restore.
+	head, ok, _ := sink.ReadHead(ctx, batchID)
+	if !ok || !head.Equal(origHead) {
+		t.Fatal("head changed despite a failed publish")
+	}
+
+	// Heal: a fresh reservation, then a snapshot. The new segment chains on the
+	// committed marker, so the whole chain replays to the database rows.
+	failPublish = false
+	if _, err := svc2.Reserve(ctx, batchID, []Item{cac(addr(55555, 9))}); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	sn := NewSnapshotter(svc2, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	segs := chainSegments(t, ctx, sink, batchID)
+	if len(segs) < 2 || !segs[len(segs)-2].Restore {
+		t.Fatalf("chain does not pass through the marker: %d segments", len(segs))
+	}
+	replay, err := ReplayChain(segs, 16, depth)
+	if err != nil {
+		t.Fatalf("replay healed chain: %v", err)
+	}
+	dbRows := readRestoreRows(t, db2, batchID)
+	if len(replay.Rows) != len(dbRows) {
+		t.Fatalf("replay rows = %d, db rows = %d", len(replay.Rows), len(dbRows))
+	}
+	for i := range dbRows {
+		r, d := replay.Rows[i], dbRows[i]
+		if r.Seq != uint64(d.seq) || r.Addr != d.addr || r.ID != d.id || r.Bucket != d.bucket || r.Idx != d.idx {
+			t.Fatalf("row %d: replay %+v, db %+v", i, r, d)
+		}
+	}
+}
+
+// 3b. The floor a restore persists is the first replay's counters plus the
+// margin (saturating), which is exactly ReplayChain(chain+marker).Counts. The
+// equality is asserted here only, so production never replays twice.
+func TestRestoreFloorMatchesMarkerReplay(t *testing.T) {
+	batchID := i32(8016)
+	const depth = 20
+	rng := rand.New(rand.NewSource(37))
+	addrs := make([][32]byte, 1000)
+	for i := range addrs {
+		rng.Read(addrs[i][:])
+	}
+	var segs []Segment
+	const segLen = 137
+	for start := 0; start < len(addrs); start += segLen {
+		end := start + segLen
+		if end > len(addrs) {
+			end = len(addrs)
+		}
+		seg := Segment{FirstSeq: uint64(start) + 1, BatchID: batchID, Entries: addrs[start:end]}
+		if start == 0 {
+			seg.Root = &BatchParams{Depth: depth, BucketDepth: 16, Immutable: true}
+		} else {
+			seg.Previous = i32(start)
+		}
+		segs = append(segs, seg)
+	}
+	res, err := ReplayChain(segs, 16, depth)
+	if err != nil {
+		t.Fatalf("replay chain: %v", err)
+	}
+	margin := uint16(rng.Intn(5000) + 1)
+	marker := Segment{
+		Previous: i32(1),
+		FirstSeq: res.LastSeq + 1,
+		Restore:  true,
+		Advance:  margin,
+		BatchID:  batchID,
+	}
+	withMarker := append(append([]Segment{}, segs...), marker)
+	want, err := ReplayChain(withMarker, 16, depth)
+	if err != nil {
+		t.Fatalf("replay with marker: %v", err)
+	}
+	for b, c := range res.Counts {
+		if got := addSaturating(c, uint32(margin)); got != want.Counts[b] {
+			t.Fatalf("bucket %d: direct floor %d, marker replay %d", b, got, want.Counts[b])
 		}
 	}
 }
@@ -678,7 +807,9 @@ func TestRestoreReStampSemantics(t *testing.T) {
 	}
 }
 
-// 8. A Reserve racing RestoreBatch never interleaves.
+// 8. On ONE Service the per-batch mutex serialises a Reserve against a
+// RestoreBatch, so they never interleave and exactly one clean outcome holds.
+// This does not exercise two Services racing for the same batch.
 func TestRestoreConcurrentReserve(t *testing.T) {
 	ctx := context.Background()
 	batchID := i32(8008)
@@ -729,18 +860,22 @@ func TestRestoreConcurrentReserve(t *testing.T) {
 	}
 }
 
-// 9. A large restore that fails before commit leaves nothing.
+// 9. A restore spanning more than one insert statement, that fails before
+// commit, leaves nothing.
 func TestRestoreLargeTransactionRollsBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("large restore rollback test")
+	}
 	ctx := context.Background()
 	batchID := i32(8009)
 	const depth = 20
-	const total = 60000
+	const total = 1001
 
 	addrs := make([][32]byte, total)
 	for i := range addrs {
 		addrs[i] = addr(uint16(i%65536), uint16(i/65536))
 	}
-	sink := chainSink(t, batchID, depth, addrs, 8192)
+	sink := chainSink(t, batchID, depth, addrs, 500)
 
 	db2, _ := newIssuerTestDBAt(t)
 	insertBatchRow(t, db2, batchID, depth, nil)
