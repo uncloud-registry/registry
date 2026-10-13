@@ -17,7 +17,7 @@ type Batch struct {
 }
 
 // The statements below are the SINGLE SOURCE OF TRUTH for the stamper schema.
-// SchemaSQL is the whole schema as one script; SchemaStatements is the same
+// SchemaSQL is the migration-18 schema as one script; SchemaStatements is the same
 // statements as a slice, which is the form the control-plane migration runner
 // consumes. Both are built from the same constants so they cannot drift.
 const (
@@ -153,7 +153,8 @@ const (
 	BEGIN SELECT RAISE(ABORT, 'stamp_floors: epoch must be one past the highest existing epoch for the batch'); END`
 )
 
-// SchemaSQL is the complete stamper schema as one runnable script.
+// SchemaSQL is the migration-18 stamper schema as one runnable script. The
+// floors table (migration 19) is FloorSchemaStatements, kept separate.
 const SchemaSQL = createStampBatchesSQL + ";\n" + createStampItemsSQL + ";\n" +
 	stampItemsNoUpdateTriggerSQL + ";\n" + stampItemsNoDeleteTriggerSQL + ";\n" +
 	stampItemsNoReplaceSeqTriggerSQL + ";\n" + stampItemsNoReplaceIDTriggerSQL + ";\n" +
