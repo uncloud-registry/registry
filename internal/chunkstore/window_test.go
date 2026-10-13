@@ -68,6 +68,28 @@ func (f *fakeBatchStamper) totalItems() int {
 	return n
 }
 
+// blockingBatchStamper blocks every StampMany until its ctx is done, so a test
+// can hold a Put/Flush inside stamping while Close runs.
+type blockingBatchStamper struct {
+	started chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	calls   int
+}
+
+func newBlockingBatchStamper() *blockingBatchStamper {
+	return &blockingBatchStamper{started: make(chan struct{})}
+}
+
+func (b *blockingBatchStamper) StampMany(ctx context.Context, items []Item) ([]swarm.Stamp, error) {
+	b.mu.Lock()
+	b.calls++
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // putEvent is one start/done marker from recordPutter.
 type putEvent struct {
 	seq   int
@@ -198,6 +220,26 @@ func waitGoroutines(t *testing.T, baseline int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("goroutines did not return to baseline: %d > %d", runtime.NumGoroutine(), baseline)
+}
+
+// waitGroupDone polls until the in-flight upload group has finished (success or
+// failure), so a test can observe the group before triggering the next window.
+func waitGroupDone(t *testing.T, w *WindowedPutter, d time.Duration) {
+	t.Helper()
+	waitFor(t, "upload group to finish", d, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		g := w.inflight
+		if g == nil {
+			return true
+		}
+		select {
+		case <-g.done:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -402,20 +444,22 @@ func TestWindowedPutterUploadFailureSticky(t *testing.T) {
 			t.Fatalf("put %d: unexpected error %v", i, err)
 		}
 	}
-	// Buffer one more chunk, then Flush: it stamps window 3 and observes
-	// window 2's sticky upload error.
-	if err := w.Put(context.Background(), chunks[8]); err != nil {
-		t.Fatalf("put 8: %v", err)
-	}
-	err := w.Flush(context.Background())
+	// Window 2's uploads have already failed. A following window must NOT be
+	// stamped: the failure is harvested as sticky first.
+	waitGroupDone(t, w, 3*time.Second)
+	stampsBefore := fs.callCount()
+	err := w.Put(context.Background(), chunks[8])
 	if !errors.Is(err, sentinel) {
-		t.Fatalf("flush error = %v, want it to wrap the sentinel", err)
+		t.Fatalf("put 8 = %v, want the sticky upload error", err)
+	}
+	if got := fs.callCount(); got != stampsBefore {
+		t.Fatalf("stamper called %d times after a failed window, want %d", got, stampsBefore)
 	}
 	if !errors.Is(err, ErrPermanent) {
-		t.Fatalf("flush error = %v, want errors.Is ErrPermanent", err)
+		t.Fatalf("sticky error = %v, want errors.Is ErrPermanent", err)
 	}
 	if !bytes.Contains([]byte(err.Error()), []byte(failAddr.String())) {
-		t.Fatalf("flush error %q does not name %s", err, failAddr)
+		t.Fatalf("sticky error %q does not name %s", err, failAddr)
 	}
 
 	callsAfter := np.callCount()
@@ -430,6 +474,46 @@ func TestWindowedPutterUploadFailureSticky(t *testing.T) {
 	}
 	if got := np.callCount(); got != callsAfter {
 		t.Fatalf("uploads after the error: calls = %d, want %d", got, callsAfter)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// (d2) A failed window burns slots: a following full window must not be stamped
+// before the failure is harvested.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterNoStampAfterFailedWindow(t *testing.T) {
+	const window = 2
+	chunks := testChunks(t, 4)
+	sentinel := errors.New("upload rejected")
+	np := &recordPutter{onPut: func(ch swarm.Chunk) error {
+		if ch.Address().Equal(chunks[0].Address()) {
+			return sentinel
+		}
+		return nil
+	}}
+	fs := &fakeBatchStamper{}
+	w := NewWindowedPutter(np, fs, window, 1)
+
+	if err := w.Put(context.Background(), chunks[0]); err != nil {
+		t.Fatalf("put 0: %v", err)
+	}
+	if err := w.Put(context.Background(), chunks[1]); err != nil {
+		t.Fatalf("put 1: %v", err)
+	}
+	// Window 1's upload fails; wait until the group is really finished.
+	waitGroupDone(t, w, 3*time.Second)
+
+	stampsBefore := fs.callCount()
+	// A following full window must not be stamped: each Put observes the sticky
+	// failure instead.
+	for i := 2; i < 4; i++ {
+		if err := w.Put(context.Background(), chunks[i]); !errors.Is(err, sentinel) {
+			t.Fatalf("put %d = %v, want the sticky upload error", i, err)
+		}
+	}
+	if got := fs.callCount(); got != stampsBefore {
+		t.Fatalf("stamper called %d times after a failed window, want %d", got, stampsBefore)
 	}
 }
 
@@ -618,6 +702,74 @@ func TestWindowedPutterDuplicates(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// (f2) Close interrupts a Put/Flush blocked in stamping or in the upload await,
+// even when the call passed context.Background().
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterCloseInterruptsBlockedCalls(t *testing.T) {
+	t.Run("blocked in Flush await", func(t *testing.T) {
+		baseline := runtime.NumGoroutine()
+		const window = 2
+		chunks := testChunks(t, window)
+		gate := make(chan struct{})
+		np := &recordPutter{gate: gate}
+		w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+		if err := w.Put(context.Background(), chunks[0]); err != nil {
+			t.Fatalf("put 0: %v", err)
+		}
+		if err := w.Put(context.Background(), chunks[1]); err != nil {
+			t.Fatalf("put 1: %v", err)
+		}
+		waitFor(t, "window 1 uploading", 3*time.Second, func() bool { return np.callCount() == 1 })
+
+		flushDone := make(chan error, 1)
+		go func() { flushDone <- w.Flush(context.Background()) }()
+		time.Sleep(50 * time.Millisecond) // let Flush reach the upload await
+
+		closeStart := time.Now()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- w.Close() }()
+		_ = recvTimeout(t, closeDone, 500*time.Millisecond)
+		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("Close returned after %s, want < 500ms", elapsed)
+		}
+		if err := recvTimeout(t, flushDone, 500*time.Millisecond); err == nil {
+			t.Fatal("Flush returned nil, want a non-nil error")
+		}
+		waitGoroutines(t, baseline)
+	})
+
+	t.Run("blocked in StampMany", func(t *testing.T) {
+		baseline := runtime.NumGoroutine()
+		const window = 2
+		chunks := testChunks(t, window)
+		np := &recordPutter{}
+		bs := newBlockingBatchStamper()
+		w := NewWindowedPutter(np, bs, window, 1)
+
+		if err := w.Put(context.Background(), chunks[0]); err != nil {
+			t.Fatalf("put 0: %v", err)
+		}
+		putDone := make(chan error, 1)
+		go func() { putDone <- w.Put(context.Background(), chunks[1]) }()
+		recvTimeout(t, bs.started, 3*time.Second)
+
+		closeStart := time.Now()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- w.Close() }()
+		_ = recvTimeout(t, closeDone, 500*time.Millisecond)
+		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("Close returned after %s, want < 500ms", elapsed)
+		}
+		if err := recvTimeout(t, putDone, 500*time.Millisecond); err == nil {
+			t.Fatal("Put returned nil, want a non-nil error")
+		}
+		waitGoroutines(t, baseline)
+	})
+}
+
+// ---------------------------------------------------------------------------
 // (g) Cancel during Flush returns promptly; Close releases the workers.
 // ---------------------------------------------------------------------------
 
@@ -655,10 +807,10 @@ func TestWindowedPutterCancelDuringFlush(t *testing.T) {
 		t.Fatal("Flush did not return promptly after cancel")
 	}
 
-	// Close cancels the uploads still blocked on the gate; they are abandoned,
-	// so Close reports that rather than a silent nil.
-	if err := w.Close(); err == nil {
-		t.Fatal("close after cancelled flush = nil, want the abandoned-upload error")
+	// Close cancels the uploads still blocked on the gate; that cancellation is
+	// Close's own, so Close does not report it as an upload failure.
+	if err := w.Close(); err != nil {
+		t.Fatalf("close after cancelled flush = %v, want nil", err)
 	}
 	waitGoroutines(t, baseline)
 }
@@ -995,10 +1147,10 @@ func TestWindowedPutterCloseAbandonsWorkNotSilently(t *testing.T) {
 		t.Fatalf("put 2: %v", err)
 	}
 
-	// Close cancels the in-flight window; because work was abandoned it must
-	// not report success.
-	if err := w.Close(); err == nil {
-		t.Fatal("Close returned nil after abandoning in-flight uploads")
+	// Close cancels the in-flight window. That cancellation is Close's own, so
+	// Close returns nil rather than blaming the abandoned uploads.
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close = %v, want nil (its own cancellation is not a failure)", err)
 	}
 	// Close leaves the putter closed, not sticky: new chunks are refused with
 	// errWindowClosed.
@@ -1009,4 +1161,188 @@ func TestWindowedPutterCloseAbandonsWorkNotSilently(t *testing.T) {
 		t.Fatalf("stored = %d, want fewer than %d (Close abandons unflushed work)", got, len(chunks))
 	}
 	waitGoroutines(t, baseline)
+}
+
+// ---------------------------------------------------------------------------
+// (o) Close reports a REAL failure that happened before it, but not the
+// cancellation Close itself triggered.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterCloseReportsRealFailureNotOwnCancel(t *testing.T) {
+	t.Run("real upload failure completed before Close is returned", func(t *testing.T) {
+		baseline := runtime.NumGoroutine()
+		const window = 2
+		chunks := testChunks(t, 2)
+		sentinel := errors.New("upload rejected")
+		np := &recordPutter{onPut: func(swarm.Chunk) error { return sentinel }}
+		w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+		if err := w.Put(context.Background(), chunks[0]); err != nil {
+			t.Fatalf("put 0: %v", err)
+		}
+		if err := w.Put(context.Background(), chunks[1]); err != nil {
+			t.Fatalf("put 1: %v", err)
+		}
+		waitGroupDone(t, w, 3*time.Second)
+
+		if err := w.Close(); !errors.Is(err, sentinel) {
+			t.Fatalf("Close = %v, want the real upload error", err)
+		}
+		waitGoroutines(t, baseline)
+	})
+
+	t.Run("healthy gated uploads abandoned by Close report nil", func(t *testing.T) {
+		baseline := runtime.NumGoroutine()
+		const window = 2
+		chunks := testChunks(t, 2)
+		gate := make(chan struct{})
+		np := &recordPutter{gate: gate}
+		w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+		if err := w.Put(context.Background(), chunks[0]); err != nil {
+			t.Fatalf("put 0: %v", err)
+		}
+		if err := w.Put(context.Background(), chunks[1]); err != nil {
+			t.Fatalf("put 1: %v", err)
+		}
+		waitFor(t, "window 1 uploading", 3*time.Second, func() bool { return np.callCount() == 1 })
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- w.Close() }()
+		if err := recvTimeout(t, closeDone, 3*time.Second); err != nil {
+			t.Fatalf("Close = %v, want nil (its own cancellation is not a failure)", err)
+		}
+		if err := w.Put(context.Background(), chunks[0]); !errors.Is(err, errWindowClosed) {
+			t.Fatalf("Put after Close = %v, want errWindowClosed", err)
+		}
+		waitGoroutines(t, baseline)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// (p) A sticky failure is checked before the identity address, so a malformed
+// chunk after a failure returns the sticky error, not an identity error.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterStickyErrorBeforeIdentity(t *testing.T) {
+	const window = 2
+	chunks := testChunks(t, 2)
+	sentinel := errors.New("upload rejected")
+	np := &recordPutter{onPut: func(swarm.Chunk) error { return sentinel }}
+	w := NewWindowedPutter(np, &fakeBatchStamper{}, window, 1)
+
+	if err := w.Put(context.Background(), chunks[0]); err != nil {
+		t.Fatalf("put 0: %v", err)
+	}
+	if err := w.Put(context.Background(), chunks[1]); err != nil {
+		t.Fatalf("put 1: %v", err)
+	}
+	waitGroupDone(t, w, 3*time.Second)
+	if err := w.Flush(context.Background()); !errors.Is(err, sentinel) {
+		t.Fatalf("Flush = %v, want the sticky upload error", err)
+	}
+
+	bad := swarm.NewChunk(swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)), []byte("not a valid chunk"))
+	err := w.Put(context.Background(), bad)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Put(bad) after a sticky failure = %v, want the sticky error", err)
+	}
+	if bytes.Contains([]byte(err.Error()), []byte(bad.Address().String())) {
+		t.Fatalf("Put(bad) = %v, want the sticky error, got the identity error", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// (q) Three SOC revisions of one address land in three windows whose uploads
+// are strictly ordered; a revision arriving while its predecessor's window is
+// still uploading (gated) is stored only after the predecessor.
+// ---------------------------------------------------------------------------
+
+func TestWindowedPutterSOCRevisionOrdering(t *testing.T) {
+	key, err := crypto.GenerateSecp256k1Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := crypto.NewDefaultSigner(key)
+	id := make([]byte, swarm.HashSize)
+	for i := range id {
+		id[i] = byte(i + 1)
+	}
+	rev1 := socRevisionOf(t, signer, id, []byte("revision one"))
+	rev2 := socRevisionOf(t, signer, id, []byte("revision two"))
+	rev3 := socRevisionOf(t, signer, id, []byte("revision three"))
+	if !rev1.Address().Equal(rev2.Address()) || !rev1.Address().Equal(rev3.Address()) {
+		t.Fatal("precondition: same owner+id must share an address")
+	}
+
+	gate := make(chan struct{})
+	np := &recordPutter{gate: gate}
+	fs := &fakeBatchStamper{}
+	w := NewWindowedPutter(np, fs, 2, 1)
+
+	if err := w.Put(context.Background(), rev1); err != nil {
+		t.Fatalf("put rev1: %v", err)
+	}
+	// rev2 flushes [rev1]; window 1's uploads are gated.
+	if err := w.Put(context.Background(), rev2); err != nil {
+		t.Fatalf("put rev2: %v", err)
+	}
+	waitFor(t, "window 1 uploading", 3*time.Second, func() bool { return np.callCount() == 1 })
+
+	// rev3 flushes [rev2]: it is stamped, then must wait for rev1 to be stored.
+	put3 := make(chan error, 1)
+	go func() { put3 <- w.Put(context.Background(), rev3) }()
+	waitFor(t, "window 2 stamped", 3*time.Second, func() bool { return fs.callCount() == 2 })
+	select {
+	case err := <-put3:
+		t.Fatalf("rev3 stored before rev1 finished: %v", err)
+	default:
+	}
+	if got := np.countStartsFor([][]byte{rev2.Data(), rev3.Data()}); got != 0 {
+		t.Fatalf("window 2/3 uploaded (%d) before rev1 finished", got)
+	}
+
+	close(gate)
+	if err := recvTimeout(t, put3, 3*time.Second); err != nil {
+		t.Fatalf("put rev3: %v", err)
+	}
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got := fs.callCount(); got != 3 {
+		t.Fatalf("stamp calls = %d, want 3 (one window per revision)", got)
+	}
+	if got := np.storedLen(); got != 3 {
+		t.Fatalf("stored = %d, want 3", got)
+	}
+
+	firstStart := func(data []byte) int {
+		m := -1
+		for _, ev := range np.snapshotEvents() {
+			if ev.phase == "start" && bytes.Equal(ev.data, data) {
+				if m == -1 || ev.seq < m {
+					m = ev.seq
+				}
+			}
+		}
+		return m
+	}
+	lastDone := func(data []byte) int {
+		m := -1
+		for _, ev := range np.snapshotEvents() {
+			if ev.phase == "done" && bytes.Equal(ev.data, data) {
+				if ev.seq > m {
+					m = ev.seq
+				}
+			}
+		}
+		return m
+	}
+	r1d, r2s, r2d, r3s := lastDone(rev1.Data()), firstStart(rev2.Data()), lastDone(rev2.Data()), firstStart(rev3.Data())
+	if r1d == -1 || r2s == -1 || r2d == -1 || r3s == -1 {
+		t.Fatalf("missing events: r1done=%d r2start=%d r2done=%d r3start=%d", r1d, r2s, r2d, r3s)
+	}
+	if !(r1d < r2s && r2d < r3s) {
+		t.Fatalf("revisions not strictly ordered: r1done=%d r2start=%d r2done=%d r3start=%d", r1d, r2s, r2d, r3s)
+	}
 }

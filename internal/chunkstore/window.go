@@ -65,7 +65,10 @@ var errWindowClosed = errors.New("chunkstore: windowed putter closed")
 //
 // Slot burn: a window whose stamping succeeded but whose uploads failed keeps
 // its slots reserved at the control plane; a retry of the same chunks reuses
-// them because the control plane keys slots by identity address.
+// them because the control plane keys slots by identity address. Put and
+// flushLocked harvest a finished, failed window before stamping the next one,
+// so a failure is not followed by a fresh stamp. A failure that happens WHILE
+// the next window is being stamped is still only noticed at the await step.
 type WindowedPutter struct {
 	next        storage.Putter
 	stamper     BatchStamper
@@ -122,20 +125,24 @@ func NewWindowedPutter(next storage.Putter, s BatchStamper, window, concurrency 
 // identity address is computed here, and a chunk whose identity cannot be
 // computed is rejected by this Put without poisoning the putter.
 func (w *WindowedPutter) Put(ctx context.Context, ch swarm.Chunk) error {
-	id, err := storage.IdentityAddress(ch)
-	if err != nil {
-		return fmt.Errorf("identity address %s: %w", ch.Address(), err)
-	}
-	cp := copyChunkShell(ch)
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.harvestLocked()
 	if w.sticky != nil {
 		return w.sticky
 	}
 	if w.closed {
 		return errWindowClosed
 	}
+	// Compute the identity address and copy the chunk only after the sticky and
+	// closed checks: a malformed chunk after a failure reports the failure, and
+	// callers waiting on the lock hold no payload copy.
+	id, err := storage.IdentityAddress(ch)
+	if err != nil {
+		return fmt.Errorf("identity address %s: %w", ch.Address(), err)
+	}
+	cp := copyChunkShell(ch)
+
 	key := ch.Address().ByteString()
 	if i, ok := w.seen[key]; ok {
 		b := w.buf[i]
@@ -168,11 +175,12 @@ func (w *WindowedPutter) Flush(ctx context.Context) error {
 }
 
 // Close cancels in-flight work, waits for the upload workers to exit, and
-// returns the sticky error if any. It is safe to call multiple times and after
+// returns a sticky error if any. It is safe to call multiple times and after
 // Flush. After Close, Put returns an error. Cancelling the putter-owned context
-// first means an in-flight upload group cannot end as a silent success; Close
-// reports the abandoned work even though it does not make the putter sticky
-// (new chunks are refused with errWindowClosed, not the upload error).
+// first is what interrupts a Put/Flush blocked in stamping or in the upload
+// await. Close returns an upload failure that really happened before Close, but
+// not the cancellation Close itself caused: the putter goes closed (new chunks
+// are refused with errWindowClosed), not sticky, for its own cancel.
 func (w *WindowedPutter) Close() error {
 	w.lifeCancel(errWindowClosed)
 	w.mu.Lock()
@@ -191,7 +199,9 @@ func (w *WindowedPutter) Close() error {
 		}
 		err := w.sticky
 		if err == nil {
-			err = grp.err()
+			if gerr := grp.err(); gerr != nil && !grp.closedByPutter() {
+				err = gerr
+			}
 		}
 		w.mu.Unlock()
 		return err
@@ -202,9 +212,29 @@ func (w *WindowedPutter) Close() error {
 	return err
 }
 
+// harvestLocked adopts the error of an already-finished upload group into
+// sticky without waiting. An earlier window whose uploads failed must stop a
+// later window from being stamped (burning its slots), so Put and flushLocked
+// call this before touching the buffer.
+func (w *WindowedPutter) harvestLocked() {
+	grp := w.inflight
+	if grp == nil {
+		return
+	}
+	select {
+	case <-grp.done:
+		if err := grp.err(); err != nil && w.sticky == nil {
+			w.sticky = err
+		}
+		w.inflight = nil
+	default:
+	}
+}
+
 // flushLocked runs steps a-d. final is true for the public Flush, which also
 // waits for this window's uploads.
 func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
+	w.harvestLocked()
 	if w.sticky != nil {
 		return w.sticky
 	}
@@ -228,12 +258,18 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	w.buf = nil
 	w.seen = make(map[string]int)
 
-	// (b) stamp the whole window in one call.
+	// (b) stamp the whole window in one call. Derive the stamping ctx from the
+	// caller's ctx AND the putter's lifetime, so Close interrupts a stamper that
+	// blocks while this call holds w.mu.
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	stopAfter := context.AfterFunc(w.life, stop)
+	defer stopAfter()
 	items := make([]Item, len(buf))
 	for i, b := range buf {
 		items[i] = Item{Addr: b.ch.Address(), ID: b.id}
 	}
-	stamps, err := w.stamper.StampMany(ctx, items)
+	stamps, err := w.stamper.StampMany(sctx, items)
 	if err != nil {
 		w.sticky = fmt.Errorf("stamp window of %d chunks first %s: %w", len(buf), buf[0].ch.Address(), err)
 		return w.sticky
@@ -272,8 +308,9 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 }
 
 // awaitInflightLocked waits for the single in-flight upload group, returning a
-// sticky error if the group failed, or ctx.Err() promptly if ctx is cancelled
-// before the uploads drain.
+// sticky error if the group failed, ctx.Err() promptly if ctx is cancelled, or
+// the putter's own cause if Close cancelled the putter, so that a caller
+// blocked here does not keep w.mu against Close.
 func (w *WindowedPutter) awaitInflightLocked(ctx context.Context) error {
 	grp := w.inflight
 	if grp == nil {
@@ -286,6 +323,8 @@ func (w *WindowedPutter) awaitInflightLocked(ctx context.Context) error {
 		}
 		w.inflight = nil
 		return w.sticky
+	case <-w.life.Done():
+		return context.Cause(w.life)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -310,12 +349,14 @@ type uploadGroup struct {
 	done     chan struct{}
 	stop     chan struct{}
 	cancel   context.CancelFunc
+	life     context.Context
 	stopOnce sync.Once
 
-	mu   sync.Mutex
-	errv error
-	put  int // successful next.Put calls in this group
-	wg   sync.WaitGroup
+	mu         sync.Mutex
+	errv       error
+	afterClose bool // errv was recorded after the putter's lifetime was cancelled
+	put        int  // successful next.Put calls in this group
+	wg         sync.WaitGroup
 }
 
 func (g *uploadGroup) err() error {
@@ -328,9 +369,19 @@ func (g *uploadGroup) setErr(err error) {
 	g.mu.Lock()
 	if g.errv == nil {
 		g.errv = err
+		g.afterClose = g.life.Err() != nil
 	}
 	g.mu.Unlock()
 	g.stopOnce.Do(func() { close(g.stop) })
+}
+
+// closedByPutter reports whether the group's first error was recorded after the
+// putter's lifetime was cancelled, i.e. caused by Close rather than a real
+// upload failure.
+func (g *uploadGroup) closedByPutter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.afterClose
 }
 
 // noteStored records one chunk the worker successfully handed to next.
@@ -361,7 +412,7 @@ func (g *uploadGroup) stopped() bool {
 // them; cancel() (used by Close) releases them.
 func (w *WindowedPutter) startUploads(chunks []swarm.Chunk) *uploadGroup {
 	grpCtx, cancel := context.WithCancel(w.life)
-	grp := &uploadGroup{done: make(chan struct{}), stop: make(chan struct{}), cancel: cancel}
+	grp := &uploadGroup{done: make(chan struct{}), stop: make(chan struct{}), cancel: cancel, life: w.life}
 	work := make(chan swarm.Chunk)
 
 	// Feeder.
