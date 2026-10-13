@@ -33,7 +33,11 @@ type SnapshotOptions struct {
 	// run of entry segments into; default 65536. It must be at least
 	// MaxSegmentEntries so merging never has to split a segment.
 	CompactSegmentEntries int
-	Now                   func() time.Time
+	// CompactMaxEntries bounds the chain CompactBatch will hold in memory (the
+	// chain, its plan and two replays); default 1<<23, like RestoreOptions. A
+	// longer chain is refused with ErrCompact and left untouched.
+	CompactMaxEntries uint64
+	Now               func() time.Time
 }
 
 // SnapshotResult reports what one SnapshotBatch call wrote.
@@ -63,6 +67,10 @@ type Snapshotter struct {
 	sink SegmentSink
 	opts SnapshotOptions
 
+	// planner builds a compaction plan; nil means PlanCompaction. A test seam on
+	// the instance (no package-level mutable state).
+	planner func([]Segment, int) ([]Segment, error)
+
 	// Per-batch state lives on the Service so every Snapshotter on one Service
 	// shares one lock per batch (see Service.snapshotBatchFor).
 }
@@ -84,6 +92,9 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	// A compaction input segment is at most MaxSegmentEntries entries, so the
 	// cap must be at least that: otherwise merging would have to split one
 	// segment into several and could return more segments than it was given.
+	if opts.CompactMaxEntries == 0 {
+		opts.CompactMaxEntries = DefaultRestoreMaxEntries
+	}
 	if opts.CompactSegmentEntries < opts.MaxSegmentEntries {
 		opts.CompactSegmentEntries = opts.MaxSegmentEntries
 	}

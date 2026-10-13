@@ -378,9 +378,8 @@ func TestCompactBatchEndToEnd(t *testing.T) {
 	}
 }
 
-// 4. Crash after PublishHead before the DB update.
-func TestCompactBatchCrashAfterPublish(t *testing.T) {
-	t.Run("more reservations chain on the old ref", func(t *testing.T) {
+func TestCompactBatchCrashes(t *testing.T) {
+	t.Run("crash before the commit leaves head and database on the old chain", func(t *testing.T) {
 		ctx := context.Background()
 		batchID := i32(7704)
 		db, svc, sink, sn, bucket := buildCompactableChain(t, batchID, 20, 10, 1, 1<<20)
@@ -392,99 +391,155 @@ func TestCompactBatchCrashAfterPublish(t *testing.T) {
 			t.Fatal("want the simulated crash")
 		}
 		svc.commitHook = nil
-
 		if seq, ref := snapState(t, db, batchID); seq != seq0 || !swarm.NewAddress(ref).Equal(oldTop) {
 			t.Fatalf("DB advanced despite the crash: seq=%d ref=%x", seq, ref)
 		}
-		head, _, _ := sink.ReadHead(ctx, batchID)
-		if head.Equal(oldTop) {
-			t.Fatal("head did not move past the database ref")
+		if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(oldTop) {
+			t.Fatalf("head moved before the commit: %s", head)
 		}
-
 		a := addr(bucket, 999)
-		if _, err := svc.Reserve(ctx, batchID, []Item{cac(a)}); err != nil {
-			t.Fatalf("reserve: %v", err)
-		}
-		if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
-			t.Fatalf("snapshot on the old ref: %v", err)
-		}
-		assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
-	})
-
-	t.Run("nothing pending heals the head", func(t *testing.T) {
-		ctx := context.Background()
-		batchID := i32(7705)
-		db, svc, sink, sn, _ := buildCompactableChain(t, batchID, 20, 10, 1, 1<<20)
-		_, ref0 := snapState(t, db, batchID)
-		oldTop := swarm.NewAddress(ref0)
-
-		svc.commitHook = func(*sql.Conn) error { return errors.New("simulated crash") }
-		if _, err := sn.CompactBatch(ctx, batchID); err == nil {
-			t.Fatal("want the simulated crash")
-		}
-		svc.commitHook = nil
-		if head, _, _ := sink.ReadHead(ctx, batchID); head.Equal(oldTop) {
-			t.Fatal("head did not move past the database ref")
-		}
-
-		if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
-			t.Fatalf("heal: %v", err)
-		}
-		head, _, _ := sink.ReadHead(ctx, batchID)
-		if !head.Equal(oldTop) {
-			t.Fatalf("head %s was not healed back to snapshot_ref", head)
-		}
-		assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
-	})
-}
-
-// 5. CAS conflict: a second Service on the same file moves snapshot_ref between
-// the load and the update.
-func TestCompactBatchCASConflict(t *testing.T) {
-	ctx := context.Background()
-	db, dsn := newIssuerTestDBAt(t)
-	batchID := i32(7706)
-	insertBatchRow(t, db, batchID, 20, nil)
-	svc := NewService(db, Options{})
-	sink := &MemorySink{}
-	sn := NewSnapshotter(svc, sink, SnapshotOptions{
-		Every: 1, MaxSegmentEntries: 1, CompactSegmentEntries: 1 << 20, Now: time.Now,
-	})
-	bucket := uint16(0)
-	for i := 0; i < 8; i++ {
-		a := addr(bucket, uint16(i))
-		bucket++
 		if _, err := svc.Reserve(ctx, batchID, []Item{cac(a)}); err != nil {
 			t.Fatalf("reserve: %v", err)
 		}
 		if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
 			t.Fatalf("snapshot: %v", err)
 		}
-	}
+		assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+	})
 
-	db2 := openRawDB(t, dsn)
-	b := NewSnapshotter(NewService(db2, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
-	armed := true
-	sink.BeforePublish = func(c context.Context) error {
-		if !armed {
-			return nil
+	// The commit became durable but the call failed before the head moved.
+	for _, pending := range []bool{false, true} {
+		name := "crash after the commit, nothing pending heals the head"
+		if pending {
+			name = "crash after the commit, more reservations chain on the new ref"
 		}
-		armed = false
-		a := addr(bucket, 500)
-		bucket++
-		insertItemRow(t, db, batchID, 9, i32(9), a, int(toBucket(16, a)), 0)
-		_, err := b.SnapshotBatch(c, batchID, true)
-		return err
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			batchID := i32(7705)
+			if pending {
+				batchID = i32(7706)
+			}
+			db, svc, sink, sn, bucket := buildCompactableChain(t, batchID, 20, 10, 1, 1<<20)
+			_, ref0 := snapState(t, db, batchID)
+			oldTop := swarm.NewAddress(ref0)
+
+			svc.afterCommitHook = func(*sql.Conn) error { return errors.New("simulated crash after commit") }
+			if _, err := sn.CompactBatch(ctx, batchID); err == nil {
+				t.Fatal("want the simulated crash")
+			}
+			svc.afterCommitHook = nil
+			_, ref1 := snapState(t, db, batchID)
+			newRef := swarm.NewAddress(ref1)
+			if newRef.Equal(oldTop) {
+				t.Fatal("the commit did not change snapshot_ref")
+			}
+			if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(oldTop) {
+				t.Fatalf("head moved before the publish: %s", head)
+			}
+			if pending {
+				if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(bucket, 999))}); err != nil {
+					t.Fatalf("reserve: %v", err)
+				}
+			}
+			if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			head, _, _ := sink.ReadHead(ctx, batchID)
+			if !pending && !head.Equal(newRef) {
+				t.Fatalf("head %s was not healed to snapshot_ref %s", head, newRef)
+			}
+			assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+		})
+	}
+}
+
+// 5. A lost compare-and-swap publishes nothing and leaves the winner's head.
+func TestCompactBatchCASConflict(t *testing.T) {
+	setup := func(t *testing.T, id [32]byte) (*sql.DB, string, *countingSink, *Snapshotter, uint16) {
+		ctx := context.Background()
+		db, dsn := newIssuerTestDBAt(t)
+		insertBatchRow(t, db, id, 20, nil)
+		svc := NewService(db, Options{})
+		sink := &countingSink{MemorySink: &MemorySink{}}
+		sn := NewSnapshotter(svc, sink, SnapshotOptions{
+			Every: 1, MaxSegmentEntries: 1, CompactSegmentEntries: 1 << 20, Now: time.Now,
+		})
+		bucket := uint16(0)
+		for i := 0; i < 8; i++ {
+			if _, err := svc.Reserve(ctx, id, []Item{cac(addr(bucket, uint16(i)))}); err != nil {
+				t.Fatalf("reserve: %v", err)
+			}
+			bucket++
+			if _, err := sn.SnapshotBatch(ctx, id, true); err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+		}
+		return db, dsn, sink, sn, bucket
 	}
 
-	if _, err := sn.CompactBatch(ctx, batchID); !errors.Is(err, ErrSnapshotConflict) {
-		t.Fatalf("got %v, want ErrSnapshotConflict", err)
-	}
-	head, _, _ := sink.ReadHead(ctx, batchID)
-	_, ref := snapState(t, db, batchID)
-	if !head.Equal(swarm.NewAddress(ref)) {
-		t.Fatalf("head %s does not match the database ref %x", head, ref)
-	}
+	t.Run("a snapshot advanced seq and ref", func(t *testing.T) {
+		ctx := context.Background()
+		id := i32(7707)
+		db, dsn, sink, sn, bucket := setup(t, id)
+		db2 := openRawDB(t, dsn)
+		b := NewSnapshotter(NewService(db2, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+		armed := true
+		sink.BeforePut = func(c context.Context) error {
+			if !armed {
+				return nil
+			}
+			armed = false
+			a := addr(bucket, 500)
+			insertItemRow(t, db, id, 9, i32(9), a, int(toBucket(16, a)), 0)
+			_, err := b.SnapshotBatch(c, id, true)
+			return err
+		}
+		pubs := atomic.LoadInt32(&sink.publishes)
+		if _, err := sn.CompactBatch(ctx, id); !errors.Is(err, ErrSnapshotConflict) {
+			t.Fatalf("got %v, want ErrSnapshotConflict", err)
+		}
+		_, ref := snapState(t, db, id)
+		head, _, _ := sink.ReadHead(ctx, id)
+		if !head.Equal(swarm.NewAddress(ref)) {
+			t.Fatalf("head %s does not match the database ref %x", head, ref)
+		}
+		if got := atomic.LoadInt32(&sink.publishes) - pubs; got != 1 {
+			t.Fatalf("publishes during the race = %d, want 1 (the winner's only)", got)
+		}
+	})
+
+	// Only the ref differs: the sequence is equal, so the `snapshot_ref is ?`
+	// predicate alone detects the loss.
+	t.Run("a second compactor changed only the ref", func(t *testing.T) {
+		ctx := context.Background()
+		id := i32(7708)
+		db, dsn, sink, sn, _ := setup(t, id)
+		db2 := openRawDB(t, dsn)
+		b := NewSnapshotter(NewService(db2, Options{}), sink, SnapshotOptions{
+			Every: 1, MaxSegmentEntries: 1, CompactSegmentEntries: 1 << 20, Now: time.Now,
+		})
+		seq0, _ := snapState(t, db, id)
+		armed := true
+		sink.BeforePut = func(c context.Context) error {
+			if !armed {
+				return nil
+			}
+			armed = false
+			_, err := b.CompactBatch(c, id)
+			return err
+		}
+		if _, err := sn.CompactBatch(ctx, id); !errors.Is(err, ErrSnapshotConflict) {
+			t.Fatalf("got %v, want ErrSnapshotConflict", err)
+		}
+		seq1, ref := snapState(t, db, id)
+		if seq1 != seq0 {
+			t.Fatalf("seq changed %d -> %d", seq0, seq1)
+		}
+		head, _, _ := sink.ReadHead(ctx, id)
+		if !head.Equal(swarm.NewAddress(ref)) {
+			t.Fatalf("head %s does not match the database ref %x", head, ref)
+		}
+	})
 }
 
 // 6. An already-minimal chain is left alone: zero puts and zero publishes.
@@ -638,10 +693,8 @@ func TestCompactBatchRefusesCorruptPlan(t *testing.T) {
 	seq0, ref0 := snapState(t, db, batchID)
 	puts0, pubs0 := atomic.LoadInt32(&sink.puts), atomic.LoadInt32(&sink.publishes)
 
-	orig := planCompaction
-	defer func() { planCompaction = orig }()
-	planCompaction = func(segs []Segment, maxEntries int) ([]Segment, error) {
-		plan, err := orig(segs, maxEntries)
+	sn.planner = func(segs []Segment, maxEntries int) ([]Segment, error) {
+		plan, err := PlanCompaction(segs, maxEntries)
 		if err != nil {
 			return nil, err
 		}
@@ -663,5 +716,34 @@ func TestCompactBatchRefusesCorruptPlan(t *testing.T) {
 	seq1, ref1 := snapState(t, db, batchID)
 	if seq1 != seq0 || !bytes.Equal(ref1, ref0) {
 		t.Fatal("database changed on a refused plan")
+	}
+}
+
+// An input segment over the cap would make the plan longer than its input.
+func TestPlanCompactionRefusesSegmentOverCap(t *testing.T) {
+	root := &BatchParams{Depth: 20, BucketDepth: 16}
+	seg := Segment{FirstSeq: 1, Root: root, Entries: [][32]byte{{1}, {2}, {3}}}
+	if _, err := PlanCompaction([]Segment{seg}, 1); !errors.Is(err, ErrCompact) {
+		t.Fatalf("got %v, want ErrCompact", err)
+	}
+	if _, err := PlanCompaction([]Segment{seg}, 1<<33); !errors.Is(err, ErrCompact) {
+		t.Fatalf("got %v, want ErrCompact for maxEntries over uint32", err)
+	}
+}
+
+// A chain longer than CompactMaxEntries is refused and nothing is written.
+func TestCompactBatchRefusesOverlongChain(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(7711)
+	db, svc, sink, _, _ := buildCompactableChain(t, batchID, 20, 9, 1, 1<<20)
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, CompactMaxEntries: 4, Now: time.Now})
+	seq0, ref0 := snapState(t, db, batchID)
+	puts0 := atomic.LoadInt32(&sink.puts)
+	if _, err := sn.CompactBatch(ctx, batchID); err == nil {
+		t.Fatal("want a refusal for a chain over CompactMaxEntries")
+	}
+	seq1, ref1 := snapState(t, db, batchID)
+	if seq1 != seq0 || !bytes.Equal(ref1, ref0) || atomic.LoadInt32(&sink.puts) != puts0 {
+		t.Fatal("state changed on a refused compaction")
 	}
 }

@@ -5,17 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
 // ErrCompact is wrapped by every compaction-specific failure.
 var ErrCompact = errors.New("stamper: compaction failed")
-
-// planCompaction is the pure planner CompactBatch consumes. It is a package
-// variable only so a test can install a deliberately corrupted plan and prove
-// the pre-write replay verification refuses it; production never replaces it.
-var planCompaction = PlanCompaction
 
 // CompactResult reports what one CompactBatch call found and wrote.
 type CompactResult struct {
@@ -72,8 +68,16 @@ func PlanCompaction(segs []Segment, maxEntries int) ([]Segment, error) {
 	if segs[0].Root == nil {
 		return nil, fmt.Errorf("stamper: compact: oldest segment is not a root: %w", ErrCompact)
 	}
-	if maxEntries < 1 {
-		return nil, fmt.Errorf("stamper: compact: max entries %d must be at least 1: %w", maxEntries, ErrCompact)
+	if maxEntries < 1 || uint64(maxEntries) > math.MaxUint32 {
+		return nil, fmt.Errorf("stamper: compact: max entries %d out of range: %w", maxEntries, ErrCompact)
+	}
+	// Merging never splits a segment: an input larger than the cap would break
+	// the "never more segments than the input" contract.
+	for i := range segs {
+		if len(segs[i].Entries) > maxEntries {
+			return nil, fmt.Errorf("stamper: compact: segment %d has %d entries, over the cap %d: %w",
+				i, len(segs[i].Entries), maxEntries, ErrCompact)
+		}
 	}
 
 	out := make([]Segment, 0, len(segs))
@@ -139,11 +143,19 @@ func (s *Snapshotter) CompactBatch(ctx context.Context, batchID [32]byte) (Compa
 	}
 	loadedRef := *snapRef
 
-	segs, err := WalkChain(ctx, s.sink, batchID, swarm.NewAddress(loadedRef[:]), 0, uint64(1)<<batch.Depth)
+	limit := uint64(1) << batch.Depth
+	if s.opts.CompactMaxEntries < limit {
+		limit = s.opts.CompactMaxEntries
+	}
+	segs, err := WalkChain(ctx, s.sink, batchID, swarm.NewAddress(loadedRef[:]), 0, limit)
 	if err != nil {
 		return CompactResult{}, compactError(err, "walk chain")
 	}
-	plan, err := planCompaction(segs, s.opts.CompactSegmentEntries)
+	planner := s.planner
+	if planner == nil {
+		planner = PlanCompaction
+	}
+	plan, err := planner(segs, s.opts.CompactSegmentEntries)
 	if err != nil {
 		return CompactResult{}, compactError(err, "plan")
 	}
@@ -182,9 +194,11 @@ func (s *Snapshotter) CompactBatch(ctx context.Context, batchID [32]byte) (Compa
 		newTop = ref
 	}
 
-	if err := s.sink.PublishHead(ctx, batchID, newTop); err != nil {
-		return CompactResult{}, compactError(err, "publish head")
-	}
+	// Order: put every segment, commit the new snapshot_ref, THEN publish. The old
+	// and the compacted chain replay identically, so committing first is safe,
+	// and a lost compare-and-swap has published nothing: no repair is needed and
+	// no head can be rolled back. A crash between the commit and the publish
+	// leaves the head on the old chain, which the next SnapshotBatch heals.
 
 	if g := s.svc.writeGate; g != nil {
 		g.Lock()
@@ -209,10 +223,12 @@ func (s *Snapshotter) CompactBatch(ctx context.Context, batchID [32]byte) (Compa
 		g.Unlock()
 	}
 	if updateErr != nil {
-		if errors.Is(updateErr, ErrSnapshotConflict) {
-			updateErr = s.repairHead(ctx, batchID, updateErr)
-		}
 		return CompactResult{}, updateErr
+	}
+	if err := s.sink.PublishHead(ctx, batchID, newTop); err != nil {
+		// Committed but not published: the database is authoritative and the next
+		// snapshot publishes snapshot_ref even with nothing pending.
+		return CompactResult{Before: before, After: after, Head: newTop}, compactError(err, "publish head after commit")
 	}
 	return CompactResult{Before: before, After: after, Head: newTop}, nil
 }
