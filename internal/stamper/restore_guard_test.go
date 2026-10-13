@@ -258,7 +258,7 @@ func TestReserveGuardReadHeadError(t *testing.T) {
 }
 
 // (g) Once the cached state proves the batch non-empty, the guard adds no sink
-// read: 50 Reserves on a loaded, non-empty batch consult the head at most once.
+// read: 50 Reserves on a loaded, non-empty batch never consult the head.
 func TestReserveGuardNoSinkReadWhenLoaded(t *testing.T) {
 	ctx := context.Background()
 	batchID := i32(9107)
@@ -274,10 +274,41 @@ func TestReserveGuardNoSinkReadWhenLoaded(t *testing.T) {
 			t.Fatalf("reserve %d: %v", i, err)
 		}
 	}
-	if got := atomic.LoadInt32(&sink.reads); got > 1 {
-		t.Fatalf("ReadHead calls = %d, want at most 1", got)
+	// The batch has a row, so the guard's count query finds it non-empty and
+	// the sink is never consulted.
+	if got := atomic.LoadInt32(&sink.reads); got != 0 {
+		t.Fatalf("ReadHead calls = %d, want 0 for a non-empty batch", got)
 	}
 	if n := countRows(t, db, batchID); n != 51 {
 		t.Fatalf("rows = %d, want 51", n)
+	}
+}
+
+// A Snapshotter built over a sink adopts it as the Service's head reader, so
+// wiring a snapshotter can never leave Reserve unguarded by omission.
+func TestSnapshotterAdoptsHeadReaderForTheGuard(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9108)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	sink := &MemorySink{}
+	if err := sink.PublishHead(ctx, batchID, testSwarmAddr(7)); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(db, Options{}) // no Heads set
+	_ = NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(1, 1))}); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("Reserve = %v, want ErrRestoreRequired (guard adopted from the snapshotter's sink)", err)
+	}
+}
+
+// An explicit Heads is never overridden by the snapshotter's sink.
+func TestSnapshotterKeepsExplicitHeads(t *testing.T) {
+	db := newIssuerTestDB(t)
+	explicit := &guardSink{MemorySink: &MemorySink{}}
+	svc := NewService(db, Options{Heads: explicit})
+	_ = NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{Every: 1, Now: time.Now})
+	if svc.heads != HeadReader(explicit) {
+		t.Fatal("explicit Heads was replaced")
 	}
 }

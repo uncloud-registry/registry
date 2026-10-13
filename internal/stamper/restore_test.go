@@ -891,3 +891,83 @@ func TestRestoreLargeTransactionRollsBack(t *testing.T) {
 		t.Fatalf("snapshot state changed: %d %x", seq, ref)
 	}
 }
+
+// After a restore whose head publish failed, a snapshot with NOTHING pending
+// must still publish snapshot_ref: otherwise the head stays on the old chain and
+// a second wipe would restore without the first margin.
+func TestRestoreStaleHeadHealsWithNothingPending(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(8016)
+	const depth = 20
+	rng := rand.New(rand.NewSource(23))
+	items := buildRestoreItems(rng, 300, 5)
+	sink := snapshotInto(t, batchID, depth, items)
+	origHead, _, _ := sink.ReadHead(ctx, batchID)
+
+	failPublish := true
+	sink.BeforePublish = func(context.Context) error {
+		if failPublish {
+			return errors.New("publish down")
+		}
+		return nil
+	}
+	db2, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db2, batchID, depth, nil)
+	svc2 := NewService(db2, Options{})
+	res, err := svc2.RestoreBatch(ctx, sink, batchID, RestoreOptions{})
+	if !errors.Is(err, ErrRestoreHeadStale) {
+		t.Fatalf("want ErrRestoreHeadStale, got %v", err)
+	}
+	if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(origHead) {
+		t.Fatal("head moved despite the failed publish")
+	}
+
+	failPublish = false
+	sn := NewSnapshotter(svc2, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("snapshot with nothing pending: %v", err)
+	}
+	head, _, _ := sink.ReadHead(ctx, batchID)
+	if !head.Equal(swarm.NewAddress(res.Head[:])) {
+		t.Fatalf("head %x was not healed to the marker %x", head.Bytes(), res.Head)
+	}
+	// And a second restore from that head keeps the first restore's margin.
+	db3, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db3, batchID, depth, nil)
+	if _, err := NewService(db3, Options{}).RestoreBatch(ctx, sink, batchID, RestoreOptions{}); err != nil {
+		t.Fatalf("second restore: %v", err)
+	}
+	c2, c1 := restoreEffectiveCounts(t, db3, batchID), restoreEffectiveCounts(t, db2, batchID)
+	for b, v := range c1 {
+		if c2[b] < v+3 {
+			t.Fatalf("bucket %d: second restore %d lost the first margin (live %d)", b, c2[b], v)
+		}
+	}
+}
+
+// A commit that becomes durable but reports an error must not be mistaken for a
+// failed restore: the state is read back and the head is still published.
+func TestRestoreAmbiguousCommitStillPublishes(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(8017)
+	const depth = 20
+	rng := rand.New(rand.NewSource(29))
+	items := buildRestoreItems(rng, 200, 3)
+	sink := snapshotInto(t, batchID, depth, items)
+
+	db2, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db2, batchID, depth, nil)
+	svc2 := NewService(db2, Options{})
+	svc2.afterCommitHook = func(*sql.Conn) error { return errors.New("ambiguous commit failure") }
+	res, err := svc2.RestoreBatch(ctx, sink, batchID, RestoreOptions{})
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := len(readRestoreRows(t, db2, batchID)); got != len(items) {
+		t.Fatalf("rows = %d, want %d", got, len(items))
+	}
+	head, _, _ := sink.ReadHead(ctx, batchID)
+	if !head.Equal(swarm.NewAddress(res.Head[:])) {
+		t.Fatalf("head %x is not the marker %x after an ambiguous commit", head.Bytes(), res.Head)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
@@ -209,7 +210,13 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 	}()
 	if writeErr != nil {
 		st.reset()
-		return RestoreResult{}, restoreError(writeErr, "commit restore")
+		// An ambiguous commit error (the commit may have become durable before
+		// the error surfaced) is resolved by reading the state back: if the
+		// batch now points at OUR marker, the restore committed and only the
+		// head publish remains.
+		if !s.restoreCommitted(batchID, markerRef) {
+			return RestoreResult{}, restoreError(writeErr, "commit restore")
+		}
 	}
 
 	// The rows are durable: the next Reserve reloads the rebuilt rows and floor.
@@ -226,6 +233,19 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 		return result, restoreError(errors.Join(ErrRestoreHeadStale, err), "publish marker after commit")
 	}
 	return result, nil
+}
+
+// restoreCommitted reports whether the batch row already points at markerRef.
+// It uses a fresh context: the caller's may be the reason the commit errored.
+func (s *Service) restoreCommitted(batchID [32]byte, markerRef swarm.Address) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var ref []byte
+	if err := s.db.QueryRowContext(ctx,
+		`select snapshot_ref from stamp_batches where batch_id = ?`, batchID[:]).Scan(&ref); err != nil {
+		return false
+	}
+	return len(ref) == 32 && swarm.NewAddress(ref).Equal(markerRef)
 }
 
 // readBatchForRestore reads the frozen batch parameters and the snapshot cursor.

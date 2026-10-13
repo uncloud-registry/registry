@@ -77,6 +77,14 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	// The restore guard needs the same sink the snapshotter writes to. Adopt it
+	// when the Service was built without Heads, so wiring a Snapshotter can
+	// never leave Reserve unguarded. Construction-time only (not synchronised).
+	if svc.heads == nil {
+		if hr, ok := sink.(HeadReader); ok {
+			svc.heads = hr
+		}
+	}
 	return &Snapshotter{svc: svc, sink: sink, opts: opts}
 }
 
@@ -129,7 +137,25 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		sb.lastSnapshot = now
 	}
 	due := force || pending >= s.opts.Every || (pending > 0 && now.Sub(sb.lastSnapshot) >= s.opts.Interval)
-	if pending == 0 || !due {
+	if pending == 0 {
+		// Nothing to write, but the head may lag the database: a restore that
+		// committed and then failed to publish its marker leaves snapshot_ref
+		// on a segment the head cannot reach. Publishing snapshot_ref is
+		// idempotent and heals it without waiting for a new reservation.
+		if snapRef != nil {
+			head, ok, err := s.sink.ReadHead(ctx, batchID)
+			if err != nil {
+				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: read head: %w", err)
+			}
+			if !ok || !head.Equal(swarm.NewAddress(snapRef[:])) {
+				if err := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(snapRef[:])); err != nil {
+					return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
+				}
+			}
+		}
+		return SnapshotResult{}, nil
+	}
+	if !due {
 		return SnapshotResult{}, nil
 	}
 
