@@ -8,7 +8,8 @@
 // as terminal; the transient class (ErrUnavailable) is retried by this client
 // and remains retryable to callers. ErrBadResponse is not retried by the client
 // but is deliberately NOT permanent-wrapped: a malformed response is a distinct
-// class from a server rejection.
+// class from a server rejection. Callers must not retry non-permanent errors
+// blindly: only ErrUnavailable is safe to retry.
 package client
 
 import (
@@ -24,6 +25,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 
@@ -42,6 +44,11 @@ const maxResponseBytes = maxPageItems*160 + 4096
 
 // errorBodyMax bounds the error body read for status classification.
 const errorBodyMax = 4096
+
+// drainMax bounds the extra read after a bounded read so a normal error or
+// oversize response leaves the connection reusable. A body beyond this plus the
+// initial read is simply abandoned.
+const drainMax = 64 * 1024
 
 // maxAttempts is the per-page attempt bound (the first try plus two retries).
 const maxAttempts = 3
@@ -89,6 +96,10 @@ type Config struct {
 	// BatchID is the batch whose stamps are expected. Every returned stamp's
 	// batch-ID prefix must equal it.
 	BatchID swarm.Address
+	// Owner is the batch owner's Ethereum address. Required: New rejects the
+	// zero address. Every returned stamp's signature must recover to it for the
+	// requested chunk address.
+	Owner common.Address
 	// HTTPClient is used as-is except that redirects are always disabled; nil
 	// uses a client with redirects disabled.
 	HTTPClient *http.Client
@@ -111,6 +122,7 @@ type Client struct {
 	secret     []byte
 	registryID int64
 	batchID    [32]byte
+	owner      common.Address
 	httpClient *http.Client
 	pageSize   int
 	timeout    time.Duration
@@ -139,6 +151,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if !cfg.BatchID.IsValidNonEmpty() {
 		return nil, fmt.Errorf("%w: batch id must be 32 non-zero bytes", ErrInvalidConfig)
+	}
+	if cfg.Owner == (common.Address{}) {
+		return nil, fmt.Errorf("%w: owner address must be non-zero", ErrInvalidConfig)
 	}
 	pageSize := cfg.PageSize
 	if pageSize == 0 {
@@ -173,6 +188,7 @@ func New(cfg Config) (*Client, error) {
 		secret:     append([]byte(nil), cfg.Secret...),
 		registryID: cfg.RegistryID,
 		batchID:    batchID,
+		owner:      cfg.Owner,
 		httpClient: hc,
 		pageSize:   pageSize,
 		timeout:    timeout,
@@ -265,9 +281,14 @@ func (c *Client) stampPage(ctx context.Context, items []Item) ([]swarm.Stamp, er
 }
 
 func (c *Client) waitBackoff(ctx context.Context, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d := c.backoff(attempt)
 	if d <= 0 {
-		return ctx.Err()
+		// A non-positive backoff retries immediately; the context was checked
+		// above, so a live context yields nil (not a bogus wrapped error).
+		return nil
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -308,6 +329,7 @@ func (c *Client) doPage(ctx context.Context, items []Item) ([]swarm.Stamp, error
 
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyMax+1))
+		drainRemainder(resp.Body)
 		return nil, classifyStatus(resp.StatusCode, data)
 	}
 	data, over, err := readBounded(resp.Body, maxResponseBytes)
@@ -318,9 +340,10 @@ func (c *Client) doPage(ctx context.Context, items []Item) ([]swarm.Stamp, error
 		return nil, ErrUnavailable
 	}
 	if over {
+		drainRemainder(resp.Body)
 		return nil, ErrBadResponse
 	}
-	return c.decodeStamps(data, len(items))
+	return c.decodeStamps(data, items)
 }
 
 type wireItem struct {
@@ -355,10 +378,11 @@ type wireResponse struct {
 
 // decodeStamps strictly decodes a success body: exactly the stamps array, no
 // unknown top-level fields, no duplicate members, no trailing data, standard
-// base64, exactly want entries each exactly StampSize bytes whose batch-ID
-// prefix equals the configured batch. Any violation is ErrBadResponse and the
-// whole page contributes nothing.
-func (c *Client) decodeStamps(data []byte, want int) ([]swarm.Stamp, error) {
+// base64, exactly one entry per item, each exactly StampSize bytes whose
+// batch-ID prefix equals the configured batch, and each whose signature recovers
+// to the configured owner for that item's chunk ADDRESS. Any violation is
+// ErrBadResponse and the whole page contributes nothing.
+func (c *Client) decodeStamps(data []byte, items []Item) ([]swarm.Stamp, error) {
 	if err := rejectDuplicateMembers(data); err != nil {
 		return nil, ErrBadResponse
 	}
@@ -371,7 +395,7 @@ func (c *Client) decodeStamps(data []byte, want int) ([]swarm.Stamp, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return nil, ErrBadResponse
 	}
-	if len(resp.Stamps) != want {
+	if len(resp.Stamps) != len(items) {
 		return nil, ErrBadResponse
 	}
 	out := make([]swarm.Stamp, len(resp.Stamps))
@@ -387,6 +411,12 @@ func (c *Client) decodeStamps(data []byte, want int) ([]swarm.Stamp, error) {
 		// Stamp layout is batchID[32]|index[8]|timestamp[8]|sig[65]; verify the
 		// prefix through Bee's own unmarshaller rather than assuming an offset.
 		if !bytes.Equal(stamp.BatchID(), c.batchID[:]) {
+			return nil, ErrBadResponse
+		}
+		// The signature covers the chunk ADDRESS (not the id); a stamp for any
+		// other address, key, or a tampered signature must fail the whole page.
+		recovered, err := postage.RecoverBatchOwner(items[i].Addr, &stamp)
+		if err != nil || !bytes.Equal(recovered, c.owner[:]) {
 			return nil, ErrBadResponse
 		}
 		out[i] = &stamp
@@ -405,29 +435,50 @@ func classificationFor409(code string) error {
 	}
 }
 
+// classifyStatus maps a non-200 status and its body to a sentinel. The
+// documented body code is REQUIRED for every status that has one: a bare, HTML,
+// or wrong-code body is ErrBadResponse (a protocol/deployment mismatch, not a
+// server rejection) and is never retried. 401 is the exception: the real server
+// sends an empty body. Only 5xx is the retryable ErrUnavailable class;
+// transport and response-read failures also map there. Unlisted 4xx (418, 422,
+// 429, ...) and 3xx (never followed) are ErrBadResponse, never retried.
 func classifyStatus(status int, body []byte) error {
+	code := parseErrorCode(body)
 	switch status {
 	case http.StatusBadRequest:
-		return ErrBadRequest
+		if code == "bad_request" {
+			return ErrBadRequest
+		}
+		return ErrBadResponse
 	case http.StatusUnauthorized:
 		return ErrUnauthorized
 	case http.StatusForbidden:
-		return ErrForbidden
+		if code == "forbidden" {
+			return ErrForbidden
+		}
+		return ErrBadResponse
 	case http.StatusNotFound:
-		return ErrBatchUnknown
+		if code == "batch_unknown" {
+			return ErrBatchUnknown
+		}
+		return ErrBadResponse
 	case http.StatusConflict:
-		return classificationFor409(parseErrorCode(body))
+		return classificationFor409(code)
 	case http.StatusGone:
-		return ErrBatchExpired
+		if code == "batch_expired" {
+			return ErrBatchExpired
+		}
+		return ErrBadResponse
 	case http.StatusRequestEntityTooLarge:
-		return ErrTooManyItems
-	}
-	if status >= 300 && status < 400 {
-		// Redirects are never followed (CheckRedirect returns ErrUseLastResponse),
-		// so a 3xx is an unexpected response, not a destination.
+		if code == "too_many_items" || code == "body_too_large" {
+			return ErrTooManyItems
+		}
 		return ErrBadResponse
 	}
-	return ErrUnavailable
+	if status >= 500 && status <= 599 {
+		return ErrUnavailable
+	}
+	return ErrBadResponse
 }
 
 // parseErrorCode strictly decodes the fixed {"error":"<code>"} body. It returns
@@ -459,6 +510,13 @@ func readBounded(r io.Reader, limit int) ([]byte, bool, error) {
 		return nil, true, nil
 	}
 	return data, false, nil
+}
+
+// drainRemainder reads up to drainMax more bytes to end-of-stream so a normal
+// error or oversize response leaves the connection reusable; a larger body is
+// abandoned. Errors are irrelevant to the caller, which already has its status.
+func drainRemainder(r io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, drainMax))
 }
 
 func contextError(err error) error {

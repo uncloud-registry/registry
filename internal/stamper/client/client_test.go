@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -38,6 +39,10 @@ import (
 // ---------------------------------------------------------------------------
 
 const clientTestSecret = "client-stamper-secret-0123456789abcdef"
+
+// testOwner is a fixed non-zero owner for fake-server tests that never reach the
+// owner check.
+var testOwner = common.HexToAddress("0x1111111111111111111111111111111111111111")
 
 type harness struct {
 	store      *controlplane.Store
@@ -119,13 +124,32 @@ func (h *harness) stampItems(t *testing.T, batchID [32]byte) int {
 	return n
 }
 
+// realStamps signs genuine stamps for addrs through the real stamper service.
+func (h *harness) realStamps(t *testing.T, batchID [32]byte, addrs ...swarm.Address) [][]byte {
+	t.Helper()
+	items := make([]stamper.Item, len(addrs))
+	for i, a := range addrs {
+		var b [32]byte
+		copy(b[:], a.Bytes())
+		items[i] = stamper.Item{Addr: b, ID: b}
+	}
+	raw, err := h.svc.StampMany(context.Background(), h.registryID, batchID, items)
+	if err != nil {
+		t.Fatalf("real stamps: %v", err)
+	}
+	return raw
+}
+
 func (h *harness) newClient(t *testing.T, baseURL string, batchID [32]byte, cfg Config) *Client {
 	t.Helper()
 	cfg.BaseURL = baseURL
 	cfg.Secret = []byte(clientTestSecret)
 	cfg.RegistryID = h.registryID
 	cfg.BatchID = swarm.NewAddress(batchID[:])
-	cfg.Backoff = func(int) time.Duration { return time.Millisecond }
+	cfg.Owner = common.BytesToAddress(h.owner)
+	if cfg.Backoff == nil {
+		cfg.Backoff = func(int) time.Duration { return time.Millisecond }
+	}
 	c, err := New(cfg)
 	if err != nil {
 		t.Fatalf("new client: %v", err)
@@ -405,11 +429,15 @@ func TestStampManyRetryPolicy(t *testing.T) {
 
 	t.Run("503 then 200 succeeds", func(t *testing.T) {
 		var reqs int64
+		var attempt int64
 		h := newHarness(t)
 		h.insertBatch(t, batchID, 20)
 		real := h.srv
 		ts := httptest.NewServer(countMiddleware(&reqs, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if atomic.AddInt64(&reqs, 1) == 1 {
+			// The attempt counter must be distinct from the middleware's request
+			// counter: sharing one variable made the first request increment
+			// twice and skip the 503, so the test never exercised a retry.
+			if atomic.AddInt64(&attempt, 1) == 1 {
 				writeErr(w, http.StatusServiceUnavailable, "unavailable")
 				return
 			}
@@ -573,6 +601,182 @@ func TestStampManyRedirectNotFollowed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Owner verification: every stamp must recover to the configured batch owner
+// for its requested chunk address.
+// ---------------------------------------------------------------------------
+
+func TestStampManyOwnerVerification(t *testing.T) {
+	h := newHarness(t)
+	batchID := e32(20)
+	h.insertBatch(t, batchID, 20)
+	addrA, addrB := slotAddr(1), slotAddr(2)
+	raw := h.realStamps(t, batchID, addrA, addrB)
+	sA, sB := raw[0], raw[1]
+	items := []Item{{Addr: addrA}, {Addr: addrB}}
+
+	serve := func(t *testing.T, stamps ...[]byte) *httptest.Server {
+		t.Helper()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enc := make([]string, len(stamps))
+			for i, s := range stamps {
+				enc[i] = base64.StdEncoding.EncodeToString(s)
+			}
+			b, err := json.Marshal(map[string]any{"stamps": enc})
+			if err != nil {
+				t.Errorf("marshal stamps: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+		}))
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	t.Run("swapped order", func(t *testing.T) {
+		ts := serve(t, sB, sA)
+		c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2})
+		_, err := c.StampMany(context.Background(), items)
+		if !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("got %v want ErrBadResponse", err)
+		}
+	})
+
+	t.Run("signed for a different address", func(t *testing.T) {
+		other := h.realStamps(t, batchID, slotAddr(77))[0]
+		ts := serve(t, other, sB)
+		c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2})
+		_, err := c.StampMany(context.Background(), items)
+		if !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("got %v want ErrBadResponse", err)
+		}
+	})
+
+	t.Run("signed by a different key", func(t *testing.T) {
+		var ps postage.Stamp
+		if err := ps.UnmarshalBinary(sA); err != nil {
+			t.Fatalf("unmarshal stamp: %v", err)
+		}
+		key2, err := crypto.GenerateSecp256k1Key()
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		digest, err := postage.ToSignDigest(addrA.Bytes(), batchID[:], ps.Index(), ps.Timestamp())
+		if err != nil {
+			t.Fatalf("digest: %v", err)
+		}
+		sig, err := crypto.NewDefaultSigner(key2).Sign(digest)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		forged, err := postage.NewStamp(batchID[:], ps.Index(), ps.Timestamp(), sig).MarshalBinary()
+		if err != nil {
+			t.Fatalf("marshal forged: %v", err)
+		}
+		ts := serve(t, forged, sB)
+		c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2})
+		_, err = c.StampMany(context.Background(), items)
+		if !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("got %v want ErrBadResponse", err)
+		}
+	})
+
+	t.Run("tampered signature byte", func(t *testing.T) {
+		tampered := append([]byte(nil), sA...)
+		tampered[len(tampered)-1] ^= 0x01
+		ts := serve(t, tampered, sB)
+		c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2})
+		_, err := c.StampMany(context.Background(), items)
+		if !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("got %v want ErrBadResponse", err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Test: non-positive backoff retries immediately but still honours ctx.
+// ---------------------------------------------------------------------------
+
+func TestStampManyNonPositiveBackoff(t *testing.T) {
+	item := []Item{{Addr: slotAddr(1)}}
+
+	t.Run("zero and negative retry immediately", func(t *testing.T) {
+		for _, d := range []time.Duration{0, -time.Second} {
+			h := newHarness(t)
+			batchID := e32(21)
+			h.insertBatch(t, batchID, 20)
+			var total, attempt int64
+			ts := httptest.NewServer(countMiddleware(&total, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if atomic.AddInt64(&attempt, 1) == 1 {
+					writeErr(w, http.StatusServiceUnavailable, "unavailable")
+					return
+				}
+				h.srv.ServeHTTP(w, r)
+			})))
+			c := h.newClient(t, ts.URL, batchID, Config{Backoff: func(int) time.Duration { return d }})
+			stamps, err := c.StampMany(context.Background(), item)
+			ts.Close()
+			if err != nil {
+				t.Fatalf("backoff %s: StampMany: %v", d, err)
+			}
+			if len(stamps) != 1 {
+				t.Fatalf("backoff %s: got %d stamps want 1", d, len(stamps))
+			}
+			if got := atomic.LoadInt64(&total); got != 2 {
+				t.Fatalf("backoff %s: got %d requests want 2", d, got)
+			}
+		}
+	})
+
+	t.Run("cancelled context with zero backoff", func(t *testing.T) {
+		batchID := e32(22)
+		ctx, cancel := context.WithCancel(context.Background())
+		rt := funcRoundTripper(func(r *http.Request) (*http.Response, error) {
+			cancel()
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":"unavailable"}`)),
+				Request:    r,
+			}, nil
+		})
+		c := mustClient(t, "http://127.0.0.1:1", batchID, Config{HTTPClient: &http.Client{Transport: rt}, Backoff: func(int) time.Duration { return 0 }})
+		_, err := c.StampMany(ctx, item)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v want context.Canceled", err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Test: a bounded error body is drained before Close so a normal error response
+// keeps the connection reusable. The Go 1.27 HTTP/1 transport also drains up to
+// 256 KiB after Close, so a ConnState/connection-count test cannot distinguish
+// the client's own drain; this instead counts bytes read directly.
+// ---------------------------------------------------------------------------
+
+func TestErrorBodyDrain(t *testing.T) {
+	batchID := e32(23)
+	body := []byte(`{"error":"` + strings.Repeat("x", errorBodyMax+1024) + `"}`)
+	var bodyRead int64
+	rt := funcRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusBadRequest,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          &countingReadCloser{r: bytes.NewReader(body), n: &bodyRead},
+			ContentLength: int64(len(body)),
+			Request:       r,
+		}, nil
+	})
+	c := mustClient(t, "http://127.0.0.1:1", batchID, Config{HTTPClient: &http.Client{Transport: rt}})
+	if _, err := c.StampMany(context.Background(), []Item{{Addr: slotAddr(1)}}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if got := atomic.LoadInt64(&bodyRead); got != int64(len(body)) {
+		t.Fatalf("read %d of %d error-body bytes; remainder not drained", got, len(body))
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Test (i): secret hygiene.
 // ---------------------------------------------------------------------------
 
@@ -626,7 +830,7 @@ func TestNoSecretLeak(t *testing.T) {
 			"http://secretuser:secretpass@127.0.0.1:9/secretpath",
 			"http://127.0.0.1:9/secretpath",
 		} {
-			_, err := New(Config{BaseURL: bad, Secret: []byte(clientTestSecret), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])})
+			_, err := New(Config{BaseURL: bad, Secret: []byte(clientTestSecret), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner})
 			if err == nil {
 				t.Fatalf("%s: expected error", bad)
 			}
@@ -662,29 +866,51 @@ func TestStatusMapping(t *testing.T) {
 	cases := []struct {
 		status int
 		code   string
+		html   bool
 		want   error
 		reqs   int64
 	}{
-		{400, "bad_request", ErrBadRequest, 1},
-		{401, "", ErrUnauthorized, 1},
-		{403, "forbidden", ErrForbidden, 1},
-		{404, "batch_unknown", ErrBatchUnknown, 1},
-		{409, "bucket_full", ErrBucketFull, 1},
-		{409, "id_conflict", ErrIDConflict, 1},
-		{409, "weird", ErrBadResponse, 1},
-		{410, "batch_expired", ErrBatchExpired, 1},
-		{413, "too_many_items", ErrTooManyItems, 1},
-		{413, "body_too_large", ErrTooManyItems, 1},
-		{500, "unavailable", ErrUnavailable, 3},
-		{502, "unavailable", ErrUnavailable, 3},
-		{503, "unavailable", ErrUnavailable, 3},
-		{418, "teapot", ErrUnavailable, 3},
+		{400, "bad_request", false, ErrBadRequest, 1},
+		{400, "", false, ErrBadResponse, 1},
+		{400, "other", false, ErrBadResponse, 1},
+		{400, "", true, ErrBadResponse, 1},
+		{401, "", false, ErrUnauthorized, 1},
+		{403, "forbidden", false, ErrForbidden, 1},
+		{403, "", false, ErrBadResponse, 1},
+		{403, "other", false, ErrBadResponse, 1},
+		{404, "batch_unknown", false, ErrBatchUnknown, 1},
+		{404, "", false, ErrBadResponse, 1},
+		{404, "other", false, ErrBadResponse, 1},
+		{404, "", true, ErrBadResponse, 1},
+		{409, "bucket_full", false, ErrBucketFull, 1},
+		{409, "id_conflict", false, ErrIDConflict, 1},
+		{409, "weird", false, ErrBadResponse, 1},
+		{410, "batch_expired", false, ErrBatchExpired, 1},
+		{410, "", false, ErrBadResponse, 1},
+		{410, "other", false, ErrBadResponse, 1},
+		{413, "too_many_items", false, ErrTooManyItems, 1},
+		{413, "body_too_large", false, ErrTooManyItems, 1},
+		{413, "", false, ErrBadResponse, 1},
+		{413, "other", false, ErrBadResponse, 1},
+		{418, "teapot", false, ErrBadResponse, 1},
+		{422, "unprocessable", false, ErrBadResponse, 1},
+		{429, "too_many_requests", false, ErrBadResponse, 1},
+		{500, "unavailable", false, ErrUnavailable, 3},
+		{502, "unavailable", false, ErrUnavailable, 3},
+		{503, "unavailable", false, ErrUnavailable, 3},
+		{504, "unavailable", false, ErrUnavailable, 3},
 	}
 	for _, tc := range cases {
-		name := fmt.Sprintf("%d/%s", tc.status, tc.code)
+		name := fmt.Sprintf("%d/%s/html=%v", tc.status, tc.code, tc.html)
 		t.Run(name, func(t *testing.T) {
 			var reqs int64
 			ts := httptest.NewServer(countMiddleware(&reqs, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.html {
+					w.Header().Set("Content-Type", "text/html")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, "<html><body>not found</body></html>")
+					return
+				}
 				writeErr(w, tc.status, tc.code)
 			})))
 			defer ts.Close()
@@ -700,13 +926,35 @@ func TestStatusMapping(t *testing.T) {
 	}
 }
 
+// TestStampManyUnwiredStampsRoute proves a generic NON-JSON 404 (the stamps
+// route not wired: Stamps == nil) is a protocol mismatch, not a permanent batch
+// failure, and is not retried.
+func TestStampManyUnwiredStampsRoute(t *testing.T) {
+	batchID := e32(15)
+	srv, err := controlplane.NewInternalFeedServer(&controlplane.FeedSigner{}, &controlplane.PublicationBinder{}, []byte(clientTestSecret), nil)
+	if err != nil {
+		t.Fatalf("new internal server: %v", err)
+	}
+	var reqs int64
+	ts := httptest.NewServer(countMiddleware(&reqs, srv))
+	defer ts.Close()
+	c := mustClient(t, ts.URL, batchID, Config{})
+	_, err = c.StampMany(context.Background(), []Item{{Addr: slotAddr(1)}})
+	if !errors.Is(err, ErrBadResponse) {
+		t.Fatalf("got %v want ErrBadResponse", err)
+	}
+	if got := atomic.LoadInt64(&reqs); got != 1 {
+		t.Fatalf("got %d requests want 1", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Test (k): New validation.
 // ---------------------------------------------------------------------------
 
 func TestNewValidation(t *testing.T) {
 	batchID := e32(12)
-	ok := Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}
+	ok := Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}
 	if _, err := New(ok); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
@@ -714,18 +962,19 @@ func TestNewValidation(t *testing.T) {
 		name string
 		cfg  Config
 	}{
-		{"userinfo", Config{BaseURL: "http://u:p@127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"path", Config{BaseURL: "http://127.0.0.1:1/x", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"query", Config{BaseURL: "http://127.0.0.1:1?x=1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"fragment", Config{BaseURL: "http://127.0.0.1:1#x", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"ftp", Config{BaseURL: "ftp://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"empty url", Config{BaseURL: "", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"empty secret", Config{BaseURL: "http://127.0.0.1:1", Secret: nil, RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
-		{"registry 0", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 0, BatchID: swarm.NewAddress(batchID[:])}},
-		{"zero batch", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.ZeroAddress}},
-		{"zero-valued batch", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(make([]byte, 32))}},
-		{"page 2049", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), PageSize: 2049}},
-		{"page -1", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), PageSize: -1}},
+		{"userinfo", Config{BaseURL: "http://u:p@127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"path", Config{BaseURL: "http://127.0.0.1:1/x", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"query", Config{BaseURL: "http://127.0.0.1:1?x=1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"fragment", Config{BaseURL: "http://127.0.0.1:1#x", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"ftp", Config{BaseURL: "ftp://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"empty url", Config{BaseURL: "", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"empty secret", Config{BaseURL: "http://127.0.0.1:1", Secret: nil, RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"registry 0", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 0, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner}},
+		{"zero batch", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.ZeroAddress, Owner: testOwner}},
+		{"zero-valued batch", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(make([]byte, 32)), Owner: testOwner}},
+		{"zero owner", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:])}},
+		{"page 2049", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner, PageSize: 2049}},
+		{"page -1", Config{BaseURL: "http://127.0.0.1:1", Secret: []byte("s"), RegistryID: 1, BatchID: swarm.NewAddress(batchID[:]), Owner: testOwner, PageSize: -1}},
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
@@ -850,6 +1099,9 @@ func mustClient(t *testing.T, baseURL string, batchID [32]byte, cfg Config) *Cli
 	cfg.Secret = []byte(clientTestSecret)
 	cfg.RegistryID = 1
 	cfg.BatchID = swarm.NewAddress(batchID[:])
+	if cfg.Owner == (common.Address{}) {
+		cfg.Owner = testOwner
+	}
 	if cfg.Backoff == nil {
 		cfg.Backoff = func(int) time.Duration { return time.Millisecond }
 	}
@@ -889,6 +1141,26 @@ func countMiddleware(counter *int64, next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// funcRoundTripper adapts a function to http.RoundTripper for tests that need a
+// synthetic response.
+type funcRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f funcRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// countingReadCloser counts bytes read from an in-memory body.
+type countingReadCloser struct {
+	r io.Reader
+	n *int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	atomic.AddInt64(c.n, int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
 
 // hijackDropper forwards the first request to the real handler (which commits
 // reservations) but then closes the connection without sending the response.
