@@ -65,6 +65,13 @@ type snapshotBatch struct {
 	mu           sync.Mutex
 	touched      bool
 	lastSnapshot time.Time
+	// verifiedRef is the snapshot_ref this process last saw (or made) the sink
+	// head equal to, so an idle batch costs no sink read per loop tick. Under
+	// the single-writer assumption nothing else moves the head; any other
+	// snapshot_ref value, or a failed publish, leaves it unset and the next
+	// call reads the head again.
+	verified    bool
+	verifiedRef [32]byte
 }
 
 // Snapshotter writes append-only snapshot segments for batches on a Service.
@@ -188,7 +195,7 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		// safe under the single-writer assumption: re-publishing the same ref is a
 		// no-op, and nothing else advances the head. With two writers a stale
 		// snapshot_ref could overwrite a newer head, which that assumption rules out.
-		if snapRef != nil {
+		if snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef) {
 			head, ok, err := s.sink.ReadHead(ctx, batchID)
 			if err != nil {
 				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: read head: %w", err)
@@ -198,6 +205,7 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 					return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
 				}
 			}
+			sb.verified, sb.verifiedRef = true, *snapRef
 		}
 		return SnapshotResult{}, nil
 	}

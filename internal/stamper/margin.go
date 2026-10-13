@@ -7,28 +7,40 @@ import "math"
 // any bucket received more lost-tail chunks than the margin.
 const marginBuckets = 65536
 
-// marginRiskThreshold is the modelled risk below which a margin is accepted.
-// The plan's table treats 1.0e-5 (tail 512, margin 3) as safe and 1.6e-5 (tail
-// 2048, margin 4) as not, so the working cutoff sits between those two values:
-// 1.5e-5 yields 512 -> 3, 2048 -> 5 and 8192 -> >5. The plan's prose target of
-// "~1e-7" is stricter still and would demand a larger margin at 512.
-const marginRiskThreshold = 1.5e-5
+// DefaultMarginRisk is the per-restore probability of re-issuing a slot that
+// MarginForTail accepts. It is the plan's stated target (about 1e-7); at that
+// target a tail of 512 needs margin 4 and a tail of 2048 needs margin 5. The
+// plan's older table entry "margin 3 is safe at 512" is a 1e-5 risk. Callers
+// that want a different policy use MarginForRisk.
+const DefaultMarginRisk = 1e-7
 
-// MarginForTail returns the smallest restore margin M in [1,16] whose modelled
-// risk is below marginRiskThreshold for an unsnapshotted tail of the given
-// length. The model is the plan's balls-in-bins Poisson approximation: with
+// MaxMargin is the largest margin MarginForRisk returns. Reaching it means the
+// tail is too long for any sensible margin: shorten the tail (lower MaxTail).
+const MaxMargin uint16 = 16
+
+// MarginForTail is MarginForRisk at DefaultMarginRisk.
+func MarginForTail(tail uint64) uint16 { return MarginForRisk(tail, DefaultMarginRisk) }
+
+// MarginForRisk returns the smallest restore margin M in [1,MaxMargin] whose
+// modelled risk is below maxRisk for an unsnapshotted tail of the given
+// length, or MaxMargin when none is (the caller must then shorten the tail;
+// compare with TailRisk). The model is the plan's balls-in-bins Poisson approximation: with
 // lambda = tail/marginBuckets, a single bucket violates when it receives more
 // than M chunks (X > M), and the risk is 1-(1-P(X > M))^marginBuckets. A tail of
-// 512 needs 3, 2048 needs 5 and 8192 needs more than 5. The result is monotonic
-// non-decreasing in the tail.
-func MarginForTail(tail uint64) uint16 {
-	for m := uint16(1); m <= 16; m++ {
-		if tailRisk(tail, m) < marginRiskThreshold {
+// A bucket that lost k tail chunks reuses a slot exactly when k > M. The result
+// is monotonic non-decreasing in the tail.
+func MarginForRisk(tail uint64, maxRisk float64) uint16 {
+	for m := uint16(1); m <= MaxMargin; m++ {
+		if tailRisk(tail, m) < maxRisk {
 			return m
 		}
 	}
-	return 16
+	return MaxMargin
 }
+
+// TailRisk is the modelled probability that a restore with the given margin
+// re-issues at least one slot after losing an unsnapshotted tail of that length.
+func TailRisk(tail uint64, margin uint16) float64 { return tailRisk(tail, margin) }
 
 // tailRisk is the modelled probability that at least one of the marginBuckets
 // buckets receives more than margin lost-tail chunks, for X ~ Poisson(tail/65536).

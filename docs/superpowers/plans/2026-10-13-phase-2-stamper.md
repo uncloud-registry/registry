@@ -467,7 +467,7 @@ holds the batch lock while writing to the sink. Compaction: after `SNAPSHOT_COMP
   replays identically, so a crash between publish and update is harmless.
 - **2.7c2: the loop and the tail bound.** `Snapshotter.Run`, count-based trigger, and a HARD tail
   bound (`Options.MaxTail`): Reserve refuses with `ErrSnapshotBehind` when the unsnapshotted tail
-  already exceeds it, so the restore margin's guarantee holds. Worst-case tail = MaxTail + the
+  already exceeds it, so the restore margin's guarantee holds. Committed tail <= MaxTail (the check is on the resulting tail; a request over the remaining allowance is refused whole); it replaces "worst case MaxTail + the
   largest single Reserve call. `MarginForTail(n)` computes the margin from the balls-in-bins table.
 
 ### Task 2.8a: Persistent bucket floors (added after reading 2.8 against the schema)

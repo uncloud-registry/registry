@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // A MaxTail-bound service must refuse a reservation that would grow the
@@ -129,5 +130,43 @@ func TestReserveMaxTailZeroUnlimited(t *testing.T) {
 	}
 	if n := countRows(t, db, batchID); n != 3000 {
 		t.Fatalf("rows = %d, want 3000", n)
+	}
+}
+
+// A request mixing a reused item with new ones is refused whole when the new
+// rows overflow the tail, and the first success after a snapshot continues the
+// sequence and bucket index exactly (no phantom row, no skipped index).
+func TestTailRefusalMixedRequestLeavesNoTrace(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9302)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	svc := NewService(db, Options{MaxTail: 3})
+	sn := NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{Every: 1, Now: time.Now})
+	first := addr(5, 1)
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(first), cac(addr(5, 2)), cac(addr(5, 3))}); err != nil {
+		t.Fatal(err)
+	}
+	var rowsBefore int
+	_ = db.QueryRow(`select count(*) from stamp_items where batch_id = ?`, batchID[:]).Scan(&rowsBefore)
+	// one reused + two new: tail would be 5 > 3.
+	_, err := svc.Reserve(ctx, batchID, []Item{cac(first), cac(addr(5, 4)), cac(addr(5, 5))})
+	if !errors.Is(err, ErrSnapshotBehind) {
+		t.Fatalf("got %v, want ErrSnapshotBehind", err)
+	}
+	var rowsAfter int
+	_ = db.QueryRow(`select count(*) from stamp_items where batch_id = ?`, batchID[:]).Scan(&rowsAfter)
+	if rowsAfter != rowsBefore {
+		t.Fatalf("rows %d -> %d: a refused request inserted rows", rowsBefore, rowsAfter)
+	}
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.Reserve(ctx, batchID, []Item{cac(addr(5, 4))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0].Seq != int64(rowsBefore)+1 || res[0].Index != 3 {
+		t.Fatalf("after the refusal got seq %d idx %d, want seq %d idx 3", res[0].Seq, res[0].Index, rowsBefore+1)
 	}
 }

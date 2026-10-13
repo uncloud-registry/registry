@@ -348,3 +348,36 @@ func TestSnapshotRunCompacts(t *testing.T) {
 		}
 	}
 }
+
+// An idle snapshotted batch costs one head read, not one per tick.
+func TestIdleBatchReadsHeadOnce(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9303)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+	svc := NewService(db, Options{})
+	sink := &headCountSink{MemorySink: &MemorySink{}}
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := sn.SnapshotBatch(ctx, batchID, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sink.reads.Load(); got > 1 {
+		t.Fatalf("ReadHead calls over 10 idle snapshots = %d, want at most 1", got)
+	}
+}
+
+type headCountSink struct {
+	*MemorySink
+	reads atomic.Int32
+}
+
+func (h *headCountSink) ReadHead(ctx context.Context, id [32]byte) (swarm.Address, bool, error) {
+	h.reads.Add(1)
+	return h.MemorySink.ReadHead(ctx, id)
+}

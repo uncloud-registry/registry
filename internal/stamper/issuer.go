@@ -98,9 +98,11 @@ type Options struct {
 	// and leaves the batch's cached state reset (reloaded from the DB), so a
 	// snapshot has to catch up before more new rows can be reserved. A call
 	// that only reuses existing rows is never refused. The bound is what makes
-	// a restore margin's guarantee hold: the worst-case tail is MaxTail plus
-	// one request (MaxItemsPerRequest), and MarginForTail maps a tail to the
-	// margin that covers it.
+	// a restore margin's guarantee hold. The check is on the resulting tail, so
+	// the committed tail never exceeds MaxTail (a request larger than the
+	// remaining allowance is refused whole): size the restore margin for MaxTail
+	// with MarginForTail, and set MaxTail at least MaxItemsPerRequest or a
+	// full-size request can never be accepted.
 	MaxTail uint64
 }
 

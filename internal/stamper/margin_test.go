@@ -14,7 +14,7 @@ func TestMarginForTailTable(t *testing.T) {
 	}{
 		{0, 1},
 		{256, 3},
-		{512, 3},
+		{512, 4},
 		{2048, 5},
 		{8192, 6},
 	}
@@ -69,5 +69,23 @@ func TestMarginForTailMonotonic(t *testing.T) {
 			t.Fatalf("MarginForTail(%d) = %d dropped below previous %d", tail, got, prev)
 		}
 		prev = got
+	}
+}
+
+func TestMarginRiskPolicy(t *testing.T) {
+	// The default policy is the plan's ~1e-7 target: 512 -> 4, 2048 -> 5.
+	if got := MarginForTail(512); got != 4 {
+		t.Fatalf("MarginForTail(512) = %d, want 4 at the default 1e-7", got)
+	}
+	// The older 1e-5 reading gives 3 at 512, and TailRisk agrees.
+	if got := MarginForRisk(512, 1.5e-5); got != 3 {
+		t.Fatalf("MarginForRisk(512, 1.5e-5) = %d, want 3", got)
+	}
+	if r := TailRisk(512, MarginForTail(512)); r >= DefaultMarginRisk {
+		t.Fatalf("risk %g at the chosen margin is not below the target", r)
+	}
+	// A tail too long for any margin returns MaxMargin: the caller must check.
+	if got := MarginForRisk(1<<40, 1e-12); got != MaxMargin {
+		t.Fatalf("got %d, want MaxMargin", got)
 	}
 }
