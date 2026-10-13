@@ -109,7 +109,7 @@ func TestReplayOracle(t *testing.T) {
 	for seed := int64(0); seed < 200; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		batchID := testBatchID(byte(seed))
-		segs := genReplayChain(rng, batchID)
+		segs := genReplayChain(t, rng, batchID)
 		got, err := ReplayChain(segs, bucketDepth, depth)
 		if err != nil {
 			t.Fatalf("seed %d: ReplayChain: %v", seed, err)
@@ -121,7 +121,7 @@ func TestReplayOracle(t *testing.T) {
 	}
 }
 
-func genReplayChain(rng *rand.Rand, batchID [32]byte) []Segment {
+func genReplayChain(tb testing.TB, rng *rand.Rand, batchID [32]byte) []Segment {
 	var segs []Segment
 	var seq uint64 = 1
 
@@ -141,7 +141,7 @@ func genReplayChain(rng *rand.Rand, batchID [32]byte) []Segment {
 				Previous: replayRandPrev(rng),
 				FirstSeq: seq,
 				Restore:  true,
-				Advance:  uint16(rng.Intn(5)),
+				Advance:  uint16(1 + rng.Intn(5)),
 				BatchID:  batchID,
 			})
 			continue
@@ -155,17 +155,24 @@ func genReplayChain(rng *rand.Rand, batchID [32]byte) []Segment {
 		})
 		seq += uint64(n)
 	}
+	for i, s := range segs {
+		if _, err := EncodeSegment(s); err != nil {
+			tb.Fatalf("generated segment %d is not encodable: %v", i, err)
+		}
+	}
 	return segs
 }
 
-// TestReplayMarkerEveryBucket checks the advance is applied to every counter,
-// including buckets with no entries, and that it is applied BEFORE the entries
-// of the same segment.
+// TestReplayMarkerEveryBucket checks a marker advances every counter, including
+// buckets with no entries, and applies positionally: rows before it are
+// untouched, rows after it land above the advance. Every segment here is one the
+// codec accepts (a marker is its own zero-entry segment).
 func TestReplayMarkerEveryBucket(t *testing.T) {
 	const depth, bucketDepth = 20, 16
 	batchID := testBatchID(0x21)
 	b0 := addrInBucket(5, 1)
 	b1 := addrInBucket(9, 2)
+	b2 := addrInBucket(5, 3)
 
 	root := Segment{
 		FirstSeq: 1,
@@ -173,36 +180,39 @@ func TestReplayMarkerEveryBucket(t *testing.T) {
 		Root:     &BatchParams{Depth: depth, BucketDepth: bucketDepth, Immutable: true},
 		Entries:  [][32]byte{b0},
 	}
-	// This segment both restores and carries an entry, which pins the ORDERING:
-	// the rule applies Advance to every bucket before replaying the entries, so
-	// b1 must land at idx 7, not 0. (The encoder would never emit such a
-	// segment; ReplayChain still processes it by the stated rule.)
-	restoreWithEntry := Segment{Previous: testAddr(0xEE), FirstSeq: 2, Restore: true, Advance: 7, BatchID: batchID, Entries: [][32]byte{b1}}
+	marker := Segment{Previous: testAddr(0xEE), FirstSeq: 2, Restore: true, Advance: 7, BatchID: batchID}
+	after := Segment{Previous: testAddr(0xEF), FirstSeq: 2, BatchID: batchID, Entries: [][32]byte{b1, b2}}
+	segs := []Segment{root, marker, after}
+	for i, s := range segs {
+		if _, err := EncodeSegment(s); err != nil {
+			t.Fatalf("segment %d is not encodable: %v", i, err)
+		}
+	}
 
-	got, err := ReplayChain([]Segment{root, restoreWithEntry}, bucketDepth, depth)
+	got, err := ReplayChain(segs, bucketDepth, depth)
 	if err != nil {
 		t.Fatalf("ReplayChain: %v", err)
 	}
-
-	if len(got.Rows) != 2 {
-		t.Fatalf("rows = %d, want 2", len(got.Rows))
+	if len(got.Rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(got.Rows))
 	}
 	if got.Rows[0].Idx != 0 {
-		t.Fatalf("first row idx = %d, want 0", got.Rows[0].Idx)
+		t.Fatalf("row before the marker idx = %d, want 0", got.Rows[0].Idx)
 	}
-	// The advance is applied before the entry, so this lands at idx 7, not 0.
 	if got.Rows[1].Idx != 7 {
-		t.Fatalf("entry after marker idx = %d, want 7 (advance before entries)", got.Rows[1].Idx)
+		t.Fatalf("first row after the marker (empty bucket) idx = %d, want 7", got.Rows[1].Idx)
 	}
-	if got.Counts[5] != 8 {
-		t.Fatalf("bucket 5 count = %d, want 8 (1 entry + 7)", got.Counts[5])
+	if got.Rows[2].Idx != 8 {
+		t.Fatalf("bucket with a row before the marker idx = %d, want 8 (1 + 7)", got.Rows[2].Idx)
 	}
-	if got.Counts[9] != 8 {
-		t.Fatalf("bucket 9 count = %d, want 8 (7 + 1 entry)", got.Counts[9])
+	if got.Counts[5] != 9 || got.Counts[9] != 8 {
+		t.Fatalf("counts[5]=%d counts[9]=%d, want 9 and 8", got.Counts[5], got.Counts[9])
 	}
-	// A bucket that had no entries at all must still be advanced.
 	if got.Counts[42] != 7 {
 		t.Fatalf("empty bucket 42 count = %d, want 7 (marker advances every bucket)", got.Counts[42])
+	}
+	if got.LastSeq != 3 {
+		t.Fatalf("LastSeq = %d, want 3 (a marker consumes no seq)", got.LastSeq)
 	}
 }
 
@@ -312,7 +322,7 @@ func TestReplayDeterminism(t *testing.T) {
 	const depth, bucketDepth = 20, 16
 	rng := rand.New(rand.NewSource(0xD37))
 	batchID := testBatchID(0x55)
-	segs := genReplayChain(rng, batchID)
+	segs := genReplayChain(t, rng, batchID)
 
 	r1, err := ReplayChain(segs, bucketDepth, depth)
 	if err != nil {
