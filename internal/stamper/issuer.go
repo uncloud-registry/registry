@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -88,6 +89,21 @@ type Options struct {
 	Heads HeadReader
 }
 
+// headReader returns the guard's head reader, or nil when none is set.
+func (s *Service) headReader() HeadReader {
+	if p := s.heads.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// adoptHeadReader installs hr as the guard's head reader only if none is set
+// yet (compare-and-swap, safe against concurrent Reserve). It never replaces an
+// explicit Options.Heads or an earlier adoption.
+func (s *Service) adoptHeadReader(hr HeadReader) {
+	s.heads.CompareAndSwap(nil, &hr)
+}
+
 // slot is one in-memory reservation: bucket, within-bucket counter and the
 // original address. The address is kept so a reused ID can only be honoured for
 // the exact same address (+32 bytes per cached entry).
@@ -141,7 +157,7 @@ type Service struct {
 	keys KeySource
 	// heads is the snapshot-head reader for the empty-batch restore guard
 	// (never used when nil).
-	heads HeadReader
+	heads atomic.Pointer[HeadReader]
 	// tsMu guards lastTS, the process-wide monotonic nanosecond timestamp.
 	tsMu   sync.Mutex
 	lastTS int64
@@ -183,8 +199,11 @@ func NewService(db *sql.DB, opts Options) *Service {
 		maxWait:   opts.MaxWait,
 		writeGate: opts.WriteGate,
 		keys:      opts.Keys,
-		heads:     opts.Heads,
 		states:    map[[32]byte]*batchState{},
+	}
+	if opts.Heads != nil {
+		hr := opts.Heads
+		s.heads.Store(&hr)
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -271,7 +290,8 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 	// is held. It is skipped once the cached state proves the batch non-empty
 	// (loaded with a positive max seq), so a busy batch costs one count query
 	// only on its first reservation.
-	if s.heads != nil && (!st.loaded || st.lastSeq == 0) {
+	heads := s.headReader()
+	if heads != nil && (!st.loaded || st.lastSeq == 0) {
 		var resident int64
 		if err := s.db.QueryRowContext(ctx,
 			`select (select count(*) from stamp_items where batch_id = ?) + (select count(*) from stamp_floors where batch_id = ?)`,
@@ -279,7 +299,7 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 			return nil, nil, fmt.Errorf("stamper: reserve guard: batch %x: %w", batchID, err)
 		}
 		if resident == 0 {
-			_, ok, err := s.heads.ReadHead(ctx, batchID)
+			_, ok, err := heads.ReadHead(ctx, batchID)
 			if err != nil {
 				// Fail closed: an unreadable head is treated as one that may
 				// exist, so an empty batch is never reserved into blindly.

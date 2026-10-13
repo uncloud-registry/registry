@@ -222,6 +222,13 @@ func (s *Service) RestoreBatch(ctx context.Context, sink SegmentSink, batchID [3
 	// The rows are durable: the next Reserve reloads the rebuilt rows and floor.
 	st.reset()
 
+	// The restore used this sink, so it is the canonical one: guard later wipes
+	// against it unless a head reader is already set. Done after the commit so
+	// the guard's behaviour for a Reserve racing the restore is unchanged.
+	if hr, ok := sink.(HeadReader); ok {
+		s.adoptHeadReader(hr)
+	}
+
 	var headOut [32]byte
 	copy(headOut[:], markerRef.Bytes())
 	result := RestoreResult{Rows: len(res.Rows), LastSeq: res.LastSeq, Margin: margin, Head: headOut}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math/rand"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -308,7 +309,55 @@ func TestSnapshotterKeepsExplicitHeads(t *testing.T) {
 	explicit := &guardSink{MemorySink: &MemorySink{}}
 	svc := NewService(db, Options{Heads: explicit})
 	_ = NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{Every: 1, Now: time.Now})
-	if svc.heads != HeadReader(explicit) {
+	if svc.headReader() != HeadReader(explicit) {
 		t.Fatal("explicit Heads was replaced")
+	}
+}
+
+// Adoption is atomic: many goroutines constructing snapshotters while Reserve
+// runs must be race-free (run under -race), and the first reader wins.
+func TestHeadReaderAdoptionIsRaceFree(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9109)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 1)
+	svc := NewService(db, Options{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{Every: 1, Now: time.Now})
+		}()
+		go func(i int) {
+			defer wg.Done()
+			_, _ = svc.Reserve(ctx, batchID, []Item{cac(addr(uint16(i+10), uint16(i+10)))})
+		}(i)
+	}
+	wg.Wait()
+	if svc.headReader() == nil {
+		t.Fatal("no head reader adopted")
+	}
+}
+
+// RestoreBatch makes its sink the guard's head reader when none is set, so a
+// later wipe is checked against the sink the restore actually used.
+func TestRestoreAdoptsItsSinkAsHeadReader(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9110)
+	const depth = 20
+	sink := snapshotInto(t, batchID, depth, buildRestoreItems(rand.New(rand.NewSource(5)), 50, 0))
+	db2, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db2, batchID, depth, nil)
+	svc2 := NewService(db2, Options{})
+	if svc2.headReader() != nil {
+		t.Fatal("precondition: no head reader")
+	}
+	if _, err := svc2.RestoreBatch(ctx, sink, batchID, RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if svc2.headReader() == nil {
+		t.Fatal("restore did not adopt its sink")
 	}
 }

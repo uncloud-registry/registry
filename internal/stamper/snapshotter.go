@@ -79,11 +79,12 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	}
 	// The restore guard needs the same sink the snapshotter writes to. Adopt it
 	// when the Service was built without Heads, so wiring a Snapshotter can
-	// never leave Reserve unguarded. Construction-time only (not synchronised).
-	if svc.heads == nil {
-		if hr, ok := sink.(HeadReader); ok {
-			svc.heads = hr
-		}
+	// never leave Reserve unguarded. The swap is atomic, so it is safe even with
+	// concurrent Reserve calls. The head reader MUST be the canonical sink, the
+	// one RestoreBatch restores from: a different sink would let the guard
+	// consult the wrong head.
+	if hr, ok := sink.(HeadReader); ok {
+		svc.adoptHeadReader(hr)
 	}
 	return &Snapshotter{svc: svc, sink: sink, opts: opts}
 }
@@ -141,7 +142,9 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		// Nothing to write, but the head may lag the database: a restore that
 		// committed and then failed to publish its marker leaves snapshot_ref
 		// on a segment the head cannot reach. Publishing snapshot_ref is
-		// idempotent and heals it without waiting for a new reservation.
+		// safe under the single-writer assumption: re-publishing the same ref is a
+		// no-op, and nothing else advances the head. With two writers a stale
+		// snapshot_ref could overwrite a newer head, which that assumption rules out.
 		if snapRef != nil {
 			head, ok, err := s.sink.ReadHead(ctx, batchID)
 			if err != nil {
