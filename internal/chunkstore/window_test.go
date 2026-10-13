@@ -1012,9 +1012,10 @@ func recvTimeout[T any](t *testing.T, ch <-chan T, d time.Duration) T {
 }
 
 // ---------------------------------------------------------------------------
-// (k) An upload group that ends because its ctx was cancelled must never be
-// silent: the failure is sticky, so Flush/Put/Close afterwards cannot report
-// success while chunks are missing.
+// (k) A caller ctx cancelled while a stamped window waits for the previous
+// window's uploads must never be silent: the failure is sticky, so Flush/Put
+// afterwards cannot report success while chunks are missing. (The group
+// invariant itself is TestUploadGroupIncompleteIsAnError.)
 // ---------------------------------------------------------------------------
 
 func TestWindowedPutterCancelledUploadIsNeverSilent(t *testing.T) {
@@ -1348,5 +1349,122 @@ func TestWindowedPutterSOCRevisionOrdering(t *testing.T) {
 	}
 	if !(r1d < r2s && r2d < r3s) {
 		t.Fatalf("revisions not strictly ordered: r1done=%d r2start=%d r2done=%d r3start=%d", r1d, r2s, r2d, r3s)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Review 2: identity aliasing and Close classification.
+// ---------------------------------------------------------------------------
+
+// A CAC's identity address is the caller's own address slice; the putter must
+// not retain it, or a reused caller buffer corrupts the stamping identity.
+func TestWindowedPutterIdentityNotAliased(t *testing.T) {
+	fs := &fakeBatchStamper{}
+	w := NewWindowedPutter(&recordPutter{}, fs, 2, 1)
+	defer w.Close()
+	ch := testChunk(t, 7)
+	want := append([]byte(nil), ch.Address().Bytes()...)
+	if err := w.Put(context.Background(), ch); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	ch.Address().Bytes()[0] ^= 0xff // caller reuses its address buffer
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.calls) != 1 || len(fs.calls[0]) != 1 {
+		t.Fatalf("stamper calls = %v", fs.calls)
+	}
+	it := fs.calls[0][0]
+	if !bytes.Equal(it.ID.Bytes(), want) || !bytes.Equal(it.Addr.Bytes(), want) {
+		t.Fatalf("stamp item addr=%x id=%x, want both %x", it.Addr.Bytes(), it.ID.Bytes(), want)
+	}
+}
+
+// errPutter blocks until its ctx is done, then fails with a real (non-cancel)
+// error, as a network failure racing with Close would.
+type errPutter struct {
+	started chan struct{}
+	once    sync.Once
+	err     error
+}
+
+func (p *errPutter) Put(ctx context.Context, _ swarm.Chunk) error {
+	p.once.Do(func() { close(p.started) })
+	<-ctx.Done()
+	return p.err
+}
+
+// A genuine failure that is merely recorded after Close cancelled must still
+// be returned by Close.
+func TestWindowedPutterCloseReturnsGenuineConcurrentFailure(t *testing.T) {
+	boom := errors.New("backend exploded")
+	np := &errPutter{started: make(chan struct{}), err: boom}
+	w := NewWindowedPutter(np, &fakeBatchStamper{}, 1, 1)
+	if err := w.Put(context.Background(), testChunk(t, 3)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	recvTimeout(t, np.started, 3*time.Second)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- w.Close() }()
+	if err := recvTimeout(t, closeDone, 3*time.Second); !errors.Is(err, boom) {
+		t.Fatalf("Close = %v, want the genuine failure", err)
+	}
+}
+
+// A cancellation recorded first must not hide a genuine failure that follows.
+func TestUploadGroupGenuineErrorReplacesCloseCancellation(t *testing.T) {
+	life, cancel := context.WithCancelCause(context.Background())
+	g := &uploadGroup{stop: make(chan struct{}), life: life}
+	cancel(errWindowClosed)
+	g.setErr(fmt.Errorf("upload: %w", context.Canceled))
+	boom := errors.New("backend exploded")
+	g.setErr(boom)
+	if !errors.Is(g.err(), boom) || g.closedByPutter() {
+		t.Fatalf("err=%v closedByPutter=%v, want the genuine failure", g.err(), g.closedByPutter())
+	}
+}
+
+// cancelAfterFirst stores one chunk successfully, then cancels the putter's
+// lifetime, so the worker exits between chunks without ever seeing an error.
+type cancelAfterFirst struct {
+	mu     sync.Mutex
+	n      int
+	cancel func()
+}
+
+func (p *cancelAfterFirst) Put(_ context.Context, _ swarm.Chunk) error {
+	p.mu.Lock()
+	p.n++
+	first := p.n == 1
+	p.mu.Unlock()
+	if first {
+		p.cancel()
+	}
+	return nil
+}
+
+// The group-completion invariant: a group whose workers stop because the
+// putter's lifetime was cancelled, with no put error, must report the
+// shortfall and never look clean.
+func TestUploadGroupIncompleteIsAnError(t *testing.T) {
+	cp := &cancelAfterFirst{}
+	w := NewWindowedPutter(cp, &fakeBatchStamper{}, 4, 1)
+	cp.cancel = func() { w.lifeCancel(errWindowClosed) }
+	chunks := testChunks(t, 3)
+	for i := range chunks {
+		chunks[i] = chunks[i].WithStamp(fixedStamp())
+	}
+	grp := w.startUploads(chunks)
+	recvTimeout(t, grp.done, 3*time.Second)
+	cp.mu.Lock()
+	n := cp.n
+	cp.mu.Unlock()
+	if n >= 3 {
+		t.Fatalf("puts = %d, test did not interrupt the group", n)
+	}
+	if grp.err() == nil {
+		t.Fatalf("group stopped after %d of 3 puts but reported success", n)
 	}
 }

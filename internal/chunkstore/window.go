@@ -44,7 +44,9 @@ var errWindowClosed = errors.New("chunkstore: windowed putter closed")
 // While window k uploads, the caller fills window k+1 and window k+1 is
 // stamped; window k+1's uploads never start before window k's uploads finish.
 // That ordering is what keeps SOC revisions of one identity ordered, and it
-// bounds memory to TWO windows: one being buffered or stamped, one uploading.
+// bounds memory to TWO windows of payload (one buffered or stamped, one
+// uploading) plus the chunks of callers blocked on the lock. This holds by
+// construction (one payload copy per chunk); no test measures heap.
 // Each chunk is copied exactly once.
 //
 // IMPORTANT: Flush MUST be called after Split. Forgetting it leaves the last
@@ -145,6 +147,9 @@ func (w *WindowedPutter) Put(ctx context.Context, ch swarm.Chunk) error {
 	if err != nil {
 		return fmt.Errorf("identity address %s: %w", ch.Address(), err)
 	}
+	// A CAC's identity is the caller's own address slice; clone it so a reused
+	// caller buffer cannot change the stamping identity.
+	id = swarm.NewAddress(append([]byte(nil), id.Bytes()...))
 	cp := copyChunkShell(ch)
 
 	key := ch.Address().ByteString()
@@ -223,6 +228,13 @@ func (w *WindowedPutter) closeResultLocked() error {
 	return w.sticky
 }
 
+// closeCaused reports whether err is the cancellation Close itself caused: the
+// putter's lifetime is cancelled and err is a cancellation (or the close cause).
+// A genuine failure that merely happens after Close started is not matched.
+func closeCaused(life context.Context, err error) bool {
+	return life.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, errWindowClosed))
+}
+
 // setStickyLocked records the first failure and notes whether it was caused by
 // the putter being closed, which Close must not report as a failure.
 func (w *WindowedPutter) setStickyLocked(err error, byClose bool) {
@@ -272,7 +284,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	// A public Flush that arrives with a dead ctx must not detach and stamp a
 	// window it can never wait for: the buffered chunks would look stored.
 	if final && ctx.Err() != nil {
-		w.setStickyLocked(fmt.Errorf("window of %d chunks not stamped: %w", len(w.buf), ctx.Err()), w.life.Err() != nil)
+		w.setStickyLocked(fmt.Errorf("window of %d chunks not stamped: %w", len(w.buf), ctx.Err()), false)
 		return w.sticky
 	}
 
@@ -293,7 +305,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 	}
 	stamps, err := w.stamper.StampMany(sctx, items)
 	if err != nil {
-		w.setStickyLocked(fmt.Errorf("stamp window of %d chunks first %s: %w", len(buf), buf[0].ch.Address(), err), w.life.Err() != nil)
+		w.setStickyLocked(fmt.Errorf("stamp window of %d chunks first %s: %w", len(buf), buf[0].ch.Address(), err), ctx.Err() == nil && closeCaused(w.life, err))
 		return w.sticky
 	}
 	if err := checkWindowStamps(stamps, len(buf), buf[0].ch.Address()); err != nil {
@@ -307,7 +319,7 @@ func (w *WindowedPutter) flushLocked(ctx context.Context, final bool) error {
 			// A real upload error is already sticky and stays first; a ctx
 			// error here means this stamped window may never be uploaded, so
 			// it, too, must be sticky.
-			w.setStickyLocked(fmt.Errorf("window of %d chunks stamped but not uploaded (slots stay reserved): %w", len(buf), err), w.life.Err() != nil)
+			w.setStickyLocked(fmt.Errorf("window of %d chunks stamped but not uploaded (slots stay reserved): %w", len(buf), err), ctx.Err() == nil && closeCaused(w.life, err))
 			return w.sticky
 		}
 		if w.sticky != nil {
@@ -374,7 +386,7 @@ type uploadGroup struct {
 
 	mu         sync.Mutex
 	errv       error
-	afterClose bool // errv was recorded after the putter's lifetime was cancelled
+	afterClose bool // errv is the cancellation Close caused, not a real failure
 	put        int  // successful next.Put calls in this group
 	wg         sync.WaitGroup
 }
@@ -387,9 +399,12 @@ func (g *uploadGroup) err() error {
 
 func (g *uploadGroup) setErr(err error) {
 	g.mu.Lock()
-	if g.errv == nil {
+	byClose := closeCaused(g.life, err)
+	// First error wins, except that a genuine failure replaces a recorded
+	// Close-caused cancellation, which must never hide it.
+	if g.errv == nil || (g.afterClose && !byClose) {
 		g.errv = err
-		g.afterClose = g.life.Err() != nil
+		g.afterClose = byClose
 	}
 	g.mu.Unlock()
 	g.stopOnce.Do(func() { close(g.stop) })
