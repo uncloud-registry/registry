@@ -173,34 +173,63 @@ func TestReserveGuardFailedRestore(t *testing.T) {
 	}
 }
 
-// (e) A batch with rows, snapshot_seq 0 and a pre-existing head: the snapshotter
-// refuses to write a root and leaves the head and the database untouched.
-func TestSnapshotGuardRootWithHead(t *testing.T) {
+// (e) The first-snapshot crash repair must keep working: put and publish
+// succeed, the database update fails (rows, snapshot_seq 0, a head), then the
+// retry must write a new segment and catch the database up. A guard keyed on
+// "snapshot_seq 0 and a head" would refuse exactly this case.
+func TestSnapshotFirstSnapshotCrashRepairIsNotRefused(t *testing.T) {
 	ctx := context.Background()
 	batchID := i32(9105)
 	db := newIssuerTestDB(t)
 	insertBatchRow(t, db, batchID, 20, nil)
 	seedItems(t, db, batchID, 3)
+	svc := NewService(db, Options{})
+	sink := &MemorySink{}
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	fail := true
+	svc.commitHook = func(*sql.Conn) error {
+		if fail {
+			fail = false
+			return errors.New("simulated crash")
+		}
+		return nil
+	}
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err == nil {
+		t.Fatal("want the simulated crash")
+	}
+	if _, ok, _ := sink.ReadHead(ctx, batchID); !ok {
+		t.Fatal("head should exist after the crash")
+	}
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("repair refused: %v", err)
+	}
+	if seq, _ := snapState(t, db, batchID); seq != 3 {
+		t.Fatalf("seq = %d after repair, want 3", seq)
+	}
+	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+}
 
+// An EMPTY batch with a head never gets a root written over it: with nothing
+// pending the snapshotter writes nothing (Reserve is what refuses, see (a)).
+func TestSnapshotEmptyBatchWithHeadWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(9106)
+	db := newIssuerTestDB(t)
+	insertBatchRow(t, db, batchID, 20, nil)
 	sink := &countingSink{MemorySink: &MemorySink{}}
 	existing := testSwarmAddr(9)
 	if err := sink.MemorySink.PublishHead(ctx, batchID, existing); err != nil {
 		t.Fatalf("publish head: %v", err)
 	}
 	sn := NewSnapshotter(NewService(db, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
-
-	if _, err := sn.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrRestoreRequired) {
-		t.Fatalf("snapshot error = %v, want ErrRestoreRequired", err)
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("snapshot: %v", err)
 	}
 	if sink.puts != 0 || sink.publishes != 0 {
-		t.Fatalf("root guard wrote: puts=%d publishes=%d", sink.puts, sink.publishes)
+		t.Fatalf("wrote on an empty batch: puts=%d publishes=%d", sink.puts, sink.publishes)
 	}
-	head, ok, _ := sink.ReadHead(ctx, batchID)
-	if !ok || !head.Equal(existing) {
-		t.Fatal("head changed on a refused root snapshot")
-	}
-	if seq, ref := snapState(t, db, batchID); seq != 0 || ref != nil {
-		t.Fatalf("refused root snapshot moved the database: seq=%d ref=%x", seq, ref)
+	if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(existing) {
+		t.Fatal("head changed")
 	}
 }
 
