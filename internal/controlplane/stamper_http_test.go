@@ -531,6 +531,32 @@ func TestStampHTTPPagingAndEmpty(t *testing.T) {
 	}
 }
 
+// A full page of SOC-style items (explicit id) is about 148 bytes of JSON each,
+// so 2048 of them must fit the body limit: the client pages at 2048.
+func TestStampHTTPFullPageWithExplicitIDs(t *testing.T) {
+	w := newStampWorld(t)
+	batchID := e32(61)
+	insertStampBatch(t, w.store.DB, batchID, w.registry.ID, 20, nil)
+
+	items := make([]stampItemJSON, stamper.MaxItemsPerRequest)
+	for i := range items {
+		a := bucketAddr(uint16(i), 1)
+		id := bucketAddr(uint16(i), 2)
+		items[i] = stampItemJSON{Addr: hexAddr(a), ID: hexAddr(id)}
+	}
+	body := mustStampBody(t, stampReqJSON{RegistryID: w.registry.ID, BatchID: hexAddr(batchID), Items: items})
+	if len(body) <= 256*1024 {
+		t.Fatalf("test body is only %d bytes: it no longer exercises the old 256 KiB limit", len(body))
+	}
+	rec := postStamps(t, w.srv, testInternalSecret, body)
+	if rec.Code != 200 {
+		t.Fatalf("2048 items with explicit ids (%d bytes): got %d %s", len(body), rec.Code, rec.Body.String())
+	}
+	if got := len(decodeStampBody(t, rec)); got != stamper.MaxItemsPerRequest {
+		t.Fatalf("got %d stamps want %d", got, stamper.MaxItemsPerRequest)
+	}
+}
+
 func TestStampHTTPNoLeakAndMethodRestrictions(t *testing.T) {
 	w := newStampWorld(t)
 	batchID := e32(70)

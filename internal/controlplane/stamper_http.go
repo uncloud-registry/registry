@@ -12,10 +12,9 @@ import (
 )
 
 // internalStampsBodyLimit bounds the POST /internal/v1/stamps request body.
-// 256 KiB fits 2048 minimal (addr-only) items with headroom; a request carrying
-// explicit per-item ids for a full page will exceed it and is rejected before
-// decode.
-const internalStampsBodyLimit = 256 * 1024
+// A full page of 2048 items with explicit ids is about 148 bytes of JSON each
+// (about 296 KiB); 512 KiB leaves headroom and is still rejected before decode.
+const internalStampsBodyLimit = 512 * 1024
 
 // stampRequest is the exact request contract for POST /internal/v1/stamps.
 type stampRequest struct {

@@ -304,7 +304,7 @@ Response `200`: `{"stamps": ["<base64 113 bytes>", ...]}` in order. Errors, alwa
 `too_many_items` 413 (more than 2048 items), `bucket_full` 409, `unavailable` 503.
 
 Reuse `InternalFeedServer.checkCredential`, the strict bounded JSON decoder, and its logging
-conventions. Body limit 256 KiB (2048 items × about 140 bytes of JSON, with headroom). Reject
+conventions. Body limit 512 KiB (2048 items with explicit ids × about 148 bytes of JSON is about 296 KiB; the first draft said 256 KiB and was wrong). Reject
 unknown fields, non-hex, wrong lengths, duplicate JSON keys if the existing decoder does.
 
 **Honest limit, to put in the code comment and the report:** the internal credential is one
