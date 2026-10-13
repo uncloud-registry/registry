@@ -358,6 +358,16 @@ response stamps.
 
 ### Task 2.6: Windowed stamping putter
 
+**HARD REQUIREMENTS carried from the 2.2 to 2.4 reviews (do not start 2.6 without them):**
+- Before any registry push path calls the stamper, MEASURE on a depth-20 batch: cold load of a
+  well-used batch, a full 2048-item `StampMany`, and a feed-update commit waiting behind it. The
+  shared `WriteGate` is not context-aware and is held through the cold scan, up to 2048 inserts and
+  2048 timestamp allocations; the internal server's `ReadTimeout`/`WriteTimeout` are 15 s. Decide
+  between a context-aware gate and admission limits (smaller pages, one in-flight stamp request per
+  batch) from the numbers, and record them in the spec.
+- Exactly one `stamper.Service` per database (separate mutexes and clocks break timestamp order).
+- Request deadlines are soft; a started reservation body is not cancellable.
+
 **Files:** `internal/chunkstore/window.go`, `window_test.go`.
 
 ```go
@@ -552,3 +562,15 @@ The chain-reading provider belongs to Phase 4; here only the interface, a fake, 
 | 2.6 snapshot writer | 2.7 |
 | 2.7 restore | 2.8 |
 | 2.8 utilization | 2.9 |
+
+
+---
+
+### Task 2.10: Timestamp high-water mark (added after the 2.3 review)
+
+Bee keeps the stamp with the higher timestamp per slot and rejects a replacement whose timestamp is
+not later. The issuer's `lastTS` is in memory, so a clock that steps backwards across a restart can
+yield stamps older than ones already issued for the same slot. Reservation rows do not store
+timestamps. Fix: persist a per-batch high-water mark (schema migration, updated in the same
+transaction as the allocation, or seeded from a stored column), and start `lastTS` from it. Own
+task, own review; needs a migration and the same trigger discipline as Task 2.1.

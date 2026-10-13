@@ -73,7 +73,7 @@ its internal API, the registry client, a windowed stamping putter, snapshots and
 
 - 2.1 schema, migration 18, spec edits. 2.2 reservation core. 2.3 signing and oracle tests.
 - 2.4 `POST /internal/v1/stamps`. 2.5 registry client. 2.6 windowed stamping putter.
-- 2.7 snapshot writer. 2.8 restore with margin. 2.9 utilization and expiry reads.
+- 2.7 snapshot writer. 2.8 restore with margin. 2.9 utilization and expiry reads. 2.10 timestamp high-water mark.
 - Open: no batch owned by the registry key exists yet; a minimal `cmd/buybatch` may be pulled
   forward from Phase 4.4 (needs approval, spends sBZZ).
 
