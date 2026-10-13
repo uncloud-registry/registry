@@ -29,10 +29,14 @@ func (p *stampingPutter) Put(ctx context.Context, ch swarm.Chunk) error {
 	if err != nil {
 		return fmt.Errorf("stamp %s: %w", ch.Address(), err)
 	}
-	// The shell is copied so downstream putters cannot alias the caller's chunk.
-	stamped := swarm.NewChunk(ch.Address().Clone(), append([]byte(nil), ch.Data()...)).
+	return p.next.Put(ctx, copyChunkShell(ch).WithStamp(st))
+}
+
+// copyChunkShell returns a chunk whose address, data and batch parameters are
+// independent copies of ch's. Downstream putters and the caller's buffers then
+// cannot alias one another. The stamp is not copied; attach it separately.
+func copyChunkShell(ch swarm.Chunk) swarm.Chunk {
+	return swarm.NewChunk(ch.Address().Clone(), append([]byte(nil), ch.Data()...)).
 		WithTagID(ch.TagID()).
-		WithBatch(ch.Depth(), ch.BucketDepth(), ch.Immutable()).
-		WithStamp(st)
-	return p.next.Put(ctx, stamped)
+		WithBatch(ch.Depth(), ch.BucketDepth(), ch.Immutable())
 }
