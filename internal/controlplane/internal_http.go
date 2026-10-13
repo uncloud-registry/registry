@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/uncloud-registry/registry/internal/publish"
+	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
 // internalFeedBodyLimit bounds the internal feed-commit request body. A
@@ -23,9 +24,10 @@ const internalFeedBodyLimit = 65536
 // InternalFeedServer serves the control plane's constrained internal
 // feed-signing endpoints. It is intended to be mounted on a SEPARATE internal
 // listener (not the public router), so it can never inherit the public browser
-// CSRF/session assumptions. It accepts exactly two routes on POST:
-// /internal/v1/feed-updates (the feed signer) and /internal/v1/operation-bindings
-// (the preflight operation-key binder). It authenticates with a dedicated
+// CSRF/session assumptions. It accepts two always-on routes on POST:
+// /internal/v2/feed-updates (the feed signer) and /internal/v1/operation-bindings
+// (the preflight operation-key binder), plus /internal/v1/stamps (batch stamp
+// issuance) when a stamper service is wired. It authenticates with a dedicated
 // credential header compared in constant time, decodes bounded strict-JSON
 // requests, and returns only generic coarse statuses — never internal error
 // text, secrets, keys, or topology.
@@ -39,6 +41,10 @@ type InternalFeedServer struct {
 	// from signer.Store at construction so the resolve endpoint can never
 	// drift onto a different database than feed signing.
 	Store *Store
+	// Stamps, when non-nil, enables POST /internal/v1/stamps. When nil the
+	// route is not recognized at all (a generic 404, like any unknown path),
+	// so deployments without a stamper are unaffected.
+	Stamps *stamper.Service
 }
 
 // NewInternalFeedServer returns the internal feed server, failing closed on a
@@ -93,6 +99,12 @@ func (s *InternalFeedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", "POST")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
+		case publish.InternalStampsPath:
+			if s.Stamps != nil {
+				w.Header().Set("Allow", "POST")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 		}
 		http.NotFound(w, r)
 		return
@@ -102,6 +114,12 @@ func (s *InternalFeedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleFeedUpdate(w, r)
 	case publish.InternalOperationBindingPath:
 		s.handleOperationBinding(w, r)
+	case publish.InternalStampsPath:
+		if s.Stamps == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleStamps(w, r)
 	default:
 		http.NotFound(w, r)
 	}

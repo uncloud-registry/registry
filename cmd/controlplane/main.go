@@ -24,6 +24,7 @@ import (
 	"github.com/uncloud-registry/registry/internal/credential"
 	"github.com/uncloud-registry/registry/internal/observability"
 	"github.com/uncloud-registry/registry/internal/server"
+	"github.com/uncloud-registry/registry/internal/stamper"
 	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
@@ -291,6 +292,11 @@ type controlPlaneComponents struct {
 	// internal feed-signing listener (non-loopback internal binds require TLS).
 	// It is loaded and validated BEFORE the database opens.
 	internalTLS *tls.Certificate
+	// stampGate is the SINGLE shared write gate created for this store (the
+	// same instance installed on store.WriteGate and handed to the stamper
+	// service); it is nil when no internal server / stamper is wired. Kept for
+	// tests to assert the wiring; production code does not read it after setup.
+	stampGate sync.Locker
 }
 
 // prepareControlPlane assembles every component strictly in dependency order:
@@ -476,6 +482,23 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		if err != nil {
 			return nil, err
 		}
+
+		// The stamp endpoint is wired inside the existing internal-server block,
+		// which today requires the Bee API URL; decoupling the stamper from Bee
+		// belongs to a later task. There is exactly ONE stamper.Service per
+		// database: a second would have its own mutexes and clock and could
+		// break timestamp ordering. The SAME gate instance is installed on the
+		// store and given to the stamper, so control-plane write transactions
+		// and stamp reservations serialise on one non-reentrant lock. It is
+		// created here, before any listener or reconciler starts.
+		gate := &sync.Mutex{}
+		store.WriteGate = gate
+		internal.Stamps = stamper.NewService(store.DB, stamper.Options{
+			Keys:      &controlplane.FeedKeySource{Service: service},
+			WriteGate: gate,
+		})
+		comps.stampGate = gate
+
 		for i := range internalSecret {
 			internalSecret[i] = 0
 		}

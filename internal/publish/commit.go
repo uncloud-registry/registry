@@ -71,6 +71,10 @@ const InternalAuthHeader = "X-Uncloud-Internal-Auth"
 // never the public router.
 const InternalResolvePath = "/internal/v1/resolve/"
 
+// InternalStampsPath is the exact internal endpoint path for batch stamp
+// issuance. It is only a recognized route when a stamper service is wired.
+const InternalStampsPath = "/internal/v1/stamps"
+
 // ResolveResponse is the exact response a successful registry-identity
 // resolution returns: the registry's feed-owner address and its unambiguous
 // control-plane RegistryID (the data plane routes internal feed commits by

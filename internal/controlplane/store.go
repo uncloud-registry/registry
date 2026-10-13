@@ -6,13 +6,35 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	sqlite "modernc.org/sqlite"
 )
 
+// writeGateTestOverride is TEST-ONLY. When non-nil (set by the package
+// TestMain under CONTROLPLANE_TEST_WRITE_GATE=1), withWriteTx falls back to it
+// for any Store whose own WriteGate is nil, so the whole existing suite can be
+// run once under a real non-reentrant gate (deadlock detection). Production
+// never sets it, so with a nil gate behaviour is unchanged.
+var writeGateTestOverride sync.Locker
+
 type Store struct {
 	DB *sql.DB
+	// WriteGate, when non-nil, serialises EVERY write transaction on this
+	// Store against other writers that share the same gate (e.g. a
+	// stamper.Service on the same database). It is optional and nil by default.
+	//
+	// HONEST LIMIT: about ten direct s.DB.ExecContext / s.DB.BeginTx writes in
+	// the control plane (feed_signer_store.go:1084,1219,1257; outbox.go:505;
+	// publication_execution.go:388,463; store.go:316,413,471,674,903,986,1066)
+	// bypass withWriteTx and therefore the gate. They are short, mostly
+	// single-statement writes and rely on SQLite's busy_timeout; they are not
+	// rewritten by the stamper endpoint task.
+	//
+	// The gate is NOT context-aware: a goroutine waiting on it ignores its
+	// request deadline.
+	WriteGate sync.Locker
 	// migrateRowHook is a TEST-ONLY deterministic hook invoked between legacy
 	// row enumeration and each per-row migration transaction, so tests can
 	// prove a committed owner/plaintext change is observed transactionally.
@@ -87,6 +109,17 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(ctx context.Context, c 
 		baseBackoff = time.Millisecond
 		maxBackoff  = 50 * time.Millisecond
 	)
+	// The gate is held across the WHOLE retry loop (every attempt), because a
+	// retry must not interleave with another writer that could observe the
+	// half-completed attempt ordering. defer guarantees release even on panic.
+	gate := s.WriteGate
+	if gate == nil {
+		gate = writeGateTestOverride
+	}
+	if gate != nil {
+		gate.Lock()
+		defer gate.Unlock()
+	}
 	var attempt int
 	for {
 		if err := ctx.Err(); err != nil {
@@ -113,7 +146,7 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(ctx context.Context, c 
 			continue
 		}
 
-		fnErr := fn(ctx, conn)
+		fnErr := runFnPanicSafe(ctx, conn, fn)
 		if fnErr != nil {
 			// Best-effort rollback before the pinned connection is closed:
 			// the transaction never leaks onto the pool.
@@ -151,6 +184,22 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(ctx context.Context, c 
 		_ = conn.Close()
 		return nil
 	}
+}
+
+// runFnPanicSafe runs the transaction body, closing the pinned connection and
+// rolling back an open transaction if fn PANICS before re-raising, so a panic
+// cannot leave the SQLite write lock held by a leaked connection. It is a no-op
+// wrapper on the normal (error-returning) path; the existing error handling
+// still owns rollback/close there.
+func runFnPanicSafe(ctx context.Context, conn *sql.Conn, fn func(ctx context.Context, c *sql.Conn) error) error {
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `rollback`)
+			_ = conn.Close()
+			panic(r)
+		}
+	}()
+	return fn(ctx, conn)
 }
 
 // waitBackoff sleeps base<<(attempt-1) (capped at max) or returns ctx.Err()
