@@ -473,7 +473,30 @@ slot inside the margin.
 - The `ensureLoaded` stale probe also compares the max floor epoch, so a floor written behind the
   service's back is noticed.
 
-### Task 2.8b: Restore with margin (below)
+### Task 2.8b: Restore with margin
+
+**Correction (measured, replaces the "0 violations at N=8192, margin 3" claim below).** Lost-tail
+chunks land in 65536 buckets like balls in bins. A restore is unsafe if any bucket received MORE
+than `margin` lost-tail chunks (its counter then sits below an index already issued, so the slot
+is handed out again). P(at least one such bucket), Poisson model, from a direct calculation:
+
+| tail N | margin 2 | margin 3 | margin 4 | margin 5 |
+|---|---|---|---|---|
+| 256 | 6.5e-4 | 6.3e-7 | 4.9e-10 | ~0 |
+| 512 | 5.2e-3 | 1.0e-5 | 1.6e-8 | 2e-11 |
+| 2048 | 0.28 | 2.5e-3 | 1.6e-5 | 8e-8 |
+| 8192 | 1.0 | **0.45** | 1.5e-2 | 3.1e-4 |
+
+So margin 3 is safe ONLY if the unsnapshotted tail is bounded at about 512 reservations (task 2.7c
+must trigger a snapshot by reservation count, not only by time, with a hard bound). A larger tail
+needs a larger margin (N=2048 needs 5 for ~1e-7). The margin is a parameter, the tail bound is a
+requirement on 2.7c, and the restore must log the margin used. The simulation in 2.8b1 pins this.
+
+**Split.** 2.8b1 = pure replay (`ReplayChain`), no database, no sink. 2.8b2 = `RestoreBatch`
+(validation, sink, one transaction: rows + floor epoch + snapshot_seq/ref, publish the marker
+BEFORE the transaction commits so a crash leaves an empty batch that restores again with more
+margin, never a stamping batch without a marker).
+
 
 
 **Files:** `internal/stamper/restore.go`, `restore_test.go`.
