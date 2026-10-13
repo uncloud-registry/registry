@@ -82,7 +82,11 @@ type batchState struct {
 	counts  []uint32 // counts[b] = max(idx)+1 for bucket b
 	byID    map[[32]byte]slot
 	lastSeq int64
-	lastUse time.Time
+	// lastFloorEpoch is the highest stamp_floors epoch folded into counts. The
+	// stale probe compares it too, so a floor appended behind the service's
+	// back forces a reload even when max(seq) is unchanged.
+	lastFloorEpoch int64
+	lastUse        time.Time
 }
 
 // reset drops the cached derivation; the next Reserve rebuilds it from the DB.
@@ -92,6 +96,7 @@ func (b *batchState) reset() {
 	b.counts = nil
 	b.byID = nil
 	b.lastSeq = 0
+	b.lastFloorEpoch = 0
 }
 
 // Service owns the reservation core for a set of batches over one *sql.DB.
@@ -357,60 +362,71 @@ func readBatch(ctx context.Context, c *sql.Conn, batchID [32]byte, now time.Time
 }
 
 // ensureLoaded builds the cached state, or rebuilds it when the stored sequence
-// has moved behind the service's back. The max(seq) probe is the stale check.
+// has moved behind the service's back. The max(seq) and max(floor epoch) probes
+// are the stale checks: a floor appended behind the service's back is noticed
+// even when no reservation row changed.
 func ensureLoaded(ctx context.Context, c *sql.Conn, st *batchState, batch Batch) error {
 	var dbMax int64
 	if err := c.QueryRowContext(ctx,
 		`select coalesce(max(seq), 0) from stamp_items where batch_id = ?`, batch.ID[:]).Scan(&dbMax); err != nil {
 		return err
 	}
-	if st.loaded && dbMax == st.lastSeq {
+	var dbEpoch int64
+	if err := c.QueryRowContext(ctx,
+		`select coalesce(max(epoch), 0) from stamp_floors where batch_id = ?`, batch.ID[:]).Scan(&dbEpoch); err != nil {
+		return err
+	}
+	if st.loaded && dbMax == st.lastSeq && dbEpoch == st.lastFloorEpoch {
 		return nil
 	}
-	lastSeq, counts, byID, err := deriveState(ctx, c, batch.ID, batch.BucketDepth, batch.Depth)
+	lastSeq, lastEpoch, counts, byID, err := deriveState(ctx, c, batch.ID, batch.BucketDepth, batch.Depth)
 	if err != nil {
 		return err
 	}
 	st.loaded = true
 	st.lastSeq = lastSeq
+	st.lastFloorEpoch = lastEpoch
 	st.counts = counts
 	st.byID = byID
 	return nil
 }
 
 // deriveState is the ONE place bucket counters and the ID map are derived from
-// the reservation log. A later task (restore) replaces its body. It streams the
-// rows rather than loading them into a slice, and refuses a stored idx that is
-// out of the bucket's range instead of guessing.
-func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth, depth uint8) (int64, []uint32, map[[32]byte]slot, error) {
+// the reservation log. It streams the rows rather than loading them into a
+// slice, and refuses a stored idx that is out of the bucket's range instead of
+// guessing. Every stamp_floors epoch is then folded in with an elementwise max:
+// a floor is a lower bound on the next index, so it can only raise a counter
+// (never lower it), and a floor above the bucket's capacity is accepted here
+// and surfaces as ErrBucketFull at reservation time.
+func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth, depth uint8) (int64, int64, []uint32, map[[32]byte]slot, error) {
 	counts := make([]uint32, 1<<bucketDepth)
 	byID := map[[32]byte]slot{}
 	upper := uint32(1) << (depth - bucketDepth)
-	var lastSeq int64
+	var lastSeq, lastEpoch int64
 
 	rows, err := c.QueryContext(ctx,
 		`select seq, id_addr, addr, bucket, idx from stamp_items where batch_id = ?`, batchID[:])
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var seq, bucket, idx int64
 		var raw, rawAddr []byte
 		if err := rows.Scan(&seq, &raw, &rawAddr, &bucket, &idx); err != nil {
-			return 0, nil, nil, err
+			return 0, 0, nil, nil, err
 		}
 		if bucket < 0 || bucket >= int64(len(counts)) {
-			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored bucket %d out of range", batchID, bucket)
+			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored bucket %d out of range", batchID, bucket)
 		}
 		if idx < 0 || uint32(idx) >= upper {
-			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored idx %d out of range (upper bound %d)", batchID, idx, upper)
+			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored idx %d out of range (upper bound %d)", batchID, idx, upper)
 		}
 		if len(raw) != 32 {
-			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored id_addr has length %d, want 32", batchID, len(raw))
+			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored id_addr has length %d, want 32", batchID, len(raw))
 		}
 		if len(rawAddr) != 32 {
-			return 0, nil, nil, fmt.Errorf("stamper: batch %x: stored addr has length %d, want 32", batchID, len(rawAddr))
+			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored addr has length %d, want 32", batchID, len(rawAddr))
 		}
 		var id, a [32]byte
 		copy(id[:], raw)
@@ -425,9 +441,39 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, nil, nil, err
+		return 0, 0, nil, nil, err
 	}
-	return lastSeq, counts, byID, nil
+
+	floorRows, err := c.QueryContext(ctx,
+		`select epoch, floors from stamp_floors where batch_id = ?`, batchID[:])
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	defer floorRows.Close()
+	wantLen := 4 * len(counts)
+	for floorRows.Next() {
+		var epoch int64
+		var blob []byte
+		if err := floorRows.Scan(&epoch, &blob); err != nil {
+			return 0, 0, nil, nil, err
+		}
+		if len(blob) != wantLen {
+			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored floor epoch %d has length %d, want %d", batchID, epoch, len(blob), wantLen)
+		}
+		for b := range counts {
+			v := binary.LittleEndian.Uint32(blob[b*4:])
+			if v > counts[b] {
+				counts[b] = v
+			}
+		}
+		if epoch > lastEpoch {
+			lastEpoch = epoch
+		}
+	}
+	if err := floorRows.Err(); err != nil {
+		return 0, 0, nil, nil, err
+	}
+	return lastSeq, lastEpoch, counts, byID, nil
 }
 
 // reserve computes reservations against the cached state plus a per-call

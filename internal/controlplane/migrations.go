@@ -452,6 +452,18 @@ var migrations = []migration{
 		Version: 18,
 		SQL:     stamper.SchemaStatements,
 	},
+	// Version 19 adds the persistent bucket floors (Task 2.8a): stamp_floors is
+	// an append-only per-batch epoch log of 1<<bucket_depth little-endian uint32
+	// counters. deriveState folds every epoch into the derived counters with an
+	// elementwise max, so a restore margin (or any externally written floor)
+	// survives a restart instead of re-issuing a slot. Migration 18 is untouched
+	// and stays byte-identical; this migration is pure forward DDL over a NEW
+	// table. A BEFORE INSERT trigger keeps epochs strictly increasing per batch,
+	// and BEFORE UPDATE/DELETE/INSERT guards make the log append-only.
+	{
+		Version: 19,
+		SQL:     stamper.FloorSchemaStatements,
+	},
 }
 
 // enableForeignKeys is intentionally NOT emitted inside migrations. SQLite only

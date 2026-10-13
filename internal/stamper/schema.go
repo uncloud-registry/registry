@@ -113,6 +113,44 @@ const (
 	stampBatchesSnapshotSeqTriggerSQL = `CREATE TRIGGER stamp_batches_snapshot_seq_forward BEFORE UPDATE ON stamp_batches
 	FOR EACH ROW WHEN NEW.snapshot_seq < OLD.snapshot_seq
 	BEGIN SELECT RAISE(ABORT, 'stamp_batches: snapshot_seq must not decrease'); END`
+
+	// ---- Persisted bucket floors (migration 19). ----
+	//
+	// A floor records, per bucket, a lower bound on the next index the issuer
+	// may hand out. It exists so the restore margin survives a restart: the
+	// margin cannot be a stamp_items row (that needs a real addr, which would
+	// decide a bucket), so it is stored here and folded into the derived
+	// counters by deriveState. floors is 1<<bucket_depth little-endian uint32
+	// values (256 KiB at bucket_depth 16, the only allowed value).
+	createStampFloorsSQL = `CREATE TABLE stamp_floors (
+	batch_id BLOB NOT NULL REFERENCES stamp_batches(batch_id) CHECK (typeof(batch_id) = 'blob'),
+	epoch    INTEGER NOT NULL CHECK (typeof(epoch) = 'integer'),
+	floors   BLOB NOT NULL CHECK (length(floors) = 4 * 65536 AND typeof(floors) = 'blob'),
+	PRIMARY KEY (batch_id, epoch)
+)`
+
+	// The floor log is append-only exactly like stamp_items: a floor is never
+	// rewritten or removed, so a slot inside a committed floor can never be
+	// re-issued.
+	stampFloorsNoUpdateTriggerSQL = `CREATE TRIGGER stamp_floors_no_update BEFORE UPDATE ON stamp_floors
+	FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'stamp_floors rows are immutable: floors are append-only'); END`
+
+	stampFloorsNoDeleteTriggerSQL = `CREATE TRIGGER stamp_floors_no_delete BEFORE DELETE ON stamp_floors
+	FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'stamp_floors rows are immutable: floors are append-only'); END`
+
+	// The BEFORE INSERT no-replace guard closes the INSERT OR REPLACE hole for
+	// a conflicting (batch_id, epoch), mirroring the stamp_items guards.
+	stampFloorsNoReplaceTriggerSQL = `CREATE TRIGGER stamp_floors_no_replace BEFORE INSERT ON stamp_floors
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_floors WHERE batch_id = NEW.batch_id AND epoch = NEW.epoch)
+	BEGIN SELECT RAISE(ABORT, 'stamp_floors: a floor already exists for this (batch_id, epoch)'); END`
+
+	// Epochs are strictly increasing per batch: the next epoch is always one
+	// past the highest existing one, so appends are totally ordered and a
+	// floor written behind the service's back is always detectable by the
+	// max(epoch) probe.
+	stampFloorsEpochTriggerSQL = `CREATE TRIGGER stamp_floors_epoch_strict BEFORE INSERT ON stamp_floors
+	FOR EACH ROW WHEN NEW.epoch != 1 + coalesce((SELECT max(epoch) FROM stamp_floors WHERE batch_id = NEW.batch_id), 0)
+	BEGIN SELECT RAISE(ABORT, 'stamp_floors: epoch must be one past the highest existing epoch for the batch'); END`
 )
 
 // SchemaSQL is the complete stamper schema as one runnable script.
@@ -138,4 +176,15 @@ var SchemaStatements = []string{
 	stampBatchesExpiresAtTriggerSQL,
 	stampBatchesSnapshotSeqTriggerSQL,
 	stampBatchesNoReplaceTriggerSQL,
+}
+
+// FloorSchemaStatements is the migration-19 extension, kept SEPARATE from
+// SchemaStatements so migration 18 stays byte-identical. The control-plane
+// migration runner applies these statements verbatim.
+var FloorSchemaStatements = []string{
+	createStampFloorsSQL,
+	stampFloorsNoUpdateTriggerSQL,
+	stampFloorsNoDeleteTriggerSQL,
+	stampFloorsNoReplaceTriggerSQL,
+	stampFloorsEpochTriggerSQL,
 }
