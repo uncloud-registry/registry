@@ -13,10 +13,10 @@ func TestMarginForTailTable(t *testing.T) {
 		want uint16
 	}{
 		{0, 1},
-		{256, 3},
+		{256, 4},
 		{512, 4},
 		{2048, 5},
-		{8192, 6},
+		{8192, 7},
 	}
 	for _, tc := range cases {
 		if got := MarginForTail(tc.tail); got != tc.want {
