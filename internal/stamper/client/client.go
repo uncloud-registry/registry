@@ -87,8 +87,8 @@ var (
 // addr: no "id" field is sent.
 type Item struct{ Addr, ID swarm.Address }
 
-// Config configures a Client. Only BaseURL, Secret, RegistryID and BatchID are
-// required.
+// Config configures a Client. BaseURL, Secret, RegistryID, BatchID and Owner
+// are required.
 type Config struct {
 	BaseURL    string
 	Secret     []byte
@@ -270,6 +270,9 @@ func (c *Client) stampPage(ctx context.Context, items []Item) ([]swarm.Stamp, er
 		}
 		last = err
 		if attempt == maxAttempts {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, contextError(cerr)
+			}
 			break
 		}
 		c.logf("stamp page unavailable", "attempt", attempt)
@@ -330,6 +333,9 @@ func (c *Client) doPage(ctx context.Context, items []Item) ([]swarm.Stamp, error
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyMax+1))
 		drainRemainder(resp.Body)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, contextError(ctxErr)
+		}
 		return nil, classifyStatus(resp.StatusCode, data)
 	}
 	data, over, err := readBounded(resp.Body, maxResponseBytes)

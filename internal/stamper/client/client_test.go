@@ -747,6 +747,39 @@ func TestStampManyNonPositiveBackoff(t *testing.T) {
 	})
 }
 
+// A parent cancel that lands while the FINAL attempt's error body is read must
+// surface as a context error, not ErrUnavailable.
+func TestCancelDuringFinalErrorBody(t *testing.T) {
+	batchID := e32(24)
+	item := []Item{{Addr: swarm.NewAddress(bytes.Repeat([]byte{7}, 32))}}
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int64
+	rt := funcRoundTripper(func(r *http.Request) (*http.Response, error) {
+		n := atomic.AddInt64(&calls, 1)
+		var body io.ReadCloser = io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))
+		if n == maxAttempts {
+			body = &cancelOnRead{cancel: cancel, r: strings.NewReader(`{"error":"unavailable"}`)}
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: body, Request: r}, nil
+	})
+	c := mustClient(t, "http://127.0.0.1:1", batchID, Config{HTTPClient: &http.Client{Transport: rt}, Backoff: func(int) time.Duration { return 0 }})
+	_, err := c.StampMany(ctx, item)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("got %v want context.Canceled and not ErrUnavailable", err)
+	}
+	if got := atomic.LoadInt64(&calls); got != maxAttempts {
+		t.Fatalf("got %d attempts want %d", got, maxAttempts)
+	}
+}
+
+type cancelOnRead struct {
+	cancel func()
+	r      io.Reader
+}
+
+func (c *cancelOnRead) Read(p []byte) (int, error) { c.cancel(); return c.r.Read(p) }
+func (c *cancelOnRead) Close() error               { return nil }
+
 // ---------------------------------------------------------------------------
 // Test: a bounded error body is drained before Close so a normal error response
 // keeps the connection reusable. The Go 1.27 HTTP/1 transport also drains up to
