@@ -28,6 +28,11 @@ var (
 	// the call may return later than MaxWait by up to one connection
 	// busy_timeout plus one backoff.
 	ErrBusyTimeout = errors.New("stamper: write lock wait timed out")
+	// ErrSnapshotBehind is returned when a reservation would grow the
+	// unsnapshotted tail (rows with seq above the batch's snapshot_seq) past
+	// Options.MaxTail. The transaction rolls back, so no row is inserted; a
+	// snapshot must catch up first.
+	ErrSnapshotBehind = errors.New("stamper: unsnapshotted tail exceeds the bound")
 	// ErrRestoreRequired is returned when a batch has no rows and no floors but
 	// the sink already holds a snapshot head for it. The database lost the
 	// reservations the head names (a wiped DB, or a restore that failed before
@@ -87,6 +92,16 @@ type Options struct {
 	// wiped while its sink head survived could be reserved into again. Reserve
 	// does not use Keys; SnapshotBatch reads the sink directly.
 	Heads HeadReader
+	// MaxTail bounds the unsnapshotted tail, the rows a batch holds above its
+	// snapshot_seq. Zero (the default) is unlimited. When a Reserve would push
+	// the tail past MaxTail it fails with ErrSnapshotBehind, inserts nothing
+	// and leaves the batch's cached state reset (reloaded from the DB), so a
+	// snapshot has to catch up before more new rows can be reserved. A call
+	// that only reuses existing rows is never refused. The bound is what makes
+	// a restore margin's guarantee hold: the worst-case tail is MaxTail plus
+	// one request (MaxItemsPerRequest), and MarginForTail maps a tail to the
+	// margin that covers it.
+	MaxTail uint64
 }
 
 // headReader returns the guard's head reader, or nil when none is set.
@@ -143,6 +158,7 @@ type Service struct {
 	now       func() time.Time
 	idleEvict time.Duration
 	maxWait   time.Duration
+	maxTail   uint64
 	writeGate sync.Locker
 
 	mu     sync.Mutex
@@ -197,6 +213,7 @@ func NewService(db *sql.DB, opts Options) *Service {
 		now:       opts.Now,
 		idleEvict: opts.IdleEvict,
 		maxWait:   opts.MaxWait,
+		maxTail:   opts.MaxTail,
 		writeGate: opts.WriteGate,
 		keys:      opts.Keys,
 		states:    map[[32]byte]*batchState{},
@@ -334,6 +351,34 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 		res, fold, err := st.reserve(ctx, c, batch, items)
 		if err != nil {
 			return nil, err
+		}
+		// Tail bound: the unsnapshotted tail is the largest seq this call wrote
+		// minus the batch's snapshot_seq, read here in the same transaction so a
+		// concurrent snapshot that just committed is observed. A failure rolls
+		// the transaction back, so no row is inserted and the cached state is
+		// reset by the existing failure path. A pure-reuse call writes nothing
+		// and is never refused.
+		if s.maxTail > 0 {
+			var maxNew, snapSeq int64
+			anyNew := false
+			for i := range res {
+				if !res[i].Reused {
+					anyNew = true
+					if res[i].Seq > maxNew {
+						maxNew = res[i].Seq
+					}
+				}
+			}
+			if anyNew {
+				if err := c.QueryRowContext(ctx,
+					`select snapshot_seq from stamp_batches where batch_id = ?`, batchID[:]).Scan(&snapSeq); err != nil {
+					return nil, err
+				}
+				if maxNew > snapSeq && uint64(maxNew-snapSeq) > s.maxTail {
+					return nil, fmt.Errorf("%w: batch %x: tail %d exceeds max %d",
+						ErrSnapshotBehind, batchID, maxNew-snapSeq, s.maxTail)
+				}
+			}
 		}
 		out = res
 		return func() {

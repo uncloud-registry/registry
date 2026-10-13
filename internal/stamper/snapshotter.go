@@ -38,6 +38,13 @@ type SnapshotOptions struct {
 	// longer chain is refused with ErrCompact and left untouched.
 	CompactMaxEntries uint64
 	Now               func() time.Time
+	// OnError, when non-nil, is called by Run for each failure it records. A
+	// per-batch failure passes that batch's ID; a failure listing the batches
+	// passes the zero ID.
+	OnError func(batchID [32]byte, err error)
+	// CompactEvery, when > 0, makes Run call CompactBatch for every listed
+	// batch on every N-th tick. Zero disables compaction in the loop.
+	CompactEvery int
 }
 
 // SnapshotResult reports what one SnapshotBatch call wrote.
