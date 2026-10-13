@@ -1468,3 +1468,28 @@ func TestUploadGroupIncompleteIsAnError(t *testing.T) {
 		t.Fatalf("group stopped after %d of 3 puts but reported success", n)
 	}
 }
+
+// A Close-caused sticky recorded by a blocked Flush must not hide a genuine
+// group failure that finalizes afterwards.
+func TestWindowedPutterCloseReturnsGenuineFailureBehindCloseSticky(t *testing.T) {
+	w := NewWindowedPutter(&recordPutter{}, &fakeBatchStamper{}, 2, 1)
+	boom := errors.New("backend exploded")
+	grp := &uploadGroup{done: make(chan struct{}), stop: make(chan struct{}), cancel: func() {}, life: w.life}
+	w.mu.Lock()
+	w.inflight = grp
+	// A Flush blocked in await saw Close's cancellation first.
+	w.lifeCancel(errWindowClosed)
+	w.setStickyLocked(context.Cause(w.life), closeCaused(w.life, context.Cause(w.life)))
+	w.mu.Unlock()
+	if !w.closeErr {
+		t.Fatal("setup: sticky should be Close-caused")
+	}
+	grp.setErr(boom) // the group then finalizes with a genuine failure
+	close(grp.done)
+	if err := w.Close(); !errors.Is(err, boom) {
+		t.Fatalf("Close = %v, want the genuine failure", err)
+	}
+	if err := w.Put(context.Background(), testChunk(t, 1)); !errors.Is(err, boom) {
+		t.Fatalf("Put after Close = %v, want the genuine failure", err)
+	}
+}

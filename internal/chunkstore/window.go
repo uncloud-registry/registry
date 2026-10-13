@@ -238,7 +238,9 @@ func closeCaused(life context.Context, err error) bool {
 // setStickyLocked records the first failure and notes whether it was caused by
 // the putter being closed, which Close must not report as a failure.
 func (w *WindowedPutter) setStickyLocked(err error, byClose bool) {
-	if w.sticky == nil {
+	// First failure wins, except that a genuine one replaces a Close-caused
+	// cancellation, which must never hide it.
+	if w.sticky == nil || (w.closeErr && !byClose) {
 		w.sticky, w.closeErr = err, byClose
 	}
 }
