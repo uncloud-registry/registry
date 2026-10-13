@@ -87,6 +87,18 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	if opts.Every == 0 {
 		opts.Every = 8192
 	}
+	// With a tail bound, a snapshot must be due before Reserve starts refusing,
+	// or nothing would drain the tail until the interval elapsed. Due at half
+	// the bound leaves room for one in-flight request.
+	if mt := svc.maxTail; mt > 0 {
+		half := mt / 2
+		if half == 0 {
+			half = 1
+		}
+		if opts.Every > half {
+			opts.Every = half
+		}
+	}
 	if opts.Interval <= 0 {
 		opts.Interval = 10 * time.Minute
 	}
