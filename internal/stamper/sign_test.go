@@ -869,6 +869,22 @@ func TestStampManyConcurrentSameIDTimestampOrder(t *testing.T) {
 	bCh := make(chan result, 1)
 	go func() { bCh <- stamp() }()
 
+	// B-start barrier: SignerFor runs right before Reserve, so a second call
+	// proves B passed the ownership check and is about to contend for the batch.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ks.mu.Lock()
+		n := ks.signerForCalls
+		ks.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("B never reached SignerFor")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
 	// While A is paused on the fixed code it still holds the per-batch mutex,
 	// so B cannot finish; on the old code B proceeds and finishes.
 	select {
@@ -878,8 +894,15 @@ func TestStampManyConcurrentSameIDTimestampOrder(t *testing.T) {
 	}
 
 	close(resume)
-	ra := <-aCh
-	rb := <-bCh
+	var ra, rb result
+	for i := 0; i < 2; i++ {
+		select {
+		case ra = <-aCh:
+		case rb = <-bCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("A and B did not both finish within 10s after resume")
+		}
+	}
 	if ra.err != nil || rb.err != nil {
 		t.Fatalf("stamps: A err=%v B err=%v", ra.err, rb.err)
 	}

@@ -261,7 +261,7 @@ func (s *Service) StampMany(ctx context.Context, registryID int64, batchID [32]b
 ```
 
 `StampMany` = ownership check (batch's `registry_id == registryID`, else `ErrForbidden`) →
-`SignerFor` → `Reserve` → for each reservation, `ts := now`, `postage.ToSignDigest(addr, batchID, indexBytes,
+`SignerFor` → `reserveStamped` (Reserve plus timestamps allocated under the batch mutex) → for each reservation, `ts := now`, `postage.ToSignDigest(addr, batchID, indexBytes,
 ts)`, `signer.Sign`, assemble with `postage.NewStamp(...).MarshalBinary()`. A reused reservation
 gets a fresh timestamp. Signing failure after commit returns an error and leaves the slots burned
 (the client retries and gets the same indexes). The ordering is ownership, signer, `Reserve`, sign:

@@ -42,8 +42,10 @@ func indexBytes(bucket, index uint32) []byte {
 
 // nextTS returns the next strictly increasing nanosecond timestamp shared
 // across all batches. A clock that steps backwards across a process restart can
-// still yield a timestamp earlier than a previously issued one; that is
-// accepted, because timestamps only order stamps of the same chunk. A clock
+// still yield a timestamp earlier than a previously issued one. Known
+// limitation: Bee keeps the higher stamp per slot and rejects an equal or lower
+// replacement, so re-stamping a chunk after such a restart can fail until the
+// clock catches up (a persisted high-water mark would fix it). A clock
 // reading at or before the Unix epoch, or lastTS at the int64 maximum, has no
 // valid successor: then nextTS returns errTimestampRange and leaves lastTS
 // unchanged, never wrapping or going backwards.
