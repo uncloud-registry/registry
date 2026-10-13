@@ -61,6 +61,9 @@ type Options struct {
 	// callers (e.g. the HTTP wiring) can serialise this writer with other
 	// writers through one shared gate.
 	WriteGate sync.Locker
+	// Keys yields the signer used to sign stamps for a registry. A nil Keys
+	// makes StampMany fail with "no key source"; Reserve does not use it.
+	Keys KeySource
 }
 
 // slot is one in-memory reservation: bucket, within-bucket counter and the
@@ -102,6 +105,12 @@ type Service struct {
 	mu     sync.Mutex
 	states map[[32]byte]*batchState
 
+	// keys is the signer source for StampMany (never used by Reserve).
+	keys KeySource
+	// tsMu guards lastTS, the process-wide monotonic nanosecond timestamp.
+	tsMu   sync.Mutex
+	lastTS int64
+
 	// commitHook is TEST-ONLY: it runs immediately before COMMIT and, if it
 	// returns an error, forces the commit to fail (nothing is durable). A
 	// busy-classified error retries the whole closure. Production never sets it.
@@ -133,6 +142,7 @@ func NewService(db *sql.DB, opts Options) *Service {
 		idleEvict: opts.IdleEvict,
 		maxWait:   opts.MaxWait,
 		writeGate: opts.WriteGate,
+		keys:      opts.Keys,
 		states:    map[[32]byte]*batchState{},
 	}
 	if s.now == nil {
