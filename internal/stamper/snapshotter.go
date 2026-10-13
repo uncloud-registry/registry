@@ -40,8 +40,12 @@ type SnapshotResult struct {
 	SnapshotSeq uint64
 }
 
-// snapshotBatch is the in-memory, per-batch state of one Snapshotter. Its mutex
-// serialises snapshotting for that batch so two callers never fork the chain.
+// snapshotBatch is the in-memory, per-batch snapshot state held on the Service.
+// Its mutex serialises snapshotting for that batch so two callers on one Service
+// never fork the chain. Snapshotting assumes ONE writer process per batch (the
+// control plane is a single instance); a second process is detected by the
+// compare-and-swap, which protects the database but not the published head, so
+// a lost swap re-publishes the database's ref (best effort).
 type snapshotBatch struct {
 	mu           sync.Mutex
 	touched      bool
@@ -55,8 +59,8 @@ type Snapshotter struct {
 	sink SegmentSink
 	opts SnapshotOptions
 
-	mu      sync.Mutex
-	batches map[[32]byte]*snapshotBatch
+	// Per-batch state lives on the Service so every Snapshotter on one Service
+	// shares one lock per batch (see Service.snapshotBatchFor).
 }
 
 // NewSnapshotter builds a Snapshotter, filling in the option defaults.
@@ -73,20 +77,15 @@ func NewSnapshotter(svc *Service, sink SegmentSink, opts SnapshotOptions) *Snaps
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Snapshotter{svc: svc, sink: sink, opts: opts, batches: map[[32]byte]*snapshotBatch{}}
+	return &Snapshotter{svc: svc, sink: sink, opts: opts}
 }
 
-// acquire returns the per-batch state with its mutex held. The lock is taken
-// while s.mu is held so two callers meet the same snapshotBatch.
+// acquire returns the per-batch state with its mutex held. The map lock is
+// released BEFORE waiting on the batch lock, so a long sink call for one batch
+// never delays callers of other batches.
 func (s *Snapshotter) acquire(batchID [32]byte) *snapshotBatch {
-	s.mu.Lock()
-	sb := s.batches[batchID]
-	if sb == nil {
-		sb = &snapshotBatch{}
-		s.batches[batchID] = sb
-	}
+	sb := s.svc.snapshotBatchFor(batchID)
 	sb.mu.Lock()
-	s.mu.Unlock()
 	return sb
 }
 
@@ -177,6 +176,9 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		if curRef != nil {
 			oldRefArg = curRef[:]
 		}
+		if g := s.svc.writeGate; g != nil {
+			g.Lock()
+		}
 		updateErr := s.svc.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
 			res, err := c.ExecContext(ctx,
 				`update stamp_batches set snapshot_seq = ?, snapshot_ref = ? where batch_id = ? and snapshot_seq = ? and snapshot_ref is ?`,
@@ -193,7 +195,13 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 			}
 			return nil, nil
 		})
+		if g := s.svc.writeGate; g != nil {
+			g.Unlock()
+		}
 		if updateErr != nil {
+			if errors.Is(updateErr, ErrSnapshotConflict) {
+				updateErr = s.repairHead(ctx, batchID, updateErr)
+			}
 			return result, updateErr
 		}
 
@@ -211,15 +219,31 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 	return result, nil
 }
 
+// repairHead runs after a lost compare-and-swap: this call already published its
+// segment, so the head may now disagree with the database. The database is the
+// authority; re-publish its ref so the head matches it. Best effort: a failure
+// is joined to the conflict and the next run's conflict path retries.
+func (s *Snapshotter) repairHead(ctx context.Context, batchID [32]byte, conflict error) error {
+	_, _, ref, err := s.loadBatch(ctx, batchID)
+	if err != nil || ref == nil {
+		return errors.Join(conflict, err)
+	}
+	if perr := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(ref[:])); perr != nil {
+		return errors.Join(conflict, fmt.Errorf("stamper: snapshot: repair head: %w", perr))
+	}
+	return conflict
+}
+
 // loadBatch reads the batch parameters and the snapshot cursor. A missing row
 // wraps ErrBatchUnknown; a violated snapshot_ref/snapshot_seq invariant wraps
 // ErrSnapshotState.
 func (s *Snapshotter) loadBatch(ctx context.Context, batchID [32]byte) (Batch, uint64, *[32]byte, error) {
 	var depth, bucketDepth, immutable, snapSeq int64
 	var ref []byte
+	var refType string
 	err := s.svc.db.QueryRowContext(ctx,
-		`select depth, bucket_depth, immutable, snapshot_seq, snapshot_ref from stamp_batches where batch_id = ?`,
-		batchID[:]).Scan(&depth, &bucketDepth, &immutable, &snapSeq, &ref)
+		`select depth, bucket_depth, immutable, snapshot_seq, snapshot_ref, typeof(snapshot_ref) from stamp_batches where batch_id = ?`,
+		batchID[:]).Scan(&depth, &bucketDepth, &immutable, &snapSeq, &ref, &refType)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Batch{}, 0, nil, fmt.Errorf("stamper: snapshot: %w", ErrBatchUnknown)
 	}
@@ -232,7 +256,11 @@ func (s *Snapshotter) loadBatch(ctx context.Context, batchID [32]byte) (Batch, u
 	if snapSeq < 0 {
 		return Batch{}, 0, nil, fmt.Errorf("stamper: snapshot: negative snapshot_seq %d: %w", snapSeq, ErrSnapshotState)
 	}
-	refNull := len(ref) == 0
+	// A zero-length blob scans as nil, so NULL is told apart by SQLite's typeof.
+	refNull := refType == "null"
+	if !refNull && refType != "blob" {
+		return Batch{}, 0, nil, fmt.Errorf("stamper: snapshot: snapshot_ref has type %s: %w", refType, ErrSnapshotState)
+	}
 	if refNull != (snapSeq == 0) {
 		return Batch{}, 0, nil, fmt.Errorf("stamper: snapshot: snapshot_ref null=%v with snapshot_seq=%d: %w", refNull, snapSeq, ErrSnapshotState)
 	}

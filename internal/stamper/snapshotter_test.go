@@ -702,10 +702,12 @@ func TestSnapshotterConcurrentReserveAndSnapshot(t *testing.T) {
 
 	const total = 400
 	var reserved int32
+	reserveDone := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(reserveDone)
 		for i := 1; i <= total; i++ {
 			// Distinct bucket per item keeps indexes valid at depth 20 (16 slots).
 			a := addr(uint16(i%60000), uint16(i))
@@ -723,6 +725,11 @@ func TestSnapshotterConcurrentReserveAndSnapshot(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for atomic.LoadInt32(&reserved) < total {
+			select {
+			case <-reserveDone:
+				return
+			default:
+			}
 			if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
 				t.Errorf("snapshot loop: %v", err)
 				return
@@ -760,4 +767,164 @@ func TestSnapshotterConcurrentReserveAndSnapshot(t *testing.T) {
 	if seq != total {
 		t.Fatalf("snapshot_seq = %d, want %d", seq, total)
 	}
+}
+
+// Review fixes: two Snapshotters on one Service share one per-batch lock, the
+// head is repaired after a lost compare-and-swap, the update takes the write
+// gate, and a zero-length ref is not mistaken for NULL.
+
+func TestSnapshottersOnOneServiceDoNotFork(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(1001)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 40)
+	svc := NewService(db, Options{})
+	sink := &MemorySink{}
+	a := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, MaxSegmentEntries: 3, Now: time.Now})
+	b := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, MaxSegmentEntries: 3, Now: time.Now})
+	var wg sync.WaitGroup
+	for _, sn := range []*Snapshotter{a, b, a, b} {
+		wg.Add(1)
+		go func(sn *Snapshotter) {
+			defer wg.Done()
+			if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+				t.Errorf("snapshot: %v", err)
+			}
+		}(sn)
+	}
+	wg.Wait()
+	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+}
+
+func TestSnapshotterLostCASRepairsHead(t *testing.T) {
+	ctx := context.Background()
+	db, dsn := newIssuerTestDBAt(t)
+	batchID := i32(1002)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+	sink := &MemorySink{}
+	a := NewSnapshotter(NewService(db, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+	// A second process: its own Service (and so its own lock) on the same file.
+	db2 := openRawDB(t, dsn)
+	b := NewSnapshotter(NewService(db2, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+	armed := true
+	sink.BeforePublish = func(ctx context.Context) error {
+		if !armed {
+			return nil
+		}
+		armed = false
+		// The other writer sees more rows, snapshots and wins the CAS first.
+		insertItemRow(t, db, batchID, 3, i32(3), addr(0, 3), 0, 2)
+		_, err := b.SnapshotBatch(ctx, batchID, true)
+		return err
+	}
+	if _, err := a.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatalf("A: %v, want ErrSnapshotConflict", err)
+	}
+	seq, ref := snapState(t, db, batchID)
+	head, _, _ := sink.ReadHead(ctx, batchID)
+	if seq != 3 || !head.Equal(swarm.NewAddress(ref)) {
+		t.Fatalf("head %x does not match the database ref %x (seq %d)", head.Bytes(), ref, seq)
+	}
+	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+}
+
+func TestSnapshotterUpdateTakesWriteGate(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(1003)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+	var gate sync.Mutex
+	svc := NewService(db, Options{WriteGate: &gate})
+	sink := &countingSink{MemorySink: &MemorySink{}}
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+
+	gate.Lock()
+	done := make(chan error, 1)
+	go func() { _, err := sn.SnapshotBatch(ctx, batchID, true); done <- err }()
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt32(&sink.publishes) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("snapshotter did not reach the publish while the gate was held")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if seq, _ := snapState(t, db, batchID); seq != 0 {
+		t.Fatalf("database advanced to %d while the write gate was held", seq)
+	}
+	gate.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("snapshot did not finish after the gate was released")
+	}
+	if seq, _ := snapState(t, db, batchID); seq != 2 {
+		t.Fatalf("seq = %d, want 2", seq)
+	}
+}
+
+func TestSnapshotterZeroLengthRefIsNotNull(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(1004)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+	if _, err := db.Exec(`update stamp_batches set snapshot_ref = x'' where batch_id = ?`, batchID[:]); err != nil {
+		t.Fatalf("raw setup: %v", err)
+	}
+	sink := &countingSink{MemorySink: &MemorySink{}}
+	sn := NewSnapshotter(NewService(db, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrSnapshotState) {
+		t.Fatalf("got %v, want ErrSnapshotState", err)
+	}
+	if sink.puts != 0 || sink.publishes != 0 {
+		t.Fatalf("state error wrote: puts=%d publishes=%d", sink.puts, sink.publishes)
+	}
+}
+
+// A second caller for a slow batch must not block callers of other batches.
+func TestSnapshotterSlowBatchDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	slow, other := i32(1005), i32(1006)
+	for _, b := range [][32]byte{slow, other} {
+		insertBatchRow(t, db, b, 20, nil)
+		seedItems(t, db, b, 2)
+	}
+	sink := &MemorySink{}
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	sink.BeforePut = func(ctx context.Context) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	sn := NewSnapshotter(NewService(db, Options{}), sink, SnapshotOptions{Every: 1, Now: time.Now})
+	go func() { _, _ = sn.SnapshotBatch(ctx, slow, true) }()
+	<-entered
+	go func() { _, _ = sn.SnapshotBatch(ctx, slow, true) }() // second caller queues on the slow batch
+	time.Sleep(100 * time.Millisecond)
+	sink2 := make(chan error, 1)
+	go func() { _, err := sn.SnapshotBatch(ctx, other, true); sink2 <- err }()
+	select {
+	case <-entered:
+		// the other batch reached its sink call while the slow batch is held
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("a queued caller for one batch blocked another batch")
+	}
+	close(release)
+	<-sink2
 }

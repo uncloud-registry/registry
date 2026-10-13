@@ -105,6 +105,11 @@ type Service struct {
 	mu     sync.Mutex
 	states map[[32]byte]*batchState
 
+	// snapMu guards snapBatches, the per-batch snapshot locks shared by every
+	// Snapshotter built on this Service.
+	snapMu      sync.Mutex
+	snapBatches map[[32]byte]*snapshotBatch
+
 	// keys is the signer source for StampMany (never used by Reserve).
 	keys KeySource
 	// tsMu guards lastTS, the process-wide monotonic nanosecond timestamp.
@@ -160,6 +165,23 @@ func NewService(db *sql.DB, opts Options) *Service {
 		s.maxWait = 30 * time.Second
 	}
 	return s
+}
+
+// snapshotBatchFor returns the per-batch snapshot state, creating it on first
+// use. Entries are never removed, so callers may wait on its mutex without
+// holding snapMu.
+func (s *Service) snapshotBatchFor(batchID [32]byte) *snapshotBatch {
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if s.snapBatches == nil {
+		s.snapBatches = map[[32]byte]*snapshotBatch{}
+	}
+	sb := s.snapBatches[batchID]
+	if sb == nil {
+		sb = &snapshotBatch{}
+		s.snapBatches[batchID] = sb
+	}
+	return sb
 }
 
 // toBucket returns the collision bucket for addr, matching Bee's stampissuer.
