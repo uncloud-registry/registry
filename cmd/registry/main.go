@@ -189,8 +189,8 @@ func buildBeeHandler() (http.Handler, error) {
 	// The connection is loaded BEFORE the storage backend so the chunk-mode
 	// write path can reuse the SAME origin, credential and bounded client the
 	// feed committer/binder use. A missing or malformed control-plane
-	// configuration is reported only AFTER the backend has validated its own
-	// data-free configuration, preserving the gateway-list error precedence.
+	// configuration is reported later (see cpErr below), preserving the
+	// original error precedence.
 	cpURL, internalSecret, cpHTTPClient, cpErr := loadControlPlaneClientConfig()
 	// Storage backend selection: the chunk-gateway backend when
 	// CHUNKSTORE_GATEWAYS is set, otherwise the legacy Bee node HTTP adapters
@@ -205,9 +205,6 @@ func buildBeeHandler() (http.Handler, error) {
 	} else {
 		backend = newBeeBackend(beeURL, depClient)
 	}
-	if cpErr != nil {
-		return nil, cpErr
-	}
 	docs := backend.docs
 	objects := backend.objects
 	feeds := backend.feeds
@@ -215,6 +212,13 @@ func buildBeeHandler() (http.Handler, error) {
 	authenticator, err := buildAuthenticator()
 	if err != nil {
 		return nil, err
+	}
+	// Control-plane configuration errors surface HERE, exactly where the Bee
+	// wiring always reported them (after the backend and the authenticator),
+	// so the error precedence for a doubly-misconfigured Bee deployment is
+	// unchanged.
+	if cpErr != nil {
+		return nil, cpErr
 	}
 
 	// The controlplane resolution mode needs the same control-plane origin,
