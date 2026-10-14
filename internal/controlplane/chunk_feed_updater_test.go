@@ -692,3 +692,33 @@ func TestChunkFeedUpdaterRegularRefusesPendingWhenRecordedRefIsOnlyAtALaterIndex
 		t.Fatalf("record = %q, want still pending", state)
 	}
 }
+
+// Index 0 holds a DIFFERENT reference than the recorded create (a foreign or
+// earlier writer): the pending record must not be promoted and nothing may be
+// written over it.
+func TestChunkFeedUpdaterRegularRefusesPendingWhenIndexZeroIsForeign(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	upd := w.updater(mem, &docstore.FeedReader{Store: mem})
+
+	foreign := randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, foreign, w.batch, true); err != nil {
+		t.Fatal(err)
+	}
+	// The record claims a different create than what index 0 holds.
+	if _, err := w.store.DB.ExecContext(ctx, `update feed_created set state = 'pending', reference = ? where registry_id = ? and topic = ?`, randHexN(t, 32), w.registry.ID, w.topic); err != nil {
+		t.Fatal(err)
+	}
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, false); err == nil {
+		t.Fatal("update over a pending record whose create is not at index 0 must be refused")
+	}
+	state, _, _, _ := w.store.FeedCreated(ctx, w.registry.ID, w.topic)
+	if state != FeedCreatePending {
+		t.Fatalf("record = %q, want still pending", state)
+	}
+	latest, err := (&docstore.FeedReader{Store: mem}).LatestHex(ctx, w.owner, w.topic)
+	if err != nil || latest.Index != 0 || latest.Ref.String() != foreign {
+		t.Fatalf("head = %+v (%v), want the untouched index 0", latest, err)
+	}
+}
