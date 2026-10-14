@@ -94,15 +94,18 @@ func TestPaginatePageSize(t *testing.T) {
 		for i := range entries {
 			entries[i] = pad(i)
 		}
-		page, link, err := paginate(entries, "100000", true, "", "/v2/_catalog")
-		if err != nil {
-			t.Fatalf("paginate: %v", err)
-		}
-		if len(page) != maxPageSize {
-			t.Fatalf("len(page) = %d, want %d", len(page), maxPageSize)
-		}
-		if link == "" {
-			t.Fatal("expected a next link after a capped page")
+		for _, raw := range []string{"100000", "9223372036854775808", strings.Repeat("9", 1000)} {
+			page, link, err := paginate(entries, raw, true, "", "/v2/_catalog")
+			if err != nil {
+				t.Errorf("n=%q: paginate: %v", raw, err)
+				continue
+			}
+			if len(page) != maxPageSize {
+				t.Errorf("n=%q: len(page) = %d, want %d", raw, len(page), maxPageSize)
+			}
+			if link == "" {
+				t.Errorf("n=%q: expected a next link after a capped page", raw)
+			}
 		}
 	})
 }

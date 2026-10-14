@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -64,15 +65,42 @@ func parsePageSize(raw string, present bool) (int, error) {
 	if raw == "" {
 		return 0, fmt.Errorf("invalid page size %q", raw)
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
+
+	digits := raw
+	negative := false
+	switch raw[0] {
+	case '+':
+		digits = raw[1:]
+	case '-':
+		negative = true
+		digits = raw[1:]
+	}
+	if digits == "" {
 		return 0, fmt.Errorf("invalid page size %q", raw)
 	}
-	if n < 0 {
-		return 0, fmt.Errorf("page size must not be negative: %d", n)
+
+	// Parse only up to maxPageSize while still validating every remaining
+	// digit. This caps arbitrarily large positive integers without overflowing
+	// native int, but never lets a malformed suffix hide behind the cap.
+	n := 0
+	capped := false
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("invalid page size %q", raw)
+		}
+		if capped {
+			continue
+		}
+		digit := int(digits[i] - '0')
+		if n > (maxPageSize-digit)/10 {
+			n = maxPageSize
+			capped = true
+			continue
+		}
+		n = n*10 + digit
 	}
-	if n > maxPageSize {
-		n = maxPageSize
+	if negative && n != 0 {
+		return 0, errors.New("page size must not be negative")
 	}
 	return n, nil
 }
