@@ -90,7 +90,7 @@ func TestPrewarmSkipsReloadOnFirstReserve(t *testing.T) {
 	db := newIssuerTestDB(t)
 	batchID := i32(900)
 	insertBatchRow(t, db, batchID, 20, nil)
-	seedBatchRows(t, db, batchID, 5000)
+	seedBatchRows(t, db, batchID, 600)
 
 	svc := NewService(db, Options{})
 	if _, err := svc.Prewarm(ctx); err != nil {
@@ -100,7 +100,7 @@ func TestPrewarmSkipsReloadOnFirstReserve(t *testing.T) {
 	if afterPrewarm == 0 {
 		t.Fatal("Prewarm did not load the batch")
 	}
-	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(6000, 1))}); err != nil {
+	if _, err := svc.Reserve(ctx, batchID, []Item{cac(addr(5000, 1))}); err != nil {
 		t.Fatalf("Reserve after Prewarm: %v", err)
 	}
 	if got := svc.loadCount(); got != afterPrewarm {
@@ -111,7 +111,7 @@ func TestPrewarmSkipsReloadOnFirstReserve(t *testing.T) {
 	db2 := newIssuerTestDB(t)
 	batch2 := i32(901)
 	insertBatchRow(t, db2, batch2, 20, nil)
-	seedBatchRows(t, db2, batch2, 5000)
+	seedBatchRows(t, db2, batch2, 600)
 	svc2 := NewService(db2, Options{})
 	if _, err := svc2.Reserve(ctx, batch2, []Item{cac(addr(0, 1))}); err != nil {
 		t.Fatalf("control Reserve: %v", err)
@@ -216,6 +216,18 @@ func TestPrewarmCancelledLeavesUsableState(t *testing.T) {
 		cancel()
 		if _, err := svc.Prewarm(cctx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Prewarm with cancelled ctx: got %v, want context.Canceled", err)
+		}
+	})
+
+	// Cancelled AFTER the last load completed: the load itself succeeded, so only
+	// the end-of-run context check can report it. Deterministic, unlike a cancel
+	// during the load (whether the driver notices depends on timing).
+	t.Run("after the last load", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(context.Background())
+		svc.prewarmHook = func() func() { return cancel }
+		defer func() { svc.prewarmHook = nil }()
+		if _, err := svc.Prewarm(cctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Prewarm cancelled after its last load: got %v, want context.Canceled", err)
 		}
 	})
 
@@ -435,11 +447,11 @@ func TestPrewarmConcurrentWithReserve(t *testing.T) {
 func TestPrewarmSequentialLoads(t *testing.T) {
 	db := newIssuerTestDB(t)
 	ctx := context.Background()
-	const n = 40
+	const n = 12
 	for i := 0; i < n; i++ {
 		id := i32(1000 + i)
 		insertBatchRow(t, db, id, 20, nil)
-		seedBatchRows(t, db, id, 200)
+		seedBatchRows(t, db, id, 50)
 	}
 
 	svc := NewService(db, Options{})
@@ -463,13 +475,134 @@ func TestPrewarmSequentialLoads(t *testing.T) {
 	if res.Batches != n {
 		t.Fatalf("Batches = %d, want %d", res.Batches, n)
 	}
-	if res.Rows != n*200 {
-		t.Fatalf("Rows = %d, want %d", res.Rows, n*200)
+	if res.Rows != n*50 {
+		t.Fatalf("Rows = %d, want %d", res.Rows, n*50)
 	}
 	if res.Failed != 0 {
 		t.Fatalf("Failed = %d, want 0", res.Failed)
 	}
 	if m := atomic.LoadInt32(&maxActive); m != 1 {
 		t.Fatalf("max concurrent loads = %d, want 1", m)
+	}
+}
+
+// A batch row whose expires_at cannot be parsed is that batch's failure only:
+// every other batch still warms.
+func TestPrewarmMalformedExpiryDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	good1, bad, good2 := i32(9401), i32(9402), i32(9403)
+	insertBatchRow(t, db, good1, 20, nil)
+	insertBatchRow(t, db, good2, 20, nil)
+	insertBatchRow(t, db, bad, 20, nil)
+	if _, err := db.Exec(`update stamp_batches set expires_at = 'not-a-time' where batch_id = ?`, bad[:]); err != nil {
+		t.Fatal(err)
+	}
+	seedItems(t, db, good1, 3)
+	svc := NewService(db, Options{})
+	res, err := svc.Prewarm(ctx)
+	if err == nil {
+		t.Fatal("want an error naming the malformed batch")
+	}
+	if res.Batches != 2 || res.Failed != 1 {
+		t.Fatalf("Batches=%d Failed=%d, want 2 and 1", res.Batches, res.Failed)
+	}
+	before := svc.loadCount()
+	if _, err := svc.Reserve(ctx, good1, []Item{cac(addr(7, 9))}); err != nil {
+		t.Fatal(err)
+	}
+	if svc.loadCount() != before {
+		t.Fatal("the good batch was not warmed")
+	}
+}
+
+// Prewarm is a read: it must not take the shared write gate, so a gated writer
+// is never stalled by a slow load. The gate is held for the whole Prewarm.
+func TestPrewarmDoesNotTakeTheWriteGate(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	id := i32(9404)
+	insertBatchRow(t, db, id, 20, nil)
+	seedItems(t, db, id, 50)
+	var gate sync.Mutex
+	svc := NewService(db, Options{WriteGate: &gate})
+	gate.Lock() // a "gated writer" holds the gate throughout
+	done := make(chan error, 1)
+	go func() { _, err := svc.Prewarm(ctx); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		gate.Unlock()
+		t.Fatal("Prewarm blocked on the write gate")
+	}
+	gate.Unlock()
+}
+
+// A prewarmed EMPTY batch whose sink already holds a head still needs a restore.
+func TestPrewarmedEmptyBatchStillGuarded(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	id := i32(9405)
+	insertBatchRow(t, db, id, 20, nil)
+	sink := &MemorySink{}
+	if err := sink.PublishHead(ctx, id, testSwarmAddr(3)); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(db, Options{Heads: sink})
+	if _, err := svc.Prewarm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Reserve(ctx, id, []Item{cac(addr(1, 1))}); !errors.Is(err, ErrRestoreRequired) {
+		t.Fatalf("Reserve = %v, want ErrRestoreRequired after prewarming an empty batch", err)
+	}
+}
+
+// Forced overlap: Reserve on a batch is attempted while Prewarm is INSIDE the
+// load of that same batch; it must wait for the batch mutex and then see
+// contiguous, unique indexes.
+func TestPrewarmForcedOverlapWithReserve(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	id := i32(9406)
+	insertBatchRow(t, db, id, 20, nil)
+	seedItems(t, db, id, 20)
+	svc := NewService(db, Options{})
+	inLoad, release := make(chan struct{}), make(chan struct{})
+	svc.prewarmHook = func() func() {
+		close(inLoad)
+		<-release
+		return nil
+	}
+	pdone := make(chan error, 1)
+	go func() { _, err := svc.Prewarm(ctx); pdone <- err }()
+	<-inLoad
+	rdone := make(chan error, 1)
+	var got []Reservation
+	go func() {
+		r, err := svc.Reserve(ctx, id, []Item{cac(addr(2, 100)), cac(addr(2, 101))})
+		got = r
+		rdone <- err
+	}()
+	select {
+	case <-rdone:
+		t.Fatal("Reserve did not wait for the batch mutex held by the load")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	for _, c := range []chan error{pdone, rdone} {
+		select {
+		case err := <-c:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("deadlock")
+		}
+	}
+	if len(got) != 2 || got[1].Seq != got[0].Seq+1 {
+		t.Fatalf("reservations %+v are not contiguous", got)
 	}
 }

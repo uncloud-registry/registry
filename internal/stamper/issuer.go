@@ -288,7 +288,7 @@ func (s *Service) Prewarm(ctx context.Context) (PrewarmResult, error) {
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
-	batches, err := s.listWarmBatches(ctx, s.now())
+	batches, bad, err := s.listWarmBatches(ctx, s.now())
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return res, cerr
@@ -296,7 +296,10 @@ func (s *Service) Prewarm(ctx context.Context) (PrewarmResult, error) {
 		return res, err
 	}
 
-	var errs []error
+	// Rows that cannot even be listed (bad id, unparsable expiry) are failures of
+	// that batch, not of the whole call: the rest still warm.
+	errs := append([]error(nil), bad...)
+	res.Failed += len(bad)
 	for _, b := range batches {
 		if err := ctx.Err(); err != nil {
 			res.Duration = time.Since(start)
@@ -316,29 +319,38 @@ func (s *Service) Prewarm(ctx context.Context) (PrewarmResult, error) {
 		res.Rows += rows
 	}
 	res.Duration = time.Since(start)
+	// A cancellation that arrived while the last load ran is still reported: the
+	// driver may finish a short query after its context is cancelled, so the
+	// load itself cannot be relied on to surface it. The cached state is valid
+	// either way (it is assigned only after a complete load).
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	return res, errors.Join(errs...)
 }
 
 // listWarmBatches returns every batch that is not expired as of now, ordered by
 // batch id for determinism. An unparsable expires_at is a hard error, like
 // readBatch treats it.
-func (s *Service) listWarmBatches(ctx context.Context, now time.Time) ([]Batch, error) {
+func (s *Service) listWarmBatches(ctx context.Context, now time.Time) ([]Batch, []error, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`select batch_id, depth, bucket_depth, expires_at from stamp_batches order by batch_id`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []Batch
+	var bad []error
 	for rows.Next() {
 		var raw []byte
 		var depth, bucketDepth int
 		var expires sql.NullString
 		if err := rows.Scan(&raw, &depth, &bucketDepth, &expires); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(raw) != 32 {
-			return nil, fmt.Errorf("stamper: prewarm: stored batch_id has length %d, want 32", len(raw))
+			bad = append(bad, fmt.Errorf("stamper: prewarm: stored batch_id has length %d, want 32", len(raw)))
+			continue
 		}
 		var id [32]byte
 		copy(id[:], raw)
@@ -346,7 +358,8 @@ func (s *Service) listWarmBatches(ctx context.Context, now time.Time) ([]Batch, 
 		if expires.Valid {
 			exp, perr := time.Parse(time.RFC3339, expires.String)
 			if perr != nil {
-				return nil, fmt.Errorf("stamper: prewarm: batch %x: unparsable expires_at %q: %w", id, expires.String, perr)
+				bad = append(bad, fmt.Errorf("stamper: prewarm: batch %x: unparsable expires_at %q: %w", id, expires.String, perr))
+				continue
 			}
 			if !exp.After(now) {
 				continue // expired: skip, do not warm
@@ -356,9 +369,9 @@ func (s *Service) listWarmBatches(ctx context.Context, now time.Time) ([]Batch, 
 		out = append(out, b)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+	return out, bad, nil
 }
 
 // prewarmOne loads one batch's state and returns its cached row count. The
