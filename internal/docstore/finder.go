@@ -44,8 +44,11 @@ const maxGallopLevel = 62
 //
 // The feed is a gap-free sequence written by a single writer, so the latest
 // update is the last index of the contiguous prefix: 0..k present, k+1 absent.
-// Updates written after a gap are deliberately ignored, exactly like Bee's
-// synchronous sequence.NewFinder.
+// A gap is outside the contract (a single writer never skips an index). The
+// lookup then stops at a missing index that its probes land on, but it does not
+// scan linearly, so a gap that the exponential probes jump over (for example
+// 5 missing while 7 is present) can yield a later index than Bee's synchronous
+// sequence.NewFinder would. Callers must treat a gap as corruption.
 type feedFinder struct {
 	getter storage.Getter
 	feed   *feeds.Feed
