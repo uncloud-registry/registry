@@ -83,6 +83,32 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	if comps.chunk.signer.Feeds != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
 		t.Fatal("the signer must use the raw ChunkRegistryFeedUpdater, not the bootstrap wrapper")
 	}
+	// Exactly one RepoIndexWriter is built, installed on the signer, and its
+	// index feed is created on first use through the bootstrap wrapper around
+	// the SAME raw updater the signer uses.
+	if comps.chunk.repoIndex == nil {
+		t.Fatal("chunk mode must build one RepoIndexWriter")
+	}
+	ri, ok := comps.chunk.signer.RepoIndex.(*controlplane.RepoIndexWriter)
+	if !ok {
+		t.Fatalf("signer.RepoIndex = %T, want *controlplane.RepoIndexWriter", comps.chunk.signer.RepoIndex)
+	}
+	if ri != comps.chunk.repoIndex {
+		t.Fatal("the signer must use the one RepoIndexWriter built for the chunk backend")
+	}
+	if ri.Documents != comps.chunk.publisher.Documents {
+		t.Fatal("the repo index must write through the Publisher's registry-scoped object store")
+	}
+	if ri.Resolve != controlplane.FeedResolver(comps.chunk.updater.Reader) {
+		t.Fatal("the repo index must resolve through the signer's shared FeedReader")
+	}
+	riBoot, ok := ri.Feeds.(*controlplane.BootstrapFeedUpdater)
+	if !ok {
+		t.Fatalf("repo index Feeds = %T, want *controlplane.BootstrapFeedUpdater", ri.Feeds)
+	}
+	if riBoot.Inner != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
+		t.Fatal("the repo index's bootstrap wrapper must wrap the same raw updater the signer uses")
+	}
 	// The bootstrap wrapper must wrap the SAME updater the signer uses: the
 	// per-feed mutex lives on that instance.
 	boot := comps.chunk.publisher.Feeds.(*controlplane.BootstrapFeedUpdater)

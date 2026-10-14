@@ -56,7 +56,20 @@ var (
 	// malformed at the time it was prepared; only external mutable state
 	// changed after preparation).
 	errFeedSignerStampPolicyStale = errors.New("feed commit stamp policy authority changed since preparation")
+	// errFeedSignerRepoLimit: 409 (the registry's repo index is at capacity).
+	// A definite pre-update failure: it is NEITHER retryable NOR a repository
+	// generation conflict, and it never carries a repo name or a raw index
+	// error. It maps to the same coarse 4xx the data plane treats as a
+	// permanent (never-rebuilt) conflict.
+	errFeedSignerRepoLimit = errors.New("registry repository index is at capacity")
 )
+
+// RepoIndexRegistrar registers a repository in its registry's v1:repos index.
+// It is satisfied by *RepoIndexWriter. A nil FeedSigner.RepoIndex disables
+// registration entirely (Bee mode).
+type RepoIndexRegistrar interface {
+	EnsureRepo(ctx context.Context, reg Registry, repo, stamp string) error
+}
 
 // FeedSigner cleanly separates the two feed-signing sides: the data plane
 // (which holds no feed key) submits a bounded request; the control plane (the
@@ -91,6 +104,12 @@ type FeedSigner struct {
 	// In Bee mode a swarm.BeeObjectStore; Commit fails closed when absent
 	// (startup wiring must always provide it).
 	Bytes swarm.BoundedBytesReader
+	// RepoIndex registers a repository in its registry's v1:repos index on the
+	// generation-zero create path, immediately before the first state-feed
+	// write. Nil disables registration (Bee mode) and leaves behaviour
+	// byte-for-byte unchanged. Registration is idempotent, so a retry after a
+	// crash between the index write and the state write is safe.
+	RepoIndex RepoIndexRegistrar
 }
 
 // Commit is the constrained feed-commit boundary. It validates the bounded
@@ -942,6 +961,9 @@ func (s *FeedSigner) signCommitLegacy(ctx context.Context, req publish.FeedCommi
 	// a network update happens. The request's BatchID — already proven to equal
 	// the stamp-policy-selected batch — is the exact postage batch propagated
 	// into the updater.
+	if rerr := s.registerRepoInIndex(ctx, reg, targetRepo, req.BatchID, create); rerr != nil {
+		return result, false, false, rerr
+	}
 	if err := s.Feeds.UpdateRegistryFeed(ctx, reg, req.Topic, req.Reference, req.BatchID, create); err != nil {
 		if errors.Is(err, swarm.ErrFeedAlreadyExists) {
 			// A create-only update observed an EXISTING feed: a racing creator
@@ -1179,6 +1201,9 @@ func (s *FeedSigner) finishBoundCommit(ctx context.Context, req publish.FeedComm
 	// point a network update happens. The request's BatchID — already proven
 	// to equal the stamp-policy-selected batch — is the exact postage batch
 	// propagated into the updater.
+	if rerr := s.registerRepoInIndex(ctx, prep.reg, prep.targetRepo, req.BatchID, create); rerr != nil {
+		return result, false, false, rerr
+	}
 	if err := s.Feeds.UpdateRegistryFeed(ctx, prep.reg, req.Topic, req.Reference, req.BatchID, create); err != nil {
 		if errors.Is(err, swarm.ErrFeedAlreadyExists) {
 			// A create-only update observed an EXISTING feed: a racing creator
@@ -1193,6 +1218,41 @@ func (s *FeedSigner) finishBoundCommit(ctx context.Context, req publish.FeedComm
 		return result, false, true, fmt.Errorf("%w: feed update: %v", errFeedSignerBackend, err)
 	}
 	return result, false, false, nil
+}
+
+// registerRepoInIndex registers repo in the registry's v1:repos index
+// immediately before the generation-zero state-feed write. It is a no-op
+// unless this is a CREATE (create==true) and a RepoIndex is configured (Bee
+// mode leaves it nil). ErrRepoLimit is a definite, non-retryable,
+// client-visible failure; any other failure (including a stale index head or a
+// cancelled work context) is the retryable backend class. In BOTH cases no
+// state-feed write has happened yet, so the caller reports a definite
+// pre-update failure that releases the claim for a later retry.
+//
+// The returned error is data-free: only the fixed classification sentinels are
+// kept; the underlying repo-index error text (which may embed refs or URLs) is
+// never wrapped.
+func (s *FeedSigner) registerRepoInIndex(ctx context.Context, reg Registry, repo, batchID string, create bool) error {
+	if !create || isNilDependency(s.RepoIndex) {
+		return nil
+	}
+	err := s.RepoIndex.EnsureRepo(ctx, reg, repo, batchID)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrRepoLimit) {
+		return errFeedSignerRepoLimit
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w: %w", errFeedSignerBackend, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", errFeedSignerBackend, context.DeadlineExceeded)
+	case errors.Is(err, ErrRepoIndexStale):
+		return fmt.Errorf("%w: %w", errFeedSignerBackend, ErrRepoIndexStale)
+	default:
+		return fmt.Errorf("%w: repo index", errFeedSignerBackend)
+	}
 }
 
 // readTargetDocument decodes and validates the immutable target document and

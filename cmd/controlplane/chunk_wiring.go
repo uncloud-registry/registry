@@ -23,6 +23,7 @@ type chunkComponents struct {
 	publisher *controlplane.Publisher
 	signer    *controlplane.FeedSigner
 	updater   *controlplane.ChunkRegistryFeedUpdater
+	repoIndex *controlplane.RepoIndexWriter
 }
 
 // wireChunkBackend builds the chunk-network backend from CHUNKSTORE_GATEWAYS:
@@ -64,22 +65,39 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 	}
 	objects := controlplane.NewChunkObjectStore(store, gateways, stampSvc)
 
+	boot := &controlplane.BootstrapFeedUpdater{Inner: updater, Store: store}
 	service.Publisher = &controlplane.Publisher{
 		Documents:   objects,
-		Feeds:       &controlplane.BootstrapFeedUpdater{Inner: updater, Store: store},
+		Feeds:       boot,
 		FeedsReader: reader,
 	}
 	// A registry may only set or create with a postage batch it owns.
 	service.BatchOwnerCheck = controlplane.StampBatchOwnerCheck(store)
 
+	// ONE RepoIndexWriter maintains the registry's v1:repos index: it writes
+	// the index document through the registry-scoped object store the
+	// Publisher uses, creates the index feed on first use through the SAME
+	// bootstrap wrapper (the index feed has no feed_created record yet),
+	// resolves it through the signer's shared FeedReader, and guards the head
+	// against staleness in the one Store.
+	repoIndex := &controlplane.RepoIndexWriter{
+		Documents: objects,
+		Feeds:     boot,
+		Resolve:   reader,
+		Heads:     store,
+		MaxRepos:  controlplane.DefaultMaxReposPerRegistry,
+	}
+
 	// The signer passes an explicit create flag, so it uses the RAW updater,
-	// never the bootstrap wrapper.
+	// never the bootstrap wrapper. Its generation-zero create path registers
+	// the repository in the index before the first state-feed write.
 	signer := &controlplane.FeedSigner{
 		Store:        store,
 		Feeds:        updater,
 		ResolveFeeds: reader,
 		Docs:         &docstore.Files{Getter: gateways},
 		Bytes:        objects,
+		RepoIndex:    repoIndex,
 	}
 	return &chunkComponents{
 		gateways:  gateways,
@@ -88,5 +106,6 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 		publisher: service.Publisher,
 		signer:    signer,
 		updater:   updater,
+		repoIndex: repoIndex,
 	}, nil
 }

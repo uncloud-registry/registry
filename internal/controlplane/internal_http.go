@@ -310,7 +310,7 @@ func mapFeedSignerError(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, errFeedSignerGenerationConflict):
 		return http.StatusPreconditionFailed
-	case errors.Is(err, errFeedSignerConflict):
+	case errors.Is(err, errFeedSignerConflict), errors.Is(err, errFeedSignerRepoLimit):
 		return http.StatusConflict
 	default: // errFeedSignerBackend and anything unrecognized
 		return http.StatusServiceUnavailable
