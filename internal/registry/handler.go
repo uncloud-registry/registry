@@ -348,6 +348,8 @@ func requestOperationLabel(r *http.Request) string {
 		return observability.OperationPullManifest
 	case "blobs":
 		return observability.OperationPullBlob
+	case "tags":
+		return observability.OperationTagsList
 	case "uploads":
 		return observability.OperationUpload
 	default:
@@ -432,6 +434,14 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tags listing is GET-only. A non-GET method is a fixed data-free 405
+	// answered BEFORE identity resolution or authentication, so it is identical
+	// for every repository and host and can never act as an existence oracle.
+	if resource == "tags" && r.Method != http.MethodGet {
+		writeUnsupported(w, allowTags, messageUnsupportedMethod)
+		return
+	}
+
 	registryIdentity, err := h.Resolver.ResolveRegistry(r.Context(), r.Host)
 	if err != nil {
 		if h.Metrics != nil {
@@ -481,6 +491,8 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handlePullManifest(w, r, registryIdentity, repo, reference, principal)
 	case "blobs":
 		h.handlePullBlob(w, r, registryIdentity, repo, reference, principal)
+	case "tags":
+		h.handleTagsList(w, r, registryIdentity, repo, principal)
 	default:
 		writeError(w, http.StatusNotFound, "NAME_UNKNOWN", "unknown path")
 	}
@@ -501,6 +513,8 @@ func routeAction(resource string, method string) (auth.Action, bool) {
 		}
 		return auth.ActionPull, true
 	case "blobs":
+		return auth.ActionPull, true
+	case "tags":
 		return auth.ActionPull, true
 	default:
 		return "", false
@@ -1357,6 +1371,16 @@ func writePublishedSuccess(w http.ResponseWriter, repo string, tag string, diges
 
 func parsePath(path string) (repo string, resource string, reference string, ok bool) {
 	trimmed := strings.TrimPrefix(path, "/v2/")
+
+	// Tags listing: the route suffix is exactly /tags/list. Splitting on the
+	// TAIL (not the first /tags/) keeps repository names containing slashes —
+	// including a segment literally named "tags" — intact.
+	if strings.HasSuffix(trimmed, "/tags/list") {
+		if repo := strings.TrimSuffix(trimmed, "/tags/list"); repo != "" {
+			return repo, "tags", "list", true
+		}
+	}
+
 	for _, marker := range []struct {
 		resource string
 		token    string

@@ -45,6 +45,7 @@ const (
 const (
 	OperationPing         = "ping"
 	OperationCatalog      = "catalog"
+	OperationTagsList     = "tags-list"
 	OperationPullManifest = "pull-manifest"
 	OperationPushManifest = "push-manifest"
 	OperationPullBlob     = "pull-blob"

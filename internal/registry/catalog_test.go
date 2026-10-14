@@ -502,3 +502,40 @@ func TestCatalogGetOnlyAllowContract(t *testing.T) {
 		}
 	}
 }
+
+// TestCatalogNilDependenciesFailClosed pins that missing (nil or typed-nil)
+// resolver/policy dependencies abort with the fixed dependency surface rather
+// than panicking.
+func TestCatalogNilDependenciesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		disable func(h *Handler)
+	}{
+		{name: "nil feeds", disable: func(h *Handler) { h.Resolver.Feeds = nil }},
+		{name: "nil docs", disable: func(h *Handler) { h.Resolver.Docs = nil }},
+		{name: "typed nil pull authorizer", disable: func(h *Handler) { h.PullAuthorizer = (*recordingPullAuthorizer)(nil) }},
+		{name: "nil registries", disable: func(h *Handler) { h.Resolver.Registries = nil }},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			docs := resolve.NewMemoryDocumentStore()
+			feeds := resolve.NewMemoryFeedStore()
+			seedRegistryDocuments(t, docs, feeds)
+			seedRepoIndex(t, docs, feeds, "0xaliceowner", testServiceHost, "backend/api")
+
+			handler, _ := newTestHandler(t, docs, feeds)
+			h := handler.(*Handler)
+			tc.disable(h)
+			server := httptest.NewServer(h)
+			defer server.Close()
+
+			resp, body := catalogGet(t, server, "/v2/_catalog", "")
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status %d, want 503 (body %s)", resp.StatusCode, body)
+			}
+		})
+	}
+}

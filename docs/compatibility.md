@@ -23,6 +23,8 @@ policy decides which principals each repository grants.
 | Method | Route | Auth | Success | Headers on success |
 |--------|-------|------|---------|--------------------|
 | GET, HEAD | `/v2`, `/v2/` | none | 200 | `Docker-Distribution-API-Version: registry/2.0` |
+| GET | `/v2/_catalog`, `/v2/_catalog/` | anonymous or bearer (identity only) | 200 | `Content-Type: application/json; charset=utf-8`, `Link` (when more) |
+| GET | `/v2/<name>/tags/list` | pull | 200 | `Content-Type: application/json; charset=utf-8`, `Link` (when more) |
 | GET, HEAD | `/v2/<name>/manifests/<tag or digest>` | pull | 200 | `Docker-Content-Digest`, `Content-Type`, `Content-Length`, `Vary: Accept` |
 | PUT | `/v2/<name>/manifests/<tag>` | push | 201 | `Location`, `Docker-Content-Digest`, `X-Uncloud-Operation-Id` |
 | GET, HEAD | `/v2/<name>/blobs/<digest>` | pull | 200 | `Docker-Content-Digest`, `Content-Length`, `Content-Type` (when the descriptor stores one) |
@@ -45,10 +47,40 @@ Allow contracts (pinned by the matrix):
 | Route | Allow |
 |-------|-------|
 | `/v2`, `/v2/` | `GET, HEAD` |
+| `/v2/_catalog`, `/v2/_catalog/` | `GET` |
+| `/v2/<name>/tags/list` | `GET` |
 | `/v2/<name>/manifests/...` | `GET, HEAD, PUT` |
 | `/v2/<name>/blobs/<digest>` | `GET, HEAD` |
 | `/v2/<name>/blobs/uploads/` (session start) | `POST` |
 | `/v2/<name>/blobs/uploads/<uuid>` | `GET, PATCH, PUT, DELETE` |
+
+### 1.1 Catalog and tag listing
+
+`GET /v2/_catalog` lists the registry's repositories and `GET
+/v2/<name>/tags/list` lists one repository's tag keys. Both:
+
+- accept `n` and `last` (OCI pagination). `n` absent defaults to 100; `n=0` is
+  an empty page with no `Link`; an oversized `n` is capped; a present empty,
+  negative, or malformed `n` — or a repeated `n`/`last` — answers `400
+  PAGINATION_NUMBER_INVALID` (fixed, data-free).
+- return `{"repositories":[…]}` / `{"name":…,"tags":[…]}` with
+  `Content-Type: application/json; charset=utf-8`, sorted lexically, and a
+  relative RFC 5988 `Link: <…?last=…&n=…>; rel="next"` header when more
+  entries follow.
+
+The catalog resolves the registry identity first, then the caller's principal:
+a missing `Authorization` is the `anonymous` principal; a presented credential
+must validate as a registry-token **identity** (subject/service only, no
+repository scope) — a malformed or invalid one answers `401` with a
+`Bearer realm,service` challenge that carries **no** scope. Identity alone does
+not grant pulls: the catalog evaluates the **current pull policy for every
+indexed repository** and omits every repository the principal may not pull, so
+a repository token does not reveal repositories outside its policy grants and
+an `anonymous` token sees every anonymous-pull repository. A missing repo-index
+feed is an empty catalog; any other index or policy failure aborts the whole
+response with the fixed `503 DEPENDENCY_UNAVAILABLE` surface (never a partial
+list or raw error). Tags listing uses the ordinary repository-scoped pull
+authentication and challenge.
 
 ## 2. Deferred operations
 
@@ -57,7 +89,6 @@ answer a fixed, data-free `405` with error code `UNSUPPORTED`:
 
 | Operation | Request | Response |
 |-----------|---------|----------|
-| Repository catalog | `GET /v2/_catalog` (and `/v2/_catalog/`) | 405 `UNSUPPORTED`, `Allow: GET, HEAD` |
 | Manifest deletion | `DELETE /v2/<name>/manifests/<reference>` | 405 `UNSUPPORTED`, `Allow: GET, HEAD, PUT` |
 | Blob deletion | `DELETE /v2/<name>/blobs/<digest>` | 405 `UNSUPPORTED`, `Allow: GET, HEAD` |
 | Cross-repository blob mount | `POST /v2/<name>/blobs/uploads/?mount=<digest>&from=<repo>` | 405 `UNSUPPORTED`, `Allow: POST` |
@@ -67,8 +98,7 @@ authentication**: they are identical for every repository and host, carry no
 request data, and therefore can never act as an existence oracle. A client
 that requested a mount should fall back to a plain upload session
 (`POST /v2/<name>/blobs/uploads/` without `mount`/`from`), which is fully
-supported. Tag listing (`/v2/<name>/tags/list`) is likewise not implemented
-and answers `404 NAME_UNKNOWN`.
+supported.
 
 ## 3. Media types
 
@@ -120,10 +150,10 @@ in §1 is enforced by the conformance matrix (see §10 gate commands), not by
 a client E2E run. Untested client versions are not implied to be
 unsupported — they simply are not part of any recorded evidence yet.
 
-Docker/Podman features that require a deferred operation (catalog, deletion,
-mount) will surface as the documented `405 UNSUPPORTED`; Docker's own upload
-logic treats an unsupported mount as a fallback to a plain upload session,
-which keeps push working.
+Docker/Podman features that require a deferred operation (deletion, mount)
+will surface as the documented `405 UNSUPPORTED`; Docker's own upload logic
+treats an unsupported mount as a fallback to a plain upload session, which
+keeps push working.
 
 ## 5. Authentication behavior
 
@@ -135,11 +165,19 @@ which keeps push working.
 - **Push** always requires a valid bearer token with `push` scope for the
   repository. A missing/invalid credential answers `401` + challenge
   (`scope=repository:<name>:push`).
+- **Catalog** (`GET /v2/_catalog`) accepts an anonymous request (the
+  `anonymous` principal) or a presented registry token validated for identity
+  only. A malformed/invalid presented token answers `401` +
+  `WWW-Authenticate: Bearer realm="…",service="<host>"` with **no** `scope`.
+  Identity alone grants no pulls; the catalog filters every indexed repository
+  through the current pull policy. **Tags listing** uses the ordinary
+  repository-scoped pull path above.
 - An **authenticated** principal denied by policy answers `403 DENIED`
   (push) or a re-challenge `401` (pull) — never a success and never an
   existence oracle.
-- Every `401` carries `WWW-Authenticate: Bearer realm="…",service="<host>",
-  scope="repository:<name>:<action>"`.
+- Every repository-scoped `401` carries `WWW-Authenticate: Bearer
+  realm="…",service="<host>",scope="repository:<name>:<action>"`; the catalog
+  `401` carries realm and service only.
 - Tokens are issued by the control plane: Ed25519 JWTs bound to the exact
   registry host (service + audience) and to repository/action scope. Tokens
   are verified for signature, issuer, host, and scope before any policy or
@@ -195,8 +233,8 @@ Pull content is **pre-verified before any success byte leaves the handler**:
 
 - Chunk storage reads/writes go through `CHUNKSTORE_GATEWAYS` (comma-separated
   Bee gateway base URLs, no credentials in URLs); **reserved; consumed from Phase 2**.
-- Catalog, manifest/blob deletion, cross-repository mounting, and tag
-  listing are not implemented (see §2).
+- Manifest/blob deletion and cross-repository mounting are not implemented
+  (see §2). The catalog and tag listing **are** supported (see §1.1).
 - Manifest publish by digest is not supported; publish by tag only.
 - No GC/retention policy; staged uploads expire by session TTL and cleanup.
 - One active writer per repository (in-process serialization plus an
@@ -230,6 +268,7 @@ Pull content is **pre-verified before any success byte leaves the handler**:
 | `BLOB_UNKNOWN` | 404 | Blob digest not in state |
 | `BLOB_UPLOAD_UNKNOWN` | 404 | Upload session unknown/expired/foreign |
 | `MANIFEST_INVALID` | 400 | Manifest body, reference, or referenced blobs invalid (data-free) |
+| `PAGINATION_NUMBER_INVALID` | 400 | Catalog/tags-list `n`/`last` pagination malformed |
 | `DIGEST_INVALID` | 400 | Finalize digest missing/invalid, or staged content mismatch |
 | `BLOB_UPLOAD_INVALID` | 400/409/413 | Upload range/offset/state/size violation |
 | `RANGE_NOT_SATISFIABLE` | 416 | Non-contiguous upload offset |

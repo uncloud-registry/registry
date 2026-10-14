@@ -291,10 +291,11 @@ error codes — is documented in [docs/compatibility.md](docs/compatibility.md)
 and enforced by the `TestDistributionConformanceMatrix` conformance test.
 Important current limitations:
 
-- registry **catalog** (`/v2/_catalog`), **manifest/blob deletion**, and
-  **cross-repository blob mounting** are deferred and answer explicit
-  `405 UNSUPPORTED` (see docs/compatibility.md §2)
-- tag listing (`/v2/<name>/tags/list`) is not implemented
+- **manifest/blob deletion** and **cross-repository blob mounting** are
+  deferred and answer explicit `405 UNSUPPORTED` (see docs/compatibility.md §2)
+- the repository **catalog** (`/v2/_catalog`) and **tag listing**
+  (`/v2/<name>/tags/list`) are supported (`GET` only, `n`/`last` paginated and
+  pull-policy filtered; see docs/compatibility.md §1.1)
 - manifest publish by **digest** is not supported; publish by tag only
 - concurrent multi-writer publish is handled by per-repository serialization
   plus an authoritative control-plane generation fence — no active-active
@@ -357,8 +358,10 @@ Implements the registry API surface documented in [docs/compatibility.md](docs/c
 - `GET/HEAD /v2/<name>/manifests/<tag|digest>`
 - `PUT /v2/<name>/manifests/<tag>`
 - `GET/HEAD /v2/<name>/blobs/<digest>`
+- `GET /v2/_catalog` (repository catalog, pull-policy filtered and paginated)
+- `GET /v2/<name>/tags/list` (tag listing, paginated)
 - `POST/GET/PATCH/PUT/DELETE /v2/<name>/blobs/uploads/...`
-- deferred (explicit `405 UNSUPPORTED`): catalog, manifest/blob deletion, cross-repo mount
+- deferred (explicit `405 UNSUPPORTED`): manifest/blob deletion, cross-repo mount
 
 ### Staging layer
 

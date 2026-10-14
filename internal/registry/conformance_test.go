@@ -118,6 +118,15 @@ var conformanceMatrix = []conformanceCase{
 	{name: "catalog unsupported method", method: http.MethodPost, path: "/v2/_catalog",
 		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowCatalog},
 
+	// --- tags list (supported: GET only) ---
+	{name: "tags list anonymous", method: http.MethodGet, path: "/v2/backend/api/tags/list",
+		wantStatus: http.StatusOK, wantBody: `{"name":"backend/api","tags":["latest"]}`,
+		wantHeaders: map[string]string{"Content-Type": "application/json; charset=utf-8"}},
+	{name: "tags list requires credential", method: http.MethodGet, path: "/v2/backend/other/tags/list",
+		wantStatus: http.StatusUnauthorized, wantCode: "UNAUTHORIZED", wantChallenge: "repository:backend/other:pull"},
+	{name: "tags list unsupported method", method: http.MethodPost, path: "/v2/backend/api/tags/list",
+		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowTags},
+
 	// --- deferred operations (answered before authentication) ---
 	{name: "manifest delete deferred", method: http.MethodDelete, path: "/v2/backend/api/manifests/latest",
 		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowManifests},

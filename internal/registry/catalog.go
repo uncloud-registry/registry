@@ -37,6 +37,18 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate the pagination query BEFORE any identity/index/policy work so a
+	// malformed request fails fast, fixed and data-free.
+	nRaw, nPresent, last, err := paginationQuery(r)
+	if err != nil {
+		writePaginationInvalid(w)
+		return
+	}
+
+	if isNilInterface(h.Resolver.Registries) {
+		h.listDependencyFailure(w, r)
+		return
+	}
 	registryIdentity, err := h.Resolver.ResolveRegistry(r.Context(), r.Host)
 	if err != nil {
 		if h.Metrics != nil {
@@ -53,17 +65,17 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isNilInterface(h.Resolver.Feeds) || isNilInterface(h.Resolver.Docs) || isNilInterface(h.PullAuthorizer) {
-		h.catalogDependencyFailure(w, r)
+		h.listDependencyFailure(w, r)
 		return
 	}
 
 	doc, err := h.Resolver.ResolveRepoIndex(r.Context(), registryIdentity)
 	if err != nil {
 		if errors.Is(err, resolve.ErrFeedNotFound) {
-			h.writeCatalogPage(w, r, []string{})
+			h.writeCatalogPage(w, r, []string{}, nRaw, nPresent, last)
 			return
 		}
-		h.catalogDependencyFailure(w, r)
+		h.listDependencyFailure(w, r)
 		return
 	}
 
@@ -73,14 +85,14 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			// Any policy-consultation failure aborts the WHOLE response: a
 			// partial list would leak which repositories were already checked.
-			h.catalogDependencyFailure(w, r)
+			h.listDependencyFailure(w, r)
 			return
 		}
 		if permitted {
 			allowed = append(allowed, repo)
 		}
 	}
-	h.writeCatalogPage(w, r, allowed)
+	h.writeCatalogPage(w, r, allowed, nRaw, nPresent, last)
 }
 
 // catalogPrincipal resolves the caller's principal for the catalog: no
@@ -93,17 +105,17 @@ func (h *Handler) catalogPrincipal(w http.ResponseWriter, r *http.Request, regis
 		return auth.Principal{Subject: auth.AnonymousSubject}, true
 	}
 	if isNilInterface(h.Authenticator) {
-		h.writeCatalogUnauthorized(w, r, registryIdentity)
+		h.writeCatalogUnauthorized(w, registryIdentity)
 		return auth.Principal{}, false
 	}
 	ia, ok := h.Authenticator.(IdentityAuthenticator)
 	if !ok {
-		h.writeCatalogUnauthorized(w, r, registryIdentity)
+		h.writeCatalogUnauthorized(w, registryIdentity)
 		return auth.Principal{}, false
 	}
 	principal, err := ia.AuthenticateIdentity(r.Context(), authorization, registryIdentity.Host)
 	if err != nil {
-		h.writeCatalogUnauthorized(w, r, registryIdentity)
+		h.writeCatalogUnauthorized(w, registryIdentity)
 		return auth.Principal{}, false
 	}
 	return principal, true
@@ -112,14 +124,14 @@ func (h *Handler) catalogPrincipal(w http.ResponseWriter, r *http.Request, regis
 // writeCatalogUnauthorized emits the fixed data-free 401 for a presented but
 // unacceptable catalog credential. The challenge carries realm and service but
 // deliberately NO scope: the catalog is not a repository-scoped operation.
-func (h *Handler) writeCatalogUnauthorized(w http.ResponseWriter, r *http.Request, registryIdentity resolve.RegistryIdentity) {
+func (h *Handler) writeCatalogUnauthorized(w http.ResponseWriter, registryIdentity resolve.RegistryIdentity) {
 	w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm=%q,service=%q`, h.AuthRealm, registryIdentity.Host))
 	writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", messageCatalogAuthRequired)
 }
 
-// catalogDependencyFailure emits the fixed, data-free retryable dependency
-// surface for any index or policy failure on the catalog path.
-func (h *Handler) catalogDependencyFailure(w http.ResponseWriter, r *http.Request) {
+// listDependencyFailure emits the fixed, data-free retryable dependency
+// surface for any index or policy failure on a listing route (catalog/tags).
+func (h *Handler) listDependencyFailure(w http.ResponseWriter, r *http.Request) {
 	if h.Metrics != nil {
 		h.Metrics.ObserveDependencyFailure(h.requestRegistryLabel(r), observability.DependencyPolicy)
 	}
@@ -129,12 +141,7 @@ func (h *Handler) catalogDependencyFailure(w http.ResponseWriter, r *http.Reques
 // writeCatalogPage filters and paginates the allowed repository names and
 // emits the JSON catalog envelope. Filtering happens BEFORE lexical pagination
 // so a denied repository never consumes a page slot or appears in a Link.
-func (h *Handler) writeCatalogPage(w http.ResponseWriter, r *http.Request, repos []string) {
-	nRaw, nPresent, last, err := paginationQuery(r)
-	if err != nil {
-		writePaginationInvalid(w)
-		return
-	}
+func (h *Handler) writeCatalogPage(w http.ResponseWriter, r *http.Request, repos []string, nRaw string, nPresent bool, last string) {
 	page, link, err := paginate(repos, nRaw, nPresent, last, r.URL.Path)
 	if err != nil {
 		writePaginationInvalid(w)
@@ -182,4 +189,75 @@ func paginationQuery(r *http.Request) (nRaw string, nPresent bool, last string, 
 // pagination input.
 func writePaginationInvalid(w http.ResponseWriter) {
 	writeError(w, http.StatusBadRequest, ErrorCodePaginationInvalid, messagePaginationInvalid)
+}
+
+// handleTagsList serves GET /v2/<name>/tags/list for an already-resolved
+// repository and principal: it uses the SAME repository-scoped pull
+// authorization as every other pull (including the anonymous behavior and the
+// normal repository pull challenge), then returns the sorted tag keys.
+func (h *Handler) handleTagsList(w http.ResponseWriter, r *http.Request, registryIdentity resolve.RegistryIdentity, repo string, principal auth.Principal) {
+	nRaw, nPresent, last, err := paginationQuery(r)
+	if err != nil {
+		writePaginationInvalid(w)
+		return
+	}
+
+	if isNilInterface(h.Resolver.Feeds) || isNilInterface(h.Resolver.Docs) || isNilInterface(h.PullAuthorizer) {
+		h.listDependencyFailure(w, r)
+		return
+	}
+
+	authorized, err := h.PullAuthorizer.Authorize(r.Context(), registryIdentity, repo, principal)
+	if err != nil {
+		if h.Metrics != nil {
+			h.Metrics.ObserveDependencyFailure(h.requestRegistryLabel(r), observability.DependencyPolicy)
+		}
+		status, code, message := classifyRequestBoundaryError(err)
+		writeError(w, status, code, message)
+		return
+	}
+	if !authorized {
+		w.Header().Set("WWW-Authenticate", bearerChallenge(h.AuthRealm, registryIdentity.Host, repo, "pull"))
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "pull access denied")
+		return
+	}
+
+	state, err := h.Resolver.ResolveRepoState(r.Context(), registryIdentity, repo)
+	if err != nil {
+		writeError(w, http.StatusNotFound, ErrorCodeNameUnknown, messageRepositoryNotFound)
+		return
+	}
+
+	tags := make([]string, 0, len(state.Tags))
+	for tag := range state.Tags {
+		tags = append(tags, tag)
+	}
+	h.writeTagsPage(w, r, repo, tags, nRaw, nPresent, last)
+}
+
+// writeTagsPage paginates the tag keys and emits the `{ "name", "tags" }`
+// envelope, sharing the catalog pagination and Link rules.
+func (h *Handler) writeTagsPage(w http.ResponseWriter, r *http.Request, repo string, tags []string, nRaw string, nPresent bool, last string) {
+	page, link, err := paginate(tags, nRaw, nPresent, last, r.URL.Path)
+	if err != nil {
+		writePaginationInvalid(w)
+		return
+	}
+	if page == nil {
+		page = []string{}
+	}
+	if link != "" {
+		w.Header().Set("Link", link)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	body, err := json.Marshal(struct {
+		Name string   `json:"name"`
+		Tags []string `json:"tags"`
+	}{Name: repo, Tags: page})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, ErrorCodeInternal, messageUnknown)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
