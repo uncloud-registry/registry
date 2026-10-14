@@ -121,6 +121,19 @@ Bee URL (Phase 2 limit). Tests: provisioning round trip against in-memory chunk 
 `KeySource`; the generation, create-only and idempotency tests that exist for the legacy updater
 re-run against the new one where they are parameterised over the updater.
 
+**Caller guarantees required by the 3.1 and 3.2 reviews (Task 3.5 must implement both).**
+The network gives no compare-and-swap. Bee replaces a same-address single-owner chunk when a later
+stamp has a newer timestamp (even in an immutable batch), gateways can hide a head, and the reader
+authenticates values but not freshness or absence. So `FeedWriter` is correct only if the control plane:
+1. keeps a durable record that a registry's feed was created (create eligibility comes from this
+   record, never from `ErrFeedNotFound`), and
+2. serialises all writers of a feed (one writer per feed across processes; the single-writer lock
+   in `publish/locks.go` plus one control-plane process per database), and
+3. on `ErrOutcomeUnknown` reads the feed and reconciles before any retry (a blind retry of a regular
+   update appends the same ref again).
+Tests for 3.5 must cover each: create refused by the record when the gateway hides the head, a
+second writer blocked by the lock, and retry after an ambiguous failure.
+
 ### 3.6 Blob and manifest data path
 
 Registry finalization `PutStream` and artifact reads through `Files` with the HTTP stamp client
