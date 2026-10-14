@@ -30,6 +30,22 @@ func (f *fakeIdentityVerifier) VerifyIdentity(raw, _ string) (auth.Principal, er
 	return f.principal, f.err
 }
 
+// typedNilIdentityVerifier is a local verifier used to prove the boundary
+// rejects a TYPED-NIL verifier — an interface value holding a nil pointer —
+// without dereferencing it. Both methods dereference the receiver, so an
+// unguarded call panics.
+type typedNilIdentityVerifier struct {
+	subject string
+}
+
+func (f *typedNilIdentityVerifier) Verify(raw, _, _ string, _ auth.Action) (auth.Principal, error) {
+	return auth.Principal{Subject: f.subject}, nil
+}
+
+func (f *typedNilIdentityVerifier) VerifyIdentity(raw, _ string) (auth.Principal, error) {
+	return auth.Principal{Subject: f.subject}, nil
+}
+
 // TestAuthenticateIdentityHeaderCategories pins that the identity boundary has
 // the same strict header handling and data-free error categories as
 // Authenticate: blank is missing, every other malformed shape is invalid, and
@@ -102,6 +118,30 @@ func TestAuthenticateIdentityHeaderCategories(t *testing.T) {
 		a := BearerAuthenticator{}
 		if _, err := a.AuthenticateIdentity(context.Background(), "Bearer anything", boundaryService); !errors.Is(err, auth.ErrInvalidToken) {
 			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("typed-nil verifier fails closed without panic", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			tokens TokenVerifier
+		}{
+			{"registry token verifier", (*auth.RegistryTokenVerifier)(nil)},
+			{"local fake", (*typedNilIdentityVerifier)(nil)},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				a := BearerAuthenticator{Tokens: tc.tokens}
+				principal, err := a.AuthenticateIdentity(context.Background(), "Bearer raw-token", boundaryService)
+				if !errors.Is(err, auth.ErrInvalidToken) {
+					t.Fatalf("got %v, want ErrInvalidToken", err)
+				}
+				if principal.Subject != "" || principal.TokenID != "" || principal.Service != "" || principal.Repository != "" || len(principal.Actions) != 0 {
+					t.Fatalf("typed-nil verifier must return a data-free principal, got %+v", principal)
+				}
+			})
 		}
 	})
 }

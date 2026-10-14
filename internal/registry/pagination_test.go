@@ -10,7 +10,7 @@ import (
 func TestPaginateSortsCopyWithoutMutation(t *testing.T) {
 	t.Parallel()
 	entries := []string{"c", "a", "b"}
-	page, link, err := paginate(entries, "", "", "/v2/_catalog")
+	page, link, err := paginate(entries, "", false, "", "/v2/_catalog")
 	if err != nil {
 		t.Fatalf("paginate: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestPaginatePageSize(t *testing.T) {
 		for i := range entries {
 			entries[i] = pad(i)
 		}
-		page, link, err := paginate(entries, "", "", "/v2/_catalog")
+		page, link, err := paginate(entries, "", false, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -51,7 +51,7 @@ func TestPaginatePageSize(t *testing.T) {
 
 	t.Run("zero is an empty page with no link", func(t *testing.T) {
 		t.Parallel()
-		page, link, err := paginate([]string{"a", "b"}, "0", "", "/v2/_catalog")
+		page, link, err := paginate([]string{"a", "b"}, "0", true, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -63,10 +63,19 @@ func TestPaginatePageSize(t *testing.T) {
 		}
 	})
 
+	t.Run("present empty is malformed and never defaulted", func(t *testing.T) {
+		t.Parallel()
+		// `?n=` is PRESENT with an empty value: it is malformed, not an
+		// absent n that defaults to 100.
+		if _, _, err := paginate([]string{"a"}, "", true, "", "/v2/_catalog"); err == nil {
+			t.Fatal("a present empty ?n= must be rejected, not defaulted")
+		}
+	})
+
 	t.Run("malformed is rejected", func(t *testing.T) {
 		t.Parallel()
 		for _, raw := range []string{"abc", "1.5", " 2", "- 1"} {
-			if _, _, err := paginate([]string{"a"}, raw, "", "/v2/_catalog"); err == nil {
+			if _, _, err := paginate([]string{"a"}, raw, true, "", "/v2/_catalog"); err == nil {
 				t.Errorf("n=%q: expected error", raw)
 			}
 		}
@@ -74,7 +83,7 @@ func TestPaginatePageSize(t *testing.T) {
 
 	t.Run("negative is rejected", func(t *testing.T) {
 		t.Parallel()
-		if _, _, err := paginate([]string{"a"}, "-1", "", "/v2/_catalog"); err == nil {
+		if _, _, err := paginate([]string{"a"}, "-1", true, "", "/v2/_catalog"); err == nil {
 			t.Fatal("expected negative n to be rejected")
 		}
 	})
@@ -85,7 +94,7 @@ func TestPaginatePageSize(t *testing.T) {
 		for i := range entries {
 			entries[i] = pad(i)
 		}
-		page, link, err := paginate(entries, "100000", "", "/v2/_catalog")
+		page, link, err := paginate(entries, "100000", true, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -106,7 +115,7 @@ func TestPaginateLast(t *testing.T) {
 
 	t.Run("exact excludes the last item", func(t *testing.T) {
 		t.Parallel()
-		page, _, err := paginate(entries, "", "b", "/v2/_catalog")
+		page, _, err := paginate(entries, "", false, "b", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -117,7 +126,7 @@ func TestPaginateLast(t *testing.T) {
 
 	t.Run("between selects later entries", func(t *testing.T) {
 		t.Parallel()
-		page, _, err := paginate(entries, "", "bb", "/v2/_catalog")
+		page, _, err := paginate(entries, "", false, "bb", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -128,7 +137,7 @@ func TestPaginateLast(t *testing.T) {
 
 	t.Run("past the end is empty", func(t *testing.T) {
 		t.Parallel()
-		page, link, err := paginate(entries, "", "z", "/v2/_catalog")
+		page, link, err := paginate(entries, "", false, "z", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -149,7 +158,7 @@ func TestPaginateLink(t *testing.T) {
 
 	t.Run("present only when more entries follow", func(t *testing.T) {
 		t.Parallel()
-		_, link, err := paginate([]string{"a", "b"}, "1", "", "/v2/_catalog")
+		_, link, err := paginate([]string{"a", "b"}, "1", true, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -157,7 +166,7 @@ func TestPaginateLink(t *testing.T) {
 			t.Fatalf("link = %q, want %q", link, want)
 		}
 
-		_, link, err = paginate([]string{"a", "b"}, "2", "", "/v2/_catalog")
+		_, link, err = paginate([]string{"a", "b"}, "2", true, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}
@@ -169,7 +178,7 @@ func TestPaginateLink(t *testing.T) {
 	t.Run("URL-encodes the last value", func(t *testing.T) {
 		t.Parallel()
 		entries := []string{"ns/repo", "z"}
-		_, link, err := paginate(entries, "1", "", "/v2/_catalog")
+		_, link, err := paginate(entries, "1", true, "", "/v2/_catalog")
 		if err != nil {
 			t.Fatalf("paginate: %v", err)
 		}

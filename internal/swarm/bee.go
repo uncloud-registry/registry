@@ -192,24 +192,76 @@ func NewBeeObjectStore(baseURL string, client *http.Client) *BeeObjectStore {
 }
 
 func (s *BeeDocumentStore) Read(ctx context.Context, ref string) ([]byte, error) {
-	switch {
-	case strings.HasPrefix(ref, "feed://"):
+	path, err := s.documentPath(ref)
+	if err != nil {
+		return nil, err
+	}
+	return s.readPath(ctx, path, BeeDocumentReadMaxBody)
+}
+
+// documentPath maps a document reference to the Bee HTTP path Read (and the
+// bounded ReadBounded) uses. A feed:// reference reads the feed endpoint; a
+// canonical 64-hex content address reads the raw /bytes object (policy/state
+// documents are stored as raw /bytes objects, which Bee serves only on
+// /bytes/<ref>; /bzz/<ref> needs a manifest and 308s); any other name keeps the
+// /bzz path.
+func (s *BeeDocumentStore) documentPath(ref string) (string, error) {
+	if strings.HasPrefix(ref, "feed://") {
 		owner, topic, err := parseFeedRef(ref)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		return s.readPath(ctx, "/feeds/"+owner+"/"+topic)
-	default:
-		normalized := normalizeBZZReference(ref)
-		// Policy/state documents are stored as raw /bytes objects (the
-		// publisher writes them with POST /bytes), which Bee serves only on
-		// /bytes/<ref>; /bzz/<ref> needs a manifest and 308s. Names that are
-		// not a 64-hex reference keep the /bzz path.
-		if len(normalized) == 64 && isHexString(normalized, 64) {
-			return s.readPath(ctx, "/bytes/"+normalized)
-		}
-		return s.readPath(ctx, "/bzz/"+url.PathEscape(normalized))
+		return "/feeds/" + owner + "/" + topic, nil
 	}
+	normalized := normalizeBZZReference(ref)
+	if len(normalized) == 64 && isHexString(normalized, 64) {
+		return "/bytes/" + normalized, nil
+	}
+	return "/bzz/" + url.PathEscape(normalized), nil
+}
+
+// ReadBounded implements resolve.BoundedReader for immutable document reads. It
+// resolves ref to the SAME Bee path Read uses (feed://, 64-hex /bytes, or /bzz)
+// and reads the response body under an EXPLICIT maxBytes bound, reading at most
+// maxBytes+1 bytes so an oversized body is DETECTED (never silently truncated
+// into a fake success). It FAILS CLOSED before any I/O on a nil receiver, an
+// empty base URL, a nil HTTP client, a negative bound, and a bound at
+// math.MaxInt64 (whose maxBytes+1 overflow probe would wrap negative and
+// disable the limit). A definitive 404 keeps the resolve.ErrDocumentNotFound
+// class; every failure is DATA-FREE (the fixed status number may appear, but
+// never the response body, the ref, or untrusted transport text) and the
+// response body is always closed.
+func (s *BeeDocumentStore) ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error) {
+	if s == nil {
+		return nil, errors.New("bounded bee document read requires a bee document store")
+	}
+	if strings.TrimSpace(s.BaseURL) == "" {
+		return nil, errors.New("bounded bee document read requires a configured base url")
+	}
+	if s.HTTPClient == nil {
+		return nil, errors.New("bounded bee document read requires an http client")
+	}
+	if maxBytes < 0 {
+		return nil, errors.New("bounded bee document read requires a non-negative bound")
+	}
+	if maxBytes >= math.MaxInt64 {
+		return nil, errors.New("bounded bee document read bound is too large")
+	}
+	path, err := s.documentPath(ref)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.BaseURL+path, nil)
+	if err != nil {
+		return nil, sanitizeBeeTransportError(ctx, "create bee document bounded read request", err)
+	}
+	resp, err := s.HTTPClient.Do(req)
+	if err != nil {
+		return nil, sanitizeBeeTransportError(ctx, "bee document bounded read request", err)
+	}
+	return readBeeDocumentResponse(resp, maxBytes, func(err error) error {
+		return sanitizeBeeTransportError(ctx, "read bee document bounded response body", err)
+	})
 }
 
 func (s *BeeDocumentStore) Get(ctx context.Context, ref string) ([]byte, error) {
@@ -232,7 +284,7 @@ const BeeDocumentReadMaxBody = 1 << 23 // 8 MiB
 // never echoed into an error or log.
 const beeDocumentErrorMaxBody = 512
 
-func (s *BeeDocumentStore) readPath(ctx context.Context, path string) ([]byte, error) {
+func (s *BeeDocumentStore) readPath(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.BaseURL+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create bee read request: %w", err)
@@ -242,6 +294,20 @@ func (s *BeeDocumentStore) readPath(ctx context.Context, path string) ([]byte, e
 	if err != nil {
 		return nil, fmt.Errorf("bee read request failed: %w", err)
 	}
+	return readBeeDocumentResponse(resp, maxBytes, func(err error) error {
+		return fmt.Errorf("read bee response body: %w", err)
+	})
+}
+
+// readBeeDocumentResponse applies the shared document-read response contract for
+// both the ordinary Read and the explicitly bounded ReadBounded: a BOUNDED
+// drain of a non-200 body (discarded, never echoed), the resolve.ErrDocumentNotFound
+// class on a definitive 404, and a success read at maxBytes+1 with overflow
+// rejection (never silent truncation). The response body is always closed and
+// the raw body is never echoed. onReadErr maps a success-body read failure so
+// the caller can keep Read's deadline-preserving error chain while ReadBounded
+// sanitizes untrusted transport text.
+func readBeeDocumentResponse(resp *http.Response, maxBytes int64, onReadErr func(error) error) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
@@ -263,11 +329,11 @@ func (s *BeeDocumentStore) readPath(ctx context.Context, path string) ([]byte, e
 	// Bounded success read with overflow rejection: read at most bound+1 bytes
 	// so an oversized legitimate-looking 200 can never be buffered unbounded,
 	// and DETECT (rather than silently truncate) an overflow.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, BeeDocumentReadMaxBody+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read bee response body: %w", err)
+		return nil, onReadErr(err)
 	}
-	if int64(len(data)) > BeeDocumentReadMaxBody {
+	if int64(len(data)) > maxBytes {
 		return nil, errors.New("bee document read exceeded the bound")
 	}
 	return data, nil

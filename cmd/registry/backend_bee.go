@@ -30,6 +30,11 @@ func newBeeBackend(beeURL string, depClient *http.Client) storageBackend {
 	// that reader so a future store that stops implementing it fails to build
 	// (startup) rather than silently running without it.
 	var _ registry.BoundedBytesReader = objects
+	// The repo-index resolver reads its immutable document through an explicit
+	// bounded byte reader; the compile-time assertion pins the document store to
+	// resolve.BoundedReader so a future store that stops implementing it fails
+	// to build rather than silently disabling the bounded index read.
+	var _ resolve.BoundedReader = docs
 	feeds := swarm.NewBeeFeedResolver(beeURL, depClient)
 	return storageBackend{
 		docs:           docs,

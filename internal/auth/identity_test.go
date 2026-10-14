@@ -128,10 +128,17 @@ func TestRegistryTokenVerifierVerifyIdentity(t *testing.T) {
 			name   string
 			access []RegistryAccess
 		}{
+			// Absent/null access is NOT a legitimate empty (login) access list:
+			// only an encoded `[]` establishes a valid identity credential.
+			{"absent access", nil},
 			{"unsupported type", []RegistryAccess{{Type: "catalog", Name: testRepo, Actions: []Action{ActionPull}}}},
 			{"empty repository name", []RegistryAccess{{Type: accessTypeRepo, Name: "", Actions: []Action{ActionPull}}}},
 			{"unknown action", []RegistryAccess{{Type: accessTypeRepo, Name: testRepo, Actions: []Action{"delete"}}}},
 			{"duplicate action", []RegistryAccess{{Type: accessTypeRepo, Name: testRepo, Actions: []Action{ActionPull, ActionPull}}}},
+			// A repository entry that grants no action is malformed, whether the
+			// empty list is encoded as `[]` or `null`.
+			{"zero actions entry", []RegistryAccess{{Type: accessTypeRepo, Name: testRepo, Actions: []Action{}}}},
+			{"null actions entry", []RegistryAccess{{Type: accessTypeRepo, Name: testRepo, Actions: nil}}},
 			{"duplicate repository", []RegistryAccess{
 				{Type: accessTypeRepo, Name: testRepo, Actions: []Action{ActionPull}},
 				{Type: accessTypeRepo, Name: testRepo, Actions: []Action{ActionPush}},

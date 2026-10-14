@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 
 	"github.com/uncloud-registry/registry/internal/auth"
@@ -95,6 +96,11 @@ func (a BearerAuthenticator) AuthenticateIdentity(_ context.Context, authorizati
 	if !strings.EqualFold(scheme, "Bearer") {
 		return empty, auth.ErrInvalidToken
 	}
+	if isNilInterface(a.Tokens) {
+		// A nil — or typed-nil — verifier can never accept a credential; guard
+		// before the assertion so a nil pointer is never invoked (and panics).
+		return empty, auth.ErrInvalidToken
+	}
 	verifier, ok := a.Tokens.(IdentityVerifier)
 	if !ok {
 		// A verifier without identity support can never accept a credential here.
@@ -105,6 +111,23 @@ func (a BearerAuthenticator) AuthenticateIdentity(_ context.Context, authorizati
 		return empty, auth.ErrInvalidToken
 	}
 	return principal, nil
+}
+
+// isNilInterface reports whether v is nil or holds a typed-nil pointer-like
+// value (a nil pointer/map/slice/func/chan wrapped in a non-nil interface). A
+// typed-nil verifier must fail closed exactly like an absent one rather than
+// being invoked and dereferencing a nil receiver.
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 // parseBearerHeader splits "Authorization" into exactly two space-separated

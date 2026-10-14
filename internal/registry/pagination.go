@@ -17,12 +17,18 @@ const (
 
 // paginate returns a lexically sorted page of entries strictly after `last`,
 // and a relative RFC5988 Link value when further entries follow. `nRaw` is the
-// raw `n` query value: absent defaults to defaultPageSize, zero yields an empty
-// page (and no Link), malformed or negative values are rejected, and a positive
-// value above maxPageSize is capped. `path` is the request path the Link points
-// back at. The caller's slice is never mutated.
-func paginate(entries []string, nRaw, last, path string) (page []string, link string, err error) {
-	n, err := parsePageSize(nRaw)
+// raw `n` query value and `nPresent` reports whether the query actually carried
+// `n` at all: an ABSENT n defaults to defaultPageSize, while a PRESENT empty
+// value (`?n=`) is malformed and rejected — the two must never be conflated. A
+// present zero yields an empty page (and no Link), malformed or negative values
+// are rejected, and a positive value above maxPageSize is capped. `path` is the
+// request path the Link points back at. The caller's slice is never mutated.
+//
+// The explicit presence flag is the contract 3.8b passes from the HTTP layer
+// (via url.Values lookups); keeping it in the helper means an empty value can
+// never silently become a default page.
+func paginate(entries []string, nRaw string, nPresent bool, last, path string) (page []string, link string, err error) {
+	n, err := parsePageSize(nRaw, nPresent)
 	if err != nil {
 		return nil, "", err
 	}
@@ -49,9 +55,14 @@ func paginate(entries []string, nRaw, last, path string) (page []string, link st
 }
 
 // parsePageSize interprets a raw `n` query value against the pagination bounds.
-func parsePageSize(raw string) (int, error) {
-	if raw == "" {
+// `present` distinguishes an ABSENT n (default) from a PRESENT empty value,
+// which is malformed.
+func parsePageSize(raw string, present bool) (int, error) {
+	if !present {
 		return defaultPageSize, nil
+	}
+	if raw == "" {
+		return 0, fmt.Errorf("invalid page size %q", raw)
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {

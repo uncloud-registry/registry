@@ -331,6 +331,12 @@ func verifyRegistryTokenClaims(keys PublicKeySet, issuer, service, raw string) (
 		return nil, errors.New("registry token missing issued-at")
 	}
 
+	// The access list must be PRESENT. An absent/null list is not a legitimate
+	// empty credential — only an explicitly encoded empty list (`[]`, the
+	// login token) is — so a missing access claim can never be mistaken for it.
+	if claims.Access == nil {
+		return nil, errors.New("registry token access list is missing")
+	}
 	// Fail closed on any malformed, unknown, or duplicate scope representation.
 	for _, entry := range claims.Access {
 		if entry.Type != accessTypeRepo {
@@ -338,6 +344,11 @@ func verifyRegistryTokenClaims(keys PublicKeySet, issuer, service, raw string) (
 		}
 		if entry.Name == "" {
 			return nil, errors.New("registry token grants access to an empty repository name")
+		}
+		// A repository entry that grants no action is malformed, whether the
+		// empty list is encoded as `[]` or `null`.
+		if len(entry.Actions) == 0 {
+			return nil, fmt.Errorf("registry token grants no actions for repository %q", entry.Name)
 		}
 		if _, err := knownActions(entry.Actions, entry.Name); err != nil {
 			return nil, err
