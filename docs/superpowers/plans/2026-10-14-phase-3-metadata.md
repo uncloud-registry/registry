@@ -110,7 +110,14 @@ gateway health check. Selected when `GATEWAYS` is set; legacy `BEE_API_URL` path
 registry tests untouched; add a wiring test that pulls a manifest and blob from an in-memory store
 through the real handler. Check `cmd/registry/*_test.go` for tests pinned to `swarm.*` types.
 
-### 3.5 Control plane write path
+### 3.5 Control plane write path (split: 3.5a updater + stamper adapter, 3.5b wiring)
+
+**3.5a** (`internal/controlplane`, `internal/stamper` adapter): in-process `chunkstore.BatchStamper`
+over `stamper.Service.StampMany`; `ChunkRegistryFeedUpdater` implementing `RegistryFeedUpdater` over
+`docstore.FeedWriter` with a durable "feed created" record (migration 21, two-phase: pending row before
+the put, done after). **3.5b**: `Publisher.Documents` = `docstore.Files`, `FeedsReader`/`ResolveFeeds`
+= `docstore.FeedReader`, `FeedSigner` wiring and `cmd/controlplane` selection by gateway config; the
+stamps route stops requiring a Bee URL.
 
 In-process `BatchStamper` adapter over `stamper.Service` (key via the existing `KeySource`); a
 `Publisher` and `FeedSigner` variant built on `docstore.Files` and `docstore.FeedWriter`;
