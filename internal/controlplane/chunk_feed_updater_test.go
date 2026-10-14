@@ -15,6 +15,7 @@ import (
 
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
+	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/stamper"
 	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
@@ -605,5 +606,60 @@ func TestChunkFeedUpdaterOwnerMismatchZeroKeyAccess(t *testing.T) {
 		if err := upd.UpdateRegistryFeed(ctx, w.registry, foreign, randHexN(t, 32), w.batch, createOnly); err == nil {
 			t.Fatalf("createOnly=%v: a feed owned by another address must be refused", createOnly)
 		}
+	}
+}
+
+// The signer treats a resolvable feed as existing and may return success
+// without calling the updater, leaving the create record pending. The next
+// non-create update must reconcile that record, not wedge forever.
+func TestChunkFeedUpdaterRegularPromotesPendingWhenHeadIsTheRecordedCreate(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	putter := &storeThenFail{inner: mem}
+	hide := &hidingStore{inner: mem, hide: true}
+	upd := w.updater(putter, &docstore.FeedReader{Store: hide})
+
+	ref0, ref1 := randHexN(t, 32), randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, ref0, w.batch, true); !errors.Is(err, docstore.ErrOutcomeUnknown) {
+		t.Fatalf("ambiguous create: err = %v, want ErrOutcomeUnknown", err)
+	}
+	// The create landed; the signer sees it and never retries the create.
+	hide.setHide(false)
+	okPutter := w.updater(mem, &docstore.FeedReader{Store: mem})
+	if err := okPutter.UpdateRegistryFeed(ctx, w.registry, w.feed, ref1, w.batch, false); err != nil {
+		t.Fatalf("update over a pending record whose create landed: %v", err)
+	}
+	state, _, found, err := w.store.FeedCreated(ctx, w.registry.ID, w.topic)
+	if err != nil || !found || state != FeedCreateDone {
+		t.Fatalf("record: found=%v state=%q err=%v, want done", found, state, err)
+	}
+	latest, err := (&docstore.FeedReader{Store: mem}).LatestHex(ctx, w.owner, w.topic)
+	if err != nil || latest.Index != 1 || latest.Ref.String() != ref1 {
+		t.Fatalf("head = %+v (%v), want index 1 holding the update", latest, err)
+	}
+}
+
+func TestChunkFeedUpdaterRegularRefusesPendingWhenHeadIsNotTheRecordedCreate(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	upd := w.updater(mem, &docstore.FeedReader{Store: mem})
+
+	recorded := randHexN(t, 32)
+	if _, err := w.store.BeginFeedCreate(ctx, w.registry.ID, w.topic, recorded); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing landed: absent head, pending record.
+	err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, false)
+	if err == nil {
+		t.Fatal("update over a pending record with an absent head must be refused")
+	}
+	state, _, _, _ := w.store.FeedCreated(ctx, w.registry.ID, w.topic)
+	if state != FeedCreatePending {
+		t.Fatalf("record = %q, want still pending", state)
+	}
+	if _, perr := (&docstore.FeedReader{Store: mem}).LatestHex(ctx, w.owner, w.topic); !errors.Is(perr, resolve.ErrFeedNotFound) {
+		t.Fatalf("refused update must write nothing: lookup err = %v", perr)
 	}
 }

@@ -83,6 +83,18 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	if comps.chunk.signer.Feeds != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
 		t.Fatal("the signer must use the raw ChunkRegistryFeedUpdater, not the bootstrap wrapper")
 	}
+	// The bootstrap wrapper must wrap the SAME updater the signer uses: the
+	// per-feed mutex lives on that instance.
+	boot := comps.chunk.publisher.Feeds.(*controlplane.BootstrapFeedUpdater)
+	if boot.Inner != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
+		t.Fatal("the bootstrap wrapper must wrap the one shared ChunkRegistryFeedUpdater")
+	}
+	if comps.reconciler == nil || comps.reconciler.Feeds != controlplane.RegistryFeedUpdater(boot) {
+		t.Fatal("the reconciler must use the Publisher's bootstrap wrapper")
+	}
+	if comps.reconciler.Documents != comps.chunk.publisher.Documents {
+		t.Fatal("the reconciler must upload through the Publisher's object store")
+	}
 	ifs, ok := comps.internalHandler.(*controlplane.InternalFeedServer)
 	if !ok {
 		t.Fatalf("internal handler is %T, want *controlplane.InternalFeedServer", comps.internalHandler)

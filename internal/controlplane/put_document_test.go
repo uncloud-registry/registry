@@ -3,6 +3,8 @@ package controlplane
 import (
 	"context"
 	"testing"
+
+	"github.com/uncloud-registry/registry/internal/spec"
 )
 
 // recordingScopedStore implements BOTH ObjectStore and the registry-scoped
@@ -95,5 +97,46 @@ func TestPutDocumentFallsBackToPlainPut(t *testing.T) {
 	}
 	if store.putBatch != reg.DefaultStampBatchID {
 		t.Fatalf("plain Put batch = %q, want the registry default %q", store.putBatch, reg.DefaultStampBatchID)
+	}
+}
+
+type okFeeds struct{}
+
+func (okFeeds) UpdateRegistryFeed(context.Context, Registry, string, string, string, bool) error {
+	return nil
+}
+
+// Every Publisher method that uploads must use the registry-scoped seam, not
+// plain Put: reverting one call site back to Documents.Put would stamp with
+// the owner of whatever batch id it is given.
+func TestPublisherUploadsUseRegistryScopedSeam(t *testing.T) {
+	ctx := context.Background()
+	reg := Registry{ID: 5, DefaultStampBatchID: "b", Slug: "s", Host: "s.example.com", FeedOwnerAddress: "0x2d6bf4bca34d0dc21312aafd33486fafa932b63c"}
+	calls := map[string]func(Publisher) error{
+		"PublishRawAuthPolicy": func(p Publisher) error {
+			_, err := p.PublishRawAuthPolicy(ctx, reg, spec.AuthPolicyDocument{Version: 1, DefaultAccess: "deny"})
+			return err
+		},
+		"PublishRawStampPolicy": func(p Publisher) error {
+			_, err := p.PublishRawStampPolicy(ctx, reg, spec.StampPolicyDocument{Version: 1})
+			return err
+		},
+		"PublishAuthPolicy": func(p Publisher) error {
+			_, err := p.PublishAuthPolicy(ctx, reg, nil)
+			return err
+		},
+		"PublishStampPolicy": func(p Publisher) error {
+			_, err := p.PublishStampPolicy(ctx, reg, nil)
+			return err
+		},
+	}
+	for name, call := range calls {
+		store := &recordingScopedStore{}
+		if err := call(Publisher{Documents: store, Feeds: okFeeds{}}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !store.scopedCalled || store.putCalled || store.scopedRegID != reg.ID {
+			t.Fatalf("%s: scoped=%v plain=%v regID=%d, want scoped only for registry %d", name, store.scopedCalled, store.putCalled, store.scopedRegID, reg.ID)
+		}
 	}
 }

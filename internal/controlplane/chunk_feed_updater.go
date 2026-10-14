@@ -192,8 +192,18 @@ func (u *ChunkRegistryFeedUpdater) regular(ctx context.Context, registry Registr
 	if err != nil {
 		return dataFree("read create record", err)
 	}
-	if !found || state != FeedCreateDone {
+	if !found {
 		return errors.New("chunk feed updater: this control plane never created the feed; refusing a non-create update")
+	}
+	if state != FeedCreateDone {
+		// A pending create whose outcome was unknown. The caller (the feed
+		// signer) decides create vs update from what it can resolve, so it may
+		// legitimately move on once the create landed. Promote the record only
+		// when the head is index 0 holding the RECORDED create reference (the
+		// same proof createOnly requires); anything else stays refused.
+		if err := u.promotePending(ctx, registry, reader, feed, topicHex); err != nil {
+			return err
+		}
 	}
 	// Reconcile before writing: an earlier call whose outcome was unknown may
 	// have landed. When the head already carries this reference the update is
@@ -210,6 +220,37 @@ func (u *ChunkRegistryFeedUpdater) regular(ctx context.Context, registry Registr
 		return dataFree("update feed", werr)
 	}
 	return nil
+}
+
+// promotePending marks a pending create done iff index 0 of the feed holds the
+// recorded create reference. Absence, a different head, or a read error leave
+// the record pending and refuse the update (zero writes).
+func (u *ChunkRegistryFeedUpdater) promotePending(ctx context.Context, registry Registry, reader *docstore.FeedReader, feed, topicHex string) error {
+	refused := errors.New("chunk feed updater: a create for this feed is still pending; refusing a non-create update")
+	_, recorded, found, err := u.Store.FeedCreated(ctx, registry.ID, topicHex)
+	if err != nil {
+		return dataFree("read create record", err)
+	}
+	if !found {
+		return refused
+	}
+	owner, topic, perr := u.feedParts(feed)
+	if perr != nil {
+		return refused
+	}
+	upd, rerr := reader.Latest(ctx, owner, topic)
+	if rerr != nil {
+		if errors.Is(rerr, resolve.ErrFeedNotFound) {
+			return refused
+		}
+		return dataFree("lookup feed", rerr)
+	}
+	// Index 0 only: a later head means the create was superseded by writes
+	// this record never saw, so it cannot be proven to be ours.
+	if upd.Index != 0 || upd.Ref.String() != recorded {
+		return refused
+	}
+	return u.completeCreate(ctx, registry, topicHex)
 }
 
 // withWriter builds the signer and writer INSIDE the key callback (so the
