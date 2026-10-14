@@ -120,6 +120,10 @@ provisioning forever. Initial bootstrap writes must be create-only (and the reco
 failure without reading the feed; the updater now reconciles itself (3.5a), but 3.5b must keep the
 reconciler's stage-3 read-back through `FeedReader`.
 
+**Re-split of 3.5b:** **3.5b1** = adapters in `internal/controlplane` (chunk `ObjectStore`, bootstrap updater
+adapter), no wiring; **3.5b2** = config (`CHUNKSTORE_GATEWAYS` mutually exclusive with
+`CONTROLPLANE_BEE_API_URL`, internal listener pair required for either) and `cmd/controlplane` wiring.
+
 **3.5a** (`internal/controlplane`, `internal/stamper` adapter): in-process `chunkstore.BatchStamper`
 over `stamper.Service.StampMany`; `ChunkRegistryFeedUpdater` implementing `RegistryFeedUpdater` over
 `docstore.FeedWriter` with a durable "feed created" record (migration 21, two-phase: pending row before
