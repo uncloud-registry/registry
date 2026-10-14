@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -39,10 +41,16 @@ type FeedUpdate struct {
 }
 
 // ErrFeedAlreadyExists is the stable create-only outcome: the feed already held
-// an authenticated update at lookup time, or a concurrent creator won index 0
-// on the read-back. It is never a success and never an overwrite. It carries no
-// ref/index/owner data.
+// an authenticated update at lookup time, or the read-back showed another ref
+// at index 0. It is never a success. It carries no ref/index/owner data. It does
+// NOT promise that nothing was overwritten (see the FeedWriter preconditions).
 var ErrFeedAlreadyExists = errors.New("docstore: feed already exists")
+
+// ErrOutcomeUnknown marks every failure after the put started (put error,
+// verification exhausted, cancellation): the update MAY have committed. The
+// caller must read the feed and reconcile before retrying; a blind retry of a
+// regular update appends the same ref again at the next index.
+var ErrOutcomeUnknown = errors.New("docstore: feed update outcome unknown")
 
 // ErrFeedConflict is the non-create-only outcome of a lost slot: the expected
 // next index already holds another writer's update, or the feed advanced past
@@ -56,6 +64,22 @@ const (
 	defaultVerifyBackoff  = 200 * time.Millisecond
 )
 
+// PRECONDITIONS (the network gives no compare-and-swap):
+//   - Bee keeps no first-writer-wins slot for a single-owner chunk: a later stamp
+//     with a newer timestamp REPLACES a same-address SOC, even in an immutable
+//     batch, and different gateways may serve the old and the new version. So a
+//     lookup that says "not found" (a gateway can hide a head) followed by a put
+//     can overwrite a live head, and the read-back will then show the new value.
+//   - The CALLER is the authority: it must know whether the feed may be created
+//     (its own record of creation), and it must serialise all writers of a feed
+//     (one writer per feed across processes). Under those two rules the writer is
+//     correct; without them it can overwrite or fork a feed and still return nil.
+//   - Every error wrapping ErrOutcomeUnknown may have committed; read the feed and
+//     reconcile before retrying.
+//   - A later legitimate update landing before the read-back is reported as a
+//     conflict (the read-back sees only the latest index); with one writer per
+//     feed that cannot happen.
+//
 // FeedWriter signs and puts the next update of a Swarm sequence feed into a
 // chunk store, with no Bee node HTTP API. It is the writer counterpart of
 // FeedReader: the reader is the oracle that verifies what the writer wrote.
@@ -103,8 +127,10 @@ type FeedWriter struct {
 // reports success only once the read-back shows that index with this ref; a
 // different ref, or a later index, is ErrFeedConflict.
 //
-// Timestamps are strictly monotonic per feed: ts = max(Now().Unix(),
-// prev.Timestamp+1).
+// Timestamps (Unix seconds, as Bee uses) are ts = max(Now().Unix(),
+// prev.Timestamp+1) relative to the head this writer SAW; a rolled-back view can
+// yield a value not above a later published one, and a head at MaxInt64 is
+// refused rather than wrapped.
 //
 // A put error is returned wrapped with %w after a single read-back attempt: if
 // that read shows this update landed, the put is treated as an ambiguous
@@ -120,13 +146,13 @@ func (w *FeedWriter) Update(ctx context.Context, update FeedUpdate) error {
 	if err != nil {
 		return err
 	}
-	if w == nil || w.Signer == nil {
+	if w == nil || isNilDep(w.Signer) {
 		return errors.New("docstore: feed writer signer is not configured")
 	}
-	if w.Reader == nil {
+	if w.Reader == nil || isNilDep(w.Reader.Store) {
 		return errors.New("docstore: feed writer reader is not configured")
 	}
-	if w.Putter == nil {
+	if isNilDep(w.Putter) {
 		return errors.New("docstore: feed writer putter is not configured")
 	}
 	ownerAddr, err := w.Signer.EthereumAddress()
@@ -156,6 +182,9 @@ func (w *FeedWriter) Update(ctx context.Context, update FeedUpdate) error {
 	// 2. Strictly monotonic timestamp.
 	ts := w.now().Unix()
 	if prev != nil && ts <= prev.Timestamp {
+		if prev.Timestamp == math.MaxInt64 {
+			return errors.New("docstore: feed head timestamp is at its maximum; refusing to wrap")
+		}
 		ts = prev.Timestamp + 1
 	}
 
@@ -175,7 +204,7 @@ func (w *FeedWriter) Update(ctx context.Context, update FeedUpdate) error {
 		if w.readBack(ctx, ownerAddr, topic, next, ref) {
 			return nil
 		}
-		return fmt.Errorf("docstore: feed put: %w", err)
+		return fmt.Errorf("docstore: feed put: %w: %w", ErrOutcomeUnknown, err)
 	}
 
 	return w.verify(ctx, ownerAddr, topic, next, ref, update.CreateOnly)
@@ -233,7 +262,7 @@ func (w *FeedWriter) verify(ctx context.Context, owner common.Address, topic []b
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			if err := sleepContext(ctx, backoff); err != nil {
-				return fmt.Errorf("docstore: feed verify: %w", err)
+				return fmt.Errorf("docstore: feed verify: %w: %w", ErrOutcomeUnknown, err)
 			}
 		}
 		upd, err := w.Reader.Latest(ctx, owner, topic)
@@ -242,7 +271,7 @@ func (w *FeedWriter) verify(ctx context.Context, owner common.Address, topic []b
 				lastErr = err
 				continue
 			}
-			return fmt.Errorf("docstore: feed verify: %w", err)
+			return fmt.Errorf("docstore: feed verify: %w: %w", ErrOutcomeUnknown, err)
 		}
 		switch {
 		case upd.Index == index:
@@ -260,7 +289,7 @@ func (w *FeedWriter) verify(ctx context.Context, owner common.Address, topic []b
 	if lastErr == nil {
 		lastErr = errors.New("docstore: feed update was not observed in the store")
 	}
-	return fmt.Errorf("docstore: feed update not verified after %d attempts (retryable): %w", attempts, lastErr)
+	return fmt.Errorf("docstore: feed update not verified after %d attempts: %w: %w", attempts, ErrOutcomeUnknown, lastErr)
 }
 
 // lostSlot classifies a slot won by another writer (or a feed advanced past the
@@ -270,6 +299,20 @@ func (w *FeedWriter) lostSlot(createOnly bool) error {
 		return fmt.Errorf("docstore: feed update: %w", ErrFeedAlreadyExists)
 	}
 	return fmt.Errorf("docstore: feed update: %w", ErrFeedConflict)
+}
+
+// isNilDep reports a nil interface or an interface holding a nil pointer, so a
+// misconfigured writer fails with an error instead of a nil dereference.
+func isNilDep(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Interface, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // now returns the configured clock or time.Now.

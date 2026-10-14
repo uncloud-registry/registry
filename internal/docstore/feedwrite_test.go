@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -554,5 +555,232 @@ func TestFeedWriterHostileStoreCannotProveCreate(t *testing.T) {
 	}
 	if mem.Len() == 0 {
 		t.Fatal("the put should have happened")
+	}
+}
+
+// getCountingStore counts Gets so a test can prove a rejected update read nothing.
+type getCountingStore struct {
+	*chunkstore.Memory
+	mu   sync.Mutex
+	gets int
+}
+
+func (s *getCountingStore) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	s.mu.Lock()
+	s.gets++
+	s.mu.Unlock()
+	return s.Memory.Get(ctx, a)
+}
+
+type countingPutter struct {
+	next storage.Putter
+	mu   sync.Mutex
+	puts int
+}
+
+func (p *countingPutter) Put(ctx context.Context, ch swarm.Chunk) error {
+	p.mu.Lock()
+	p.puts++
+	p.mu.Unlock()
+	return p.next.Put(ctx, ch)
+}
+
+// TestFeedWriterValidationReadsAndWritesNothing: every validation failure does
+// zero Gets and zero Puts (a Memory length check cannot see an overwrite).
+func TestFeedWriterValidationReadsAndWritesNothing(t *testing.T) {
+	signer, owner := newSigner(t)
+	otherSigner, _ := newSigner(t)
+	topic := testTopic()
+	good := feedString(owner, topic)
+	ref := strings.Repeat("ab", 32)
+	cases := []struct {
+		name   string
+		signer beecrypto.Signer
+		upd    FeedUpdate
+	}{
+		{"bad feed", signer, FeedUpdate{Feed: "feed://x/y", Ref: ref}},
+		{"short ref", signer, FeedUpdate{Feed: good, Ref: ref[:62]}},
+		{"non-hex ref", signer, FeedUpdate{Feed: good, Ref: strings.Repeat("zz", 32)}},
+		{"empty ref", signer, FeedUpdate{Feed: good}},
+		{"wrong owner", otherSigner, FeedUpdate{Feed: good, Ref: ref}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &getCountingStore{Memory: chunkstore.NewMemory()}
+			cp := &countingPutter{next: stampingStore{st.Memory}}
+			w := &FeedWriter{Reader: &FeedReader{Store: st}, Putter: cp, Signer: tc.signer}
+			if err := w.Update(context.Background(), tc.upd); err == nil {
+				t.Fatal("want an error")
+			}
+			if st.gets != 0 || cp.puts != 0 {
+				t.Fatalf("gets=%d puts=%d, want 0 and 0", st.gets, cp.puts)
+			}
+		})
+	}
+}
+
+// TestFeedWriterTypedNilDependencies: a typed-nil signer or putter is a clean
+// error before any store access, not a panic.
+func TestFeedWriterTypedNilDependencies(t *testing.T) {
+	signer, owner := newSigner(t)
+	ref := strings.Repeat("ab", 32)
+	upd := FeedUpdate{Feed: feedString(owner, testTopic()), Ref: ref}
+	mem := chunkstore.NewMemory()
+	var nilSigner *typedNilSigner
+	var nilPutter *countingPutter
+	cases := map[string]*FeedWriter{
+		"signer": {Reader: &FeedReader{Store: mem}, Putter: stampingStore{mem}, Signer: nilSigner},
+		"putter": {Reader: &FeedReader{Store: mem}, Putter: nilPutter, Signer: signer},
+	}
+	for name, w := range cases {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic: %v", r)
+				}
+			}()
+			if err := w.Update(context.Background(), upd); err == nil {
+				t.Fatal("want an error")
+			}
+		})
+	}
+}
+
+type typedNilSigner struct{ beecrypto.Signer }
+
+// TestFeedWriterTimestampOverflow: a head whose timestamp is MaxInt64 cannot be
+// followed by prev+1 (it would wrap negative); the writer refuses cleanly and
+// puts nothing.
+func TestFeedWriterTimestampOverflow(t *testing.T) {
+	signer, owner := newSigner(t)
+	topic := testTopic()
+	mem := chunkstore.NewMemory()
+	p, err := feeds.NewPutter(stampingStore{mem}, signer, topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := BuildPayload(math.MaxInt64, refAt(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Put(context.Background(), seqIndex(0), payload); err != nil {
+		t.Fatal(err)
+	}
+	cp := &countingPutter{next: stampingStore{mem}}
+	w := &FeedWriter{Reader: &FeedReader{Store: mem}, Putter: cp, Signer: signer}
+	if err := w.Update(context.Background(), FeedUpdate{Feed: feedString(owner, topic), Ref: strings.Repeat("cd", 32)}); err == nil {
+		t.Fatal("want an error")
+	}
+	if cp.puts != 0 {
+		t.Fatalf("puts = %d, want 0", cp.puts)
+	}
+}
+
+// TestFeedWriterOutcomeUnknown: every failure AFTER the put started may have
+// committed; it must be classifiable so the caller reconciles before retrying.
+func TestFeedWriterOutcomeUnknown(t *testing.T) {
+	signer, owner := newSigner(t)
+	topic := testTopic()
+	ref := strings.Repeat("ab", 32)
+	upd := FeedUpdate{Feed: feedString(owner, topic), Ref: ref, CreateOnly: true}
+	boom := errors.New("boom")
+
+	t.Run("put error", func(t *testing.T) {
+		mem := chunkstore.NewMemory()
+		w := &FeedWriter{Reader: &FeedReader{Store: mem}, Putter: errPutter{boom}, Signer: signer}
+		err := w.Update(context.Background(), upd)
+		if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown wrapping the put error", err)
+		}
+	})
+	t.Run("verify exhausted", func(t *testing.T) {
+		mem := chunkstore.NewMemory()
+		hide := &hideAlwaysStore{Memory: mem, addr: feedUpdateAddr(t, owner, topic, 0)}
+		w := &FeedWriter{Reader: &FeedReader{Store: hide}, Putter: stampingStore{mem}, Signer: signer, VerifyAttempts: 2, VerifyBackoff: time.Millisecond}
+		if err := w.Update(context.Background(), upd); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown", err)
+		}
+	})
+	t.Run("cancel during verify", func(t *testing.T) {
+		mem := chunkstore.NewMemory()
+		ctx, cancel := context.WithCancel(context.Background())
+		hide := &hideAlwaysStore{Memory: mem, addr: feedUpdateAddr(t, owner, topic, 0)}
+		cp := cancelAfterPutPutter{next: stampingStore{mem}, cancel: cancel}
+		w := &FeedWriter{Reader: &FeedReader{Store: hide}, Putter: cp, Signer: signer, VerifyAttempts: 3, VerifyBackoff: time.Hour}
+		err := w.Update(ctx, upd)
+		if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want ErrOutcomeUnknown and context.Canceled", err)
+		}
+	})
+	t.Run("definite outcomes are not unknown", func(t *testing.T) {
+		mem := chunkstore.NewMemory()
+		w := newTestWriter(mem, signer, nil)
+		if err := w.Update(context.Background(), upd); err != nil {
+			t.Fatal(err)
+		}
+		err := w.Update(context.Background(), upd)
+		if !errors.Is(err, ErrFeedAlreadyExists) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("err = %v, want ErrFeedAlreadyExists only", err)
+		}
+	})
+}
+
+type cancelAfterPutPutter struct {
+	next   storage.Putter
+	cancel context.CancelFunc
+}
+
+func (p cancelAfterPutPutter) Put(ctx context.Context, ch swarm.Chunk) error {
+	err := p.next.Put(ctx, ch)
+	p.cancel()
+	return err
+}
+
+// hideFirstNGetsAt hides one address for its first n Gets, modelling a gateway
+// that withholds an existing head from the pre-write lookup only.
+type hideFirstNGetsAt struct {
+	*chunkstore.Memory
+	addr swarm.Address
+	mu   sync.Mutex
+	n    int
+}
+
+func (s *hideFirstNGetsAt) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	if a.Equal(s.addr) {
+		s.mu.Lock()
+		hide := s.n > 0
+		if hide {
+			s.n--
+		}
+		s.mu.Unlock()
+		if hide {
+			return nil, storage.ErrNotFound
+		}
+	}
+	return s.Memory.Get(ctx, a)
+}
+
+// TestFeedWriterCreateOnlyCannotDetectHiddenHead pins the documented limit:
+// when the lookup is served a stale not-found for a head that exists, the writer
+// overwrites it and the read-back (which sees the new chunk) reports success.
+// The network has no compare-and-swap, so create eligibility must come from the
+// caller's own authoritative record. This test fails if the limit is ever
+// removed, so the doc comment is updated with it.
+func TestFeedWriterCreateOnlyCannotDetectHiddenHead(t *testing.T) {
+	signer, owner := newSigner(t)
+	topic := testTopic()
+	mem := chunkstore.NewMemory()
+	first := newTestWriter(mem, signer, nil)
+	if err := first.Update(context.Background(), FeedUpdate{Feed: feedString(owner, topic), Ref: strings.Repeat("aa", 32), CreateOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	st := &hideFirstNGetsAt{Memory: mem, addr: feedUpdateAddr(t, owner, topic, 0), n: 1}
+	w := &FeedWriter{Reader: &FeedReader{Store: st}, Putter: stampingStore{mem}, Signer: signer}
+	err := w.Update(context.Background(), FeedUpdate{Feed: feedString(owner, topic), Ref: strings.Repeat("bb", 32), CreateOnly: true})
+	if err != nil {
+		t.Fatalf("err = %v: the documented limit is that a hidden head is overwritten and reported as created", err)
+	}
+	if got := mustLatest(t, &FeedReader{Store: mem}, owner, topic).Ref.String(); got != strings.Repeat("bb", 32) {
+		t.Fatalf("head = %s, want the overwriting ref", got)
 	}
 }
