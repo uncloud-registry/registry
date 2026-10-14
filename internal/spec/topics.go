@@ -12,6 +12,7 @@ const (
 	authPolicyTopicPrefix  = "v1:policy:auth"
 	stampPolicyTopicPrefix = "v1:policy:stamp"
 	repoStateTopicPrefix   = "v1:repo:"
+	repoIndexTopicPrefix   = "v1:repos"
 )
 
 func AuthPolicyFeedRef(owner string) string {
@@ -24,6 +25,12 @@ func StampPolicyFeedRef(owner string) string {
 
 func RepoStateFeedRef(owner string, repo string) string {
 	return TopicFeedRef(owner, repoStateTopicPrefix+repo)
+}
+
+// RepoIndexFeedRef is the feed that carries the RepoIndexDocument (the catalog
+// source). The logical topic is fixed per registry, unlike a repo state feed.
+func RepoIndexFeedRef(owner string) string {
+	return TopicFeedRef(owner, repoIndexTopicPrefix)
 }
 
 func TopicFeedRef(owner string, logicalTopic string) string {
