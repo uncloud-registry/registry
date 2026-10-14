@@ -63,11 +63,18 @@ type Reservation struct {
 	Reused        bool
 }
 
-// Options tunes a Service. Now defaults to time.Now, IdleEvict to 10 minutes
-// and MaxWait to 30 seconds.
+// Options tunes a Service. Now defaults to time.Now, IdleEvict to 10 minutes,
+// KeepWarm to 24 hours and MaxWait to 30 seconds.
 type Options struct {
 	Now       func() time.Time
 	IdleEvict time.Duration
+	// KeepWarm protects a recently used batch from idle eviction: a batch that
+	// Prewarm loaded or that committed a successful reserve is never evicted by
+	// idleness until KeepWarm has passed. It defaults to 24 hours (a warming
+	// batch must survive a quiet period, or the cold-load stall returns). A
+	// NEGATIVE value disables the protection and restores the plain IdleEvict
+	// behaviour; the zero value selects the 24-hour default.
+	KeepWarm time.Duration
 	// MaxWait is a SOFT retry budget, checked only between attempts, not a hard
 	// wall-clock bound. A single BEGIN IMMEDIATE may block for the connection's
 	// busy_timeout before the loop can check MaxWait, and modernc does not
@@ -142,6 +149,11 @@ type batchState struct {
 	// back forces a reload even when max(seq) is unchanged.
 	lastFloorEpoch int64
 	lastUse        time.Time
+	// warmUntil is the instant before which idle eviction must leave this state
+	// resident. It is set by Prewarm for every batch it loads and, after a
+	// SUCCESSFUL reserve commit only, to now+KeepWarm (a negative KeepWarm
+	// yields a past instant and so disables the protection).
+	warmUntil time.Time
 }
 
 // reset drops the cached derivation; the next Reserve rebuilds it from the DB.
@@ -159,12 +171,17 @@ type Service struct {
 	db        *sql.DB
 	now       func() time.Time
 	idleEvict time.Duration
+	keepWarm  time.Duration
 	maxWait   time.Duration
 	maxTail   uint64
 	writeGate sync.Locker
 
 	mu     sync.Mutex
 	states map[[32]byte]*batchState
+
+	// loads counts how many times ensureLoaded actually ran deriveState (a cold
+	// or stale reload). It is unexported and only read for tests.
+	loads atomic.Int64
 
 	// snapMu guards snapBatches, the per-batch snapshot locks shared by every
 	// Snapshotter built on this Service.
@@ -205,6 +222,11 @@ type Service struct {
 	// returns without committing, then the retry may delegate to the real
 	// commit). Production never sets it.
 	commitExec func(ctx context.Context, c *sql.Conn) error
+	// prewarmHook is TEST-ONLY: Prewarm calls it immediately before loading a
+	// batch's state, while that batch's mutex is held, and runs the returned
+	// callback (when non-nil) after the load. A test uses it to cancel a context
+	// mid-load or to count how many loads overlap. Production never sets it.
+	prewarmHook func() func()
 }
 
 // NewService builds a reservation Service. Idle batches are evicted lazily by a
@@ -214,6 +236,7 @@ func NewService(db *sql.DB, opts Options) *Service {
 		db:        db,
 		now:       opts.Now,
 		idleEvict: opts.IdleEvict,
+		keepWarm:  opts.KeepWarm,
 		maxWait:   opts.MaxWait,
 		maxTail:   opts.MaxTail,
 		writeGate: opts.WriteGate,
@@ -230,11 +253,145 @@ func NewService(db *sql.DB, opts Options) *Service {
 	if s.idleEvict <= 0 {
 		s.idleEvict = 10 * time.Minute
 	}
+	if s.keepWarm == 0 {
+		s.keepWarm = 24 * time.Hour
+	}
 	if s.maxWait <= 0 {
 		s.maxWait = 30 * time.Second
 	}
 	return s
 }
+
+// PrewarmResult reports what a Prewarm call did. Batches and Rows count the
+// batches successfully loaded and the reservation rows they cover; Failed
+// counts batches whose load failed (their errors are joined into the returned
+// error); Duration is the wall-clock time the call took.
+type PrewarmResult struct {
+	Batches  int
+	Rows     int
+	Failed   int
+	Duration time.Duration
+}
+
+// Prewarm eagerly loads the in-memory state for every batch whose expires_at is
+// NULL or still in the future, so the first Reserve on a batch never pays the
+// cold-load cost inside the shared write gate. Batches are loaded ONE AT A TIME
+// on a plain connection (a load is a read: no write gate and no writeTx), with
+// the per-batch mutex held as for a reserve. A failure on one batch is recorded
+// and joined with the others; it does not stop the rest. Context cancellation
+// stops immediately with ctx.Err(). Prewarm never runs the restore guard and
+// never touches the sink. A load it performs also sets the batch's warmUntil, so
+// a prewarmed batch is not idle-evicted before KeepWarm passes.
+func (s *Service) Prewarm(ctx context.Context) (PrewarmResult, error) {
+	start := time.Now()
+	var res PrewarmResult
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	batches, err := s.listWarmBatches(ctx, s.now())
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return res, cerr
+		}
+		return res, err
+	}
+
+	var errs []error
+	for _, b := range batches {
+		if err := ctx.Err(); err != nil {
+			res.Duration = time.Since(start)
+			return res, err
+		}
+		rows, err := s.prewarmOne(ctx, b)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				res.Duration = time.Since(start)
+				return res, cerr
+			}
+			res.Failed++
+			errs = append(errs, fmt.Errorf("stamper: prewarm: batch %x: %w", b.ID, err))
+			continue
+		}
+		res.Batches++
+		res.Rows += rows
+	}
+	res.Duration = time.Since(start)
+	return res, errors.Join(errs...)
+}
+
+// listWarmBatches returns every batch that is not expired as of now, ordered by
+// batch id for determinism. An unparsable expires_at is a hard error, like
+// readBatch treats it.
+func (s *Service) listWarmBatches(ctx context.Context, now time.Time) ([]Batch, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`select batch_id, depth, bucket_depth, expires_at from stamp_batches order by batch_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Batch
+	for rows.Next() {
+		var raw []byte
+		var depth, bucketDepth int
+		var expires sql.NullString
+		if err := rows.Scan(&raw, &depth, &bucketDepth, &expires); err != nil {
+			return nil, err
+		}
+		if len(raw) != 32 {
+			return nil, fmt.Errorf("stamper: prewarm: stored batch_id has length %d, want 32", len(raw))
+		}
+		var id [32]byte
+		copy(id[:], raw)
+		b := Batch{ID: id, Depth: uint8(depth), BucketDepth: uint8(bucketDepth), Immutable: true}
+		if expires.Valid {
+			exp, perr := time.Parse(time.RFC3339, expires.String)
+			if perr != nil {
+				return nil, fmt.Errorf("stamper: prewarm: batch %x: unparsable expires_at %q: %w", id, expires.String, perr)
+			}
+			if !exp.After(now) {
+				continue // expired: skip, do not warm
+			}
+			b.ExpiresAt = &exp
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// prewarmOne loads one batch's state and returns its cached row count. The
+// per-batch mutex is held across the load, so a concurrent Reserve on the same
+// batch blocks rather than observing a half-built state.
+func (s *Service) prewarmOne(ctx context.Context, b Batch) (int, error) {
+	now := s.now()
+	st := s.acquire(b.ID, now)
+	defer st.mu.Unlock()
+
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+
+	var after func()
+	if s.prewarmHook != nil {
+		after = s.prewarmHook()
+	}
+	err = s.ensureLoaded(ctx, c, st, b)
+	if after != nil {
+		after()
+	}
+	if err != nil {
+		return 0, err
+	}
+	st.warmUntil = now.Add(s.keepWarm)
+	return len(st.byID), nil
+}
+
+// loadCount reports how many cold/stale state reloads have run. Test-only.
+func (s *Service) loadCount() int { return int(s.loads.Load()) }
 
 // snapshotBatchFor returns the per-batch snapshot state, creating it on first
 // use. Entries are never removed, so callers may wait on its mutex without
@@ -347,7 +504,7 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 		if err != nil {
 			return nil, err
 		}
-		if err := ensureLoaded(ctx, c, st, batch); err != nil {
+		if err := s.ensureLoaded(ctx, c, st, batch); err != nil {
 			return nil, err
 		}
 		res, fold, err := st.reserve(ctx, c, batch, items)
@@ -388,6 +545,10 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 				s.foldHook()
 			}
 			fold()
+			// A successful commit counts as "stamped recently": extend the
+			// keep-warm window. A failed or refused reserve never reaches this
+			// callback, so it does not extend the window.
+			st.warmUntil = s.now().Add(s.keepWarm)
 		}, nil
 	})
 	if err != nil {
@@ -421,7 +582,10 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 	return out, timestamps, nil
 }
 
-// sweepIdle drops cached batches whose last use is older than IdleEvict.
+// sweepIdle drops cached batches whose last use is older than IdleEvict, except
+// those still inside their keep-warm window (warmUntil). A batch that never
+// stamps is evicted KeepWarm after start; a batch that stamped within KeepWarm
+// is never evicted by idleness.
 func (s *Service) sweepIdle(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -429,7 +593,7 @@ func (s *Service) sweepIdle(now time.Time) {
 		if !st.mu.TryLock() {
 			continue
 		}
-		if now.Sub(st.lastUse) >= s.idleEvict {
+		if now.Sub(st.lastUse) >= s.idleEvict && !st.warmUntil.After(now) {
 			delete(s.states, id)
 		}
 		st.mu.Unlock()
@@ -485,8 +649,9 @@ func readBatch(ctx context.Context, c *sql.Conn, batchID [32]byte, now time.Time
 // ensureLoaded builds the cached state, or rebuilds it when the stored sequence
 // has moved behind the service's back. The max(seq) and max(floor epoch) probes
 // are the stale checks: a floor appended behind the service's back is noticed
-// even when no reservation row changed.
-func ensureLoaded(ctx context.Context, c *sql.Conn, st *batchState, batch Batch) error {
+// even when no reservation row changed. A rebuild (a cold or stale load) bumps
+// the loads counter for tests.
+func (s *Service) ensureLoaded(ctx context.Context, c *sql.Conn, st *batchState, batch Batch) error {
 	var dbMax int64
 	if err := c.QueryRowContext(ctx,
 		`select coalesce(max(seq), 0) from stamp_items where batch_id = ?`, batch.ID[:]).Scan(&dbMax); err != nil {
@@ -500,6 +665,7 @@ func ensureLoaded(ctx context.Context, c *sql.Conn, st *batchState, batch Batch)
 	if st.loaded && dbMax == st.lastSeq && dbEpoch == st.lastFloorEpoch {
 		return nil
 	}
+	s.loads.Add(1)
 	lastSeq, lastEpoch, counts, byID, err := deriveState(ctx, c, batch.ID, batch.BucketDepth, batch.Depth)
 	if err != nil {
 		return err

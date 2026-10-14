@@ -618,6 +618,7 @@ func TestReserveLazyLoadAndEviction(t *testing.T) {
 	svc := NewService(db, Options{
 		Now:       func() time.Time { return clock },
 		IdleEvict: time.Minute,
+		KeepWarm:  -1, // pin the pre-keep-warm idle behaviour this test checks
 	})
 	ctx := context.Background()
 
