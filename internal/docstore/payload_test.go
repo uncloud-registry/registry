@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/ethersphere/bee/v2/pkg/cac"
@@ -22,7 +23,10 @@ func TestBuildPayloadLayout(t *testing.T) {
 	ts := int64(0x0102030405060708)
 	ref := testRef(0xAB)
 
-	p := BuildPayload(ts, ref)
+	p, err := BuildPayload(ts, ref)
+	if err != nil {
+		t.Fatalf("BuildPayload: %v", err)
+	}
 
 	if len(p) != 40 {
 		t.Fatalf("payload length = %d, want 40", len(p))
@@ -35,11 +39,21 @@ func TestBuildPayloadLayout(t *testing.T) {
 	}
 }
 
+func TestBuildPayloadRejectsNegativeTimestamp(t *testing.T) {
+	if _, err := BuildPayload(-1, testRef(0x01)); !errors.Is(err, ErrMalformedFeed) {
+		t.Fatalf("err = %v, want ErrMalformedFeed", err)
+	}
+}
+
 func TestParsePayloadRoundTrip(t *testing.T) {
-	ts := int64(-1234567890)
+	ts := int64(1234567890)
 	ref := testRef(0x5C)
 
-	wrapped, err := cac.New(BuildPayload(ts, ref))
+	payload, err := BuildPayload(ts, ref)
+	if err != nil {
+		t.Fatalf("BuildPayload: %v", err)
+	}
+	wrapped, err := cac.New(payload)
 	if err != nil {
 		t.Fatalf("cac.New: %v", err)
 	}
@@ -80,6 +94,18 @@ func TestParsePayloadRejectsWrongSpan(t *testing.T) {
 	data := make([]byte, 48)
 	binary.LittleEndian.PutUint64(data[:8], 39)
 	wrapped := swarm.NewChunk(swarm.NewAddress(bytes.Repeat([]byte{0x01}, swarm.HashSize)), data)
+	if _, _, err := ParsePayload(wrapped); !errors.Is(err, ErrMalformedFeed) {
+		t.Fatalf("err = %v, want ErrMalformedFeed", err)
+	}
+}
+
+func TestParsePayloadRejectsTimestampOverflow(t *testing.T) {
+	// A timestamp whose unsigned value exceeds math.MaxInt64 cannot round-trip
+	// through int64 without going negative, so it is rejected.
+	data := make([]byte, 48)
+	binary.LittleEndian.PutUint64(data[:8], 40)
+	binary.BigEndian.PutUint64(data[8:16], math.MaxUint64)
+	wrapped := swarm.NewChunk(swarm.NewAddress(bytes.Repeat([]byte{0x02}, swarm.HashSize)), data)
 	if _, _, err := ParsePayload(wrapped); !errors.Is(err, ErrMalformedFeed) {
 		t.Fatalf("err = %v, want ErrMalformedFeed", err)
 	}

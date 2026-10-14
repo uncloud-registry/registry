@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
@@ -49,18 +50,28 @@ const (
 // BuildPayload returns the 40-byte legacy feed payload (big-endian timestamp
 // followed by the 32-byte reference) that feeds.Putter wraps in a
 // content-addressed chunk, adding the 8-byte span.
-func BuildPayload(ts int64, ref swarm.Address) []byte {
+//
+// ts is a non-negative Unix time, in seconds or nanoseconds depending on the
+// caller; it is written as an unsigned 64-bit big-endian value. A negative
+// timestamp cannot be represented faithfully and is rejected with
+// ErrMalformedFeed rather than silently wrapped.
+func BuildPayload(ts int64, ref swarm.Address) ([]byte, error) {
+	if ts < 0 {
+		return nil, fmt.Errorf("docstore: feed payload timestamp must be non-negative: %w", ErrMalformedFeed)
+	}
 	p := make([]byte, payloadSize)
 	binary.BigEndian.PutUint64(p[:8], uint64(ts))
 	copy(p[8:], ref.Bytes())
-	return p
+	return p, nil
 }
 
 // ParsePayload strictly decodes the wrapped (CAC) data of a feed update chunk.
 // Only the 48-byte unencrypted legacy form — an 8-byte little-endian span equal
 // to 40, an 8-byte big-endian timestamp, and a 32-byte reference — is accepted.
 // The 80-byte encrypted form and every other length, as well as a 48-byte chunk
-// whose span is not 40, are ErrMalformedFeed.
+// whose span is not 40, are ErrMalformedFeed. A timestamp whose unsigned value
+// exceeds math.MaxInt64 does not fit int64 and is rejected rather than
+// silently wrapping negative.
 func ParsePayload(wrapped swarm.Chunk) (int64, swarm.Address, error) {
 	if wrapped == nil {
 		return 0, swarm.ZeroAddress, ErrMalformedFeed
@@ -72,7 +83,11 @@ func ParsePayload(wrapped swarm.Chunk) (int64, swarm.Address, error) {
 	if binary.LittleEndian.Uint64(data[:swarm.SpanSize]) != payloadSize {
 		return 0, swarm.ZeroAddress, ErrMalformedFeed
 	}
-	ts := int64(binary.BigEndian.Uint64(data[swarm.SpanSize : swarm.SpanSize+8]))
+	raw := binary.BigEndian.Uint64(data[swarm.SpanSize : swarm.SpanSize+8])
+	if raw > math.MaxInt64 {
+		return 0, swarm.ZeroAddress, ErrMalformedFeed
+	}
+	ts := int64(raw)
 	ref := swarm.NewAddress(append([]byte(nil), data[swarm.SpanSize+8:]...))
 	return ts, ref, nil
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,23 +21,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/publish"
 	"github.com/uncloud-registry/registry/internal/resolve"
 )
-
-// seqIndex is a test-local feeds.Index with the exact sequence encoding
-// (8-byte big-endian uint64) so Bee's own feeds.NewPutter/feeds.Id derive the
-// identical feed update addresses that sequence.NewAsyncFinder probes.
-type seqIndex uint64
-
-func (i seqIndex) MarshalBinary() ([]byte, error) {
-	b := make([]byte, 8)
-	binary.BigEndian.PutUint64(b, uint64(i))
-	return b, nil
-}
-
-func (i seqIndex) Next(_ int64, _ uint64) feeds.Index { return i + 1 }
-
-func (i seqIndex) String() string { return strconv.FormatUint(uint64(i), 10) }
-
-var _ feeds.Index = seqIndex(0)
 
 // stampingStore puts the chunk into the in-memory store with a dummy non-nil
 // stamp; chunkstore.Memory rejects stamp-less chunks, but the reader never
@@ -114,7 +96,11 @@ func writeUpdates(t *testing.T, store *chunkstore.Memory, signer beecrypto.Signe
 	refs := make([]swarm.Address, n)
 	for i := 0; i < n; i++ {
 		refs[i] = refAt(i)
-		if err := p.Put(context.Background(), seqIndex(i), BuildPayload(int64(1000+i), refs[i])); err != nil {
+		payload, err := BuildPayload(int64(1000+i), refs[i])
+		if err != nil {
+			t.Fatalf("build payload %d: %v", i, err)
+		}
+		if err := p.Put(context.Background(), seqIndex(i), payload); err != nil {
 			t.Fatalf("put update %d: %v", i, err)
 		}
 	}
@@ -181,7 +167,11 @@ func TestLatestRejectsForeignFeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("foreign putter: %v", err)
 	}
-	if err := pB.Put(context.Background(), seqIndex(0), BuildPayload(7, refAt(0))); err != nil {
+	payload, err := BuildPayload(7, refAt(0))
+	if err != nil {
+		t.Fatalf("build foreign payload: %v", err)
+	}
+	if err := pB.Put(context.Background(), seqIndex(0), payload); err != nil {
 		t.Fatalf("foreign put: %v", err)
 	}
 	addrB, err := feeds.New(topicB, ownerB).Update(seqIndex(0)).Address()
@@ -240,7 +230,7 @@ func TestResolveFeedBadStringNoLookup(t *testing.T) {
 		"feed://" + strings.Repeat("a", 40) + "/" + strings.Repeat("A", 64),
 	}
 	for _, s := range bad {
-		if _, err := r.ResolveFeed(context.Background(), s); !errors.Is(err, publish.ErrNotCanonicalFeed) {
+		if _, err := r.ResolveFeed(context.Background(), s); !errors.Is(err, ErrNotCanonicalFeed) {
 			t.Fatalf("feed %q: err = %v, want ErrNotCanonicalFeed", s, err)
 		}
 	}
