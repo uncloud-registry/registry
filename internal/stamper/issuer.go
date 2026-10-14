@@ -702,7 +702,7 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 	counts := make([]uint32, 1<<bucketDepth)
 	byID := map[[32]byte]slot{}
 	upper := uint32(1) << (depth - bucketDepth)
-	var lastSeq, lastEpoch int64
+	var lastSeq int64
 
 	rows, err := c.QueryContext(ctx,
 		`select seq, id_addr, addr, bucket, idx from stamp_items where batch_id = ?`, batchID[:])
@@ -744,21 +744,44 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 		return 0, 0, nil, nil, err
 	}
 
-	floorRows, err := c.QueryContext(ctx,
-		`select epoch, floors from stamp_floors where batch_id = ?`, batchID[:])
+	lastEpoch, err := foldBucketFloors(ctx, c, batchID, counts)
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
+	return lastSeq, lastEpoch, counts, byID, nil
+}
+
+// rowQueryer is the query subset shared by *sql.DB and *sql.Conn, so the floor
+// fold can run both inside a write transaction (deriveState) and directly on the
+// pool (Usage).
+type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// foldBucketFloors folds every stamp_floors epoch for batchID into counts with an
+// elementwise max and returns the highest epoch seen. A floor is a lower bound on
+// the next index, so it can only raise a counter (never lower it); a floor above
+// the bucket's capacity is accepted here and surfaces as ErrBucketFull at
+// reservation time. This is the ONE copy of the floor logic, shared by
+// deriveState (the reservation cache) and Usage (the dashboard read) so the two
+// can never drift.
+func foldBucketFloors(ctx context.Context, q rowQueryer, batchID [32]byte, counts []uint32) (int64, error) {
+	floorRows, err := q.QueryContext(ctx,
+		`select epoch, floors from stamp_floors where batch_id = ?`, batchID[:])
+	if err != nil {
+		return 0, err
+	}
 	defer floorRows.Close()
 	wantLen := 4 * len(counts)
+	var lastEpoch int64
 	for floorRows.Next() {
 		var epoch int64
 		var blob []byte
 		if err := floorRows.Scan(&epoch, &blob); err != nil {
-			return 0, 0, nil, nil, err
+			return 0, err
 		}
 		if len(blob) != wantLen {
-			return 0, 0, nil, nil, fmt.Errorf("stamper: batch %x: stored floor epoch %d has length %d, want %d", batchID, epoch, len(blob), wantLen)
+			return 0, fmt.Errorf("stamper: batch %x: stored floor epoch %d has length %d, want %d", batchID, epoch, len(blob), wantLen)
 		}
 		for b := range counts {
 			v := binary.LittleEndian.Uint32(blob[b*4:])
@@ -771,9 +794,9 @@ func deriveState(ctx context.Context, c *sql.Conn, batchID [32]byte, bucketDepth
 		}
 	}
 	if err := floorRows.Err(); err != nil {
-		return 0, 0, nil, nil, err
+		return 0, err
 	}
-	return lastSeq, lastEpoch, counts, byID, nil
+	return lastEpoch, nil
 }
 
 // reserve computes reservations against the cached state plus a per-call
