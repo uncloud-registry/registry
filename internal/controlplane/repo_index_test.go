@@ -652,3 +652,50 @@ type errResolver struct{}
 func (errResolver) ResolveFeed(context.Context, string) (string, error) {
 	return "", errors.New("gateway exploded")
 }
+
+// An update that LANDED but was never confirmed, followed by a temporarily
+// hidden head, must neither drop the landed repo nor wedge the index: the
+// recorded intended document is the base while the head is absent.
+func TestRepoIndexWriterLandedUnconfirmedThenHiddenKeepsLandedRepo(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	feed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+
+	feeds.landButFailNext()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected lost outcome")
+	}
+	landed := feeds.Feeds[feed]
+	delete(feeds.Feeds, feed) // the gateway hides it for now
+
+	if err := w.EnsureRepo(ctx, reg, "b", spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("hidden head after a landed update must not wedge: %v", err)
+	}
+	got := readRepoIndex(t, objs, feeds, reg)
+	if _, ok := got.Repos["a"]; !ok || len(got.Repos) != 2 {
+		t.Fatalf("repos = %v, want the landed repo a plus b", got.Repos)
+	}
+	// The landed head reappearing later (a stale view) is refused, not extended.
+	feeds.Feeds[feed] = landed
+	if err := w.EnsureRepo(ctx, reg, "c", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoIndexStale) {
+		t.Fatalf("stale landed head: err = %v, want ErrRepoIndexStale", err)
+	}
+}
+
+// A hidden head with an intent whose update NEVER landed must not wedge either.
+func TestRepoIndexWriterIntentNeverLandedThenAbsentProceeds(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	feeds.failNextUpdate()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+	if err := w.EnsureRepo(ctx, reg, "b", spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("retry after a definite failure: %v", err)
+	}
+	if got := readRepoIndex(t, objs, feeds, reg); len(got.Repos) != 2 {
+		t.Fatalf("repos = %v, want a and b", got.Repos)
+	}
+}

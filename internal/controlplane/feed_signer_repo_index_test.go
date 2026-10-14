@@ -347,3 +347,22 @@ func TestFeedSignerRepoIndexForwardsBatchAsStamp(t *testing.T) {
 		t.Fatalf("EnsureRepo stamp = %q, want the request batch %q", call.stamp, req.BatchID)
 	}
 }
+
+// The index feed is stamped with the policy-proven REQUEST batch, never the
+// registry's stored default: a ready registry whose default is empty (settings
+// skip the ownership check for an empty batch) must still register repos.
+func TestFeedSignerRepoIndexUsesRequestBatchNotStoredDefault(t *testing.T) {
+	w, req := newRepoIndexCreateWorld(t, false)
+	ri := &recordingRepoIndex{}
+	w.signer.RepoIndex = ri
+
+	if _, err := w.signer.Commit(context.Background(), req); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if n := ri.callCount(); n != 1 {
+		t.Fatalf("EnsureRepo calls = %d, want 1", n)
+	}
+	if got := ri.calls[0].reg.DefaultStampBatchID; got != req.BatchID {
+		t.Fatalf("registry passed to EnsureRepo carries batch %q, want the request batch %q", got, req.BatchID)
+	}
+}

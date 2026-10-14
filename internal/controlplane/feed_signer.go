@@ -1236,6 +1236,9 @@ func (s *FeedSigner) registerRepoInIndex(ctx context.Context, reg Registry, repo
 	if !create || isNilDependency(s.RepoIndex) {
 		return nil
 	}
+	// The index feed is stamped with the policy-proven request batch, not the
+	// registry's stored default (which may be unset or stale). reg is a copy.
+	reg.DefaultStampBatchID = batchID
 	err := s.RepoIndex.EnsureRepo(ctx, reg, repo, batchID)
 	if err == nil {
 		return nil

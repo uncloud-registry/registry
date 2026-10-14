@@ -148,6 +148,24 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
 	case err == nil && !known(ref):
 		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+	case errors.Is(err, resolve.ErrFeedNotFound) && intended != "":
+		// Nothing confirmed, the head is not visible, but an update was
+		// intended: it may have landed (outcome lost) and be hidden for now.
+		// Base on the intended document so a landed repo is never dropped and
+		// the index is never wedged; if it never landed, the document only
+		// holds a repo the signer is about to register anyway.
+		data, gerr := w.Documents.Get(ctx, intended)
+		if gerr != nil {
+			return dataFreeRepoIndex("read intended repo index document", gerr)
+		}
+		decoded, derr := spec.DecodeRepoIndexDocument(data)
+		if derr != nil {
+			return dataFreeRepoIndex("decode intended repo index document", derr)
+		}
+		if decoded.Registry != reg.Host {
+			return dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
+		}
+		doc = decoded
 	case errors.Is(err, resolve.ErrFeedNotFound):
 		// No feed yet: start a fresh index.
 		doc = spec.RepoIndexDocument{
