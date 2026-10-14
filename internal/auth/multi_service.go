@@ -59,3 +59,19 @@ func (v *MultiServiceVerifier) Verify(raw, service, repository string, action Ac
 	}
 	return verifyRegistryToken(v.keys, v.issuer, service, raw, repository, action)
 }
+
+// VerifyIdentity is the identity-only counterpart of Verify: it rejects any
+// service outside the allowlist BEFORE token verification, then returns the
+// token's identity (subject, token id, service) without selecting a repository
+// or action. The returned Principal grants nothing.
+func (v *MultiServiceVerifier) VerifyIdentity(raw, service string) (Principal, error) {
+	var empty Principal
+	if _, ok := v.services[service]; !ok {
+		return empty, ErrServiceNotAllowed
+	}
+	claims, err := verifyRegistryTokenClaims(v.keys, v.issuer, service, raw)
+	if err != nil {
+		return empty, err
+	}
+	return identityPrincipal(claims)
+}

@@ -179,6 +179,26 @@ func (v *RegistryTokenVerifier) Verify(raw, service, repository string, action A
 	return verifyRegistryToken(v.keys, v.issuer, service, raw, repository, action)
 }
 
+// VerifyIdentity validates raw and returns the token's identity — subject,
+// token id, and service — without selecting a repository or action. A login
+// token (no access) and a repository token both establish the caller, but the
+// returned Principal grants NOTHING: Repository is empty and Actions is nil.
+// Every structural, key, and claim requirement that Verify enforces still
+// applies, and every access entry is strictly validated, so a malformed
+// catalog credential is never mistaken for a valid empty one. A request
+// service other than the bound service is rejected before any token parsing.
+func (v *RegistryTokenVerifier) VerifyIdentity(raw, service string) (Principal, error) {
+	var empty Principal
+	if service != v.service {
+		return empty, errors.New("registry token service mismatch")
+	}
+	claims, err := verifyRegistryTokenClaims(v.keys, v.issuer, service, raw)
+	if err != nil {
+		return empty, err
+	}
+	return identityPrincipal(claims)
+}
+
 // verifyRegistryToken validates raw as an Ed25519 registry token issued for
 // EXACTLY the given service: the token must carry that service in its service
 // claim and as its single audience, and must grant the requested
@@ -196,96 +216,28 @@ func verifyRegistryToken(keys PublicKeySet, issuer, service, raw, repository str
 	if action != ActionPull && action != ActionPush {
 		return empty, fmt.Errorf("unknown requested action %q", action)
 	}
-
-	// Inspect the unverified header so algorithm and key-id requirements are
-	// enforced BEFORE any key material is derived.
-	unverified, _, err := jwt.NewParser().ParseUnverified(raw, &RegistryClaims{})
-	if err != nil {
-		return empty, fmt.Errorf("malformed registry token: %w", err)
-	}
-	kid, _ := unverified.Header["kid"].(string)
-	if strings.TrimSpace(kid) == "" {
-		return empty, errors.New("registry token missing kid")
-	}
-	alg, _ := unverified.Header["alg"].(string)
-	if alg != jwt.SigningMethodEdDSA.Alg() {
-		return empty, fmt.Errorf("registry token algorithm must be EdDSA (got %q)", alg)
-	}
-
-	key, err := keys.Key(context.Background(), kid)
-	if err != nil {
-		return empty, fmt.Errorf("resolve registry token key: %w", err)
-	}
-	if len(key) != ed25519.PublicKeySize {
-		return empty, fmt.Errorf("invalid registry token public key shape for kid %q", kid)
-	}
-
-	claims := &RegistryClaims{}
-	parsed, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
-		if t.Method != jwt.SigningMethodEdDSA {
-			return nil, fmt.Errorf("unexpected registry token algorithm %v", t.Header["alg"])
-		}
-		return key, nil
-	})
+	claims, err := verifyRegistryTokenClaims(keys, issuer, service, raw)
 	if err != nil {
 		return empty, err
 	}
-	if !parsed.Valid {
-		return empty, errors.New("invalid registry token")
-	}
-	if claims.TokenType != RegistryTokenType {
-		return empty, fmt.Errorf("registry token type mismatch: %q", claims.TokenType)
-	}
-	if claims.Issuer != issuer {
-		return empty, errors.New("registry token issuer mismatch")
-	}
-	if claims.Service != service {
-		return empty, errors.New("registry token service mismatch")
-	}
-	// Require exactly one audience equal to the requested service; extra
-	// audiences are rejected rather than tolerated.
-	if len(claims.Audience) != 1 || claims.Audience[0] != service {
-		return empty, errors.New("registry token audience mismatch")
-	}
-	if claims.Subject == "" {
-		return empty, errors.New("registry token missing subject")
-	}
-	if claims.ID == "" {
-		return empty, errors.New("registry token missing token id")
-	}
-	if claims.ExpiresAt == nil {
-		return empty, errors.New("registry token missing expiry")
-	}
-	if claims.IssuedAt == nil {
-		return empty, errors.New("registry token missing issued-at")
-	}
 
-	// Parse the access list, failing closed on any malformed, unknown, or
-	// ambiguous scope representation.
+	// Select the requested repository scope. Ambiguous multi-access for the
+	// requested repository is rejected rather than merged.
 	actions := map[Action]struct{}{}
 	found := false
 	matches := 0
 	for _, entry := range claims.Access {
-		if entry.Type != accessTypeRepo {
-			return empty, fmt.Errorf("registry token grants unsupported access type %q", entry.Type)
+		if entry.Name != repository {
+			continue
 		}
-		if entry.Name == "" {
-			return empty, errors.New("registry token grants access to an empty repository name")
+		matches++
+		if matches > 1 {
+			return empty, errors.New("registry token grants ambiguous multi-access for the requested repository")
 		}
-		entryActions, err := knownActions(entry.Actions, entry.Name)
-		if err != nil {
-			return empty, err
+		for _, a := range entry.Actions {
+			actions[a] = struct{}{}
 		}
-		if entry.Name == repository {
-			matches++
-			if matches > 1 {
-				return empty, errors.New("registry token grants ambiguous multi-access for the requested repository")
-			}
-			for a := range entryActions {
-				actions[a] = struct{}{}
-			}
-			found = true
-		}
+		found = true
 	}
 	if !found {
 		return empty, ErrScopeDenied
@@ -300,6 +252,115 @@ func verifyRegistryToken(keys PublicKeySet, issuer, service, raw, repository str
 		Service:    claims.Service,
 		Repository: repository,
 		Actions:    actions,
+	}, nil
+}
+
+// verifyRegistryTokenClaims performs every structural, key, and claim
+// validation shared by scoped and identity-only verification and returns the
+// verified claims. Each access entry is structurally validated (supported
+// type, non-empty name, known non-duplicate actions) but no repository or
+// action is selected here.
+func verifyRegistryTokenClaims(keys PublicKeySet, issuer, service, raw string) (*RegistryClaims, error) {
+	if keys == nil {
+		return nil, errors.New("registry token verifier requires a public key set")
+	}
+	if service == "" {
+		return nil, errors.New("service and repository are required")
+	}
+
+	// Inspect the unverified header so algorithm and key-id requirements are
+	// enforced BEFORE any key material is derived.
+	unverified, _, err := jwt.NewParser().ParseUnverified(raw, &RegistryClaims{})
+	if err != nil {
+		return nil, fmt.Errorf("malformed registry token: %w", err)
+	}
+	kid, _ := unverified.Header["kid"].(string)
+	if strings.TrimSpace(kid) == "" {
+		return nil, errors.New("registry token missing kid")
+	}
+	alg, _ := unverified.Header["alg"].(string)
+	if alg != jwt.SigningMethodEdDSA.Alg() {
+		return nil, fmt.Errorf("registry token algorithm must be EdDSA (got %q)", alg)
+	}
+
+	key, err := keys.Key(context.Background(), kid)
+	if err != nil {
+		return nil, fmt.Errorf("resolve registry token key: %w", err)
+	}
+	if len(key) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("invalid registry token public key shape for kid %q", kid)
+	}
+
+	claims := &RegistryClaims{}
+	parsed, err := jwt.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
+		if t.Method != jwt.SigningMethodEdDSA {
+			return nil, fmt.Errorf("unexpected registry token algorithm %v", t.Header["alg"])
+		}
+		return key, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !parsed.Valid {
+		return nil, errors.New("invalid registry token")
+	}
+	if claims.TokenType != RegistryTokenType {
+		return nil, fmt.Errorf("registry token type mismatch: %q", claims.TokenType)
+	}
+	if claims.Issuer != issuer {
+		return nil, errors.New("registry token issuer mismatch")
+	}
+	if claims.Service != service {
+		return nil, errors.New("registry token service mismatch")
+	}
+	// Require exactly one audience equal to the requested service; extra
+	// audiences are rejected rather than tolerated.
+	if len(claims.Audience) != 1 || claims.Audience[0] != service {
+		return nil, errors.New("registry token audience mismatch")
+	}
+	if claims.Subject == "" {
+		return nil, errors.New("registry token missing subject")
+	}
+	if claims.ID == "" {
+		return nil, errors.New("registry token missing token id")
+	}
+	if claims.ExpiresAt == nil {
+		return nil, errors.New("registry token missing expiry")
+	}
+	if claims.IssuedAt == nil {
+		return nil, errors.New("registry token missing issued-at")
+	}
+
+	// Fail closed on any malformed, unknown, or duplicate scope representation.
+	for _, entry := range claims.Access {
+		if entry.Type != accessTypeRepo {
+			return nil, fmt.Errorf("registry token grants unsupported access type %q", entry.Type)
+		}
+		if entry.Name == "" {
+			return nil, errors.New("registry token grants access to an empty repository name")
+		}
+		if _, err := knownActions(entry.Actions, entry.Name); err != nil {
+			return nil, err
+		}
+	}
+	return claims, nil
+}
+
+// identityPrincipal builds the operation-free identity Principal, rejecting
+// duplicate repository entries so an ambiguous credential is never accepted as
+// a valid empty one.
+func identityPrincipal(claims *RegistryClaims) (Principal, error) {
+	seen := make(map[string]struct{}, len(claims.Access))
+	for _, entry := range claims.Access {
+		if _, dup := seen[entry.Name]; dup {
+			return Principal{}, fmt.Errorf("registry token grants duplicate access for repository %q", entry.Name)
+		}
+		seen[entry.Name] = struct{}{}
+	}
+	return Principal{
+		Subject: claims.Subject,
+		TokenID: claims.ID,
+		Service: claims.Service,
 	}, nil
 }
 

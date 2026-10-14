@@ -32,6 +32,16 @@ type Authenticator interface {
 	Authenticate(ctx context.Context, authorization, service, repository string, action auth.Action) (auth.Principal, error)
 }
 
+// IdentityVerifier is the optional narrow extension a TokenVerifier may
+// implement to validate a registry token's identity alone — subject, token id,
+// and service — without selecting a repository or action. A login token (no
+// access) and a repository token both establish the caller through it, but
+// neither grants any repository operation. It is deliberately separate from
+// TokenVerifier so existing verifiers (and test fakes) need not widen.
+type IdentityVerifier interface {
+	VerifyIdentity(raw, service string) (auth.Principal, error)
+}
+
 // BearerAuthenticator implements Authenticator over a TokenVerifier.
 type BearerAuthenticator struct {
 	Tokens TokenVerifier
@@ -60,6 +70,37 @@ func (a BearerAuthenticator) Authenticate(_ context.Context, authorization, serv
 		return empty, auth.ErrInvalidToken
 	}
 	principal, err := a.Tokens.Verify(raw, service, repository, action)
+	if err != nil {
+		return empty, auth.ErrInvalidToken
+	}
+	return principal, nil
+}
+
+// AuthenticateIdentity parses the Bearer scheme exactly once and validates the
+// token's identity alone (subject, token id, service) via the optional
+// IdentityVerifier extension. It has the same strict header handling and
+// data-free error categories as Authenticate: a blank header is ErrMissingToken
+// and every other failure — malformed header, empty bearer, invalid token, or a
+// verifier that does not implement IdentityVerifier — is ErrInvalidToken. The
+// returned Principal never carries a repository or action.
+func (a BearerAuthenticator) AuthenticateIdentity(_ context.Context, authorization, service string) (auth.Principal, error) {
+	var empty auth.Principal
+	if strings.TrimSpace(authorization) == "" {
+		return empty, auth.ErrMissingToken
+	}
+	scheme, raw, err := parseBearerHeader(authorization)
+	if err != nil {
+		return empty, auth.ErrInvalidToken
+	}
+	if !strings.EqualFold(scheme, "Bearer") {
+		return empty, auth.ErrInvalidToken
+	}
+	verifier, ok := a.Tokens.(IdentityVerifier)
+	if !ok {
+		// A verifier without identity support can never accept a credential here.
+		return empty, auth.ErrInvalidToken
+	}
+	principal, err := verifier.VerifyIdentity(raw, service)
 	if err != nil {
 		return empty, auth.ErrInvalidToken
 	}

@@ -46,6 +46,14 @@ type Reader interface {
 	Read(ctx context.Context, ref string) ([]byte, error)
 }
 
+// BoundedReader is the narrow optional capability ResolveRepoIndex requires: it
+// reads the immutable document at ref under an explicit byte bound enforced
+// BEFORE allocation. A Reader that cannot enforce the bound must not perform
+// the index read, so ResolveRepoIndex fails closed without one.
+type BoundedReader interface {
+	ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error)
+}
+
 type RegistryIdentityResolver interface {
 	ResolveRegistry(ctx context.Context, host string) (RegistryIdentity, error)
 }
@@ -97,6 +105,44 @@ func (r RegistryResolver) ResolveRepoState(ctx context.Context, registry Registr
 		return spec.RepoStateDocument{}, fmt.Errorf("repo state document repo mismatch: got %q want %q", doc.Repo, repo)
 	}
 
+	return doc, nil
+}
+
+// ResolveRepoIndex resolves the registry's repo index feed and reads the
+// immutable index document under the explicit spec.RepoIndexDocumentMaxBytes
+// cap, enforced before allocation. It fails closed if the reader cannot bound
+// the read, strictly decodes the document, requires the document registry to
+// equal the resolved identity host, and requires every entry to point at that
+// owner's deterministic state feed. Feed/document not-found and read failures
+// are wrapped so errors.Is still classifies them; callers must never expose
+// these classes over HTTP.
+func (r RegistryResolver) ResolveRepoIndex(ctx context.Context, registry RegistryIdentity) (spec.RepoIndexDocument, error) {
+	indexRef, err := r.Feeds.ResolveFeed(ctx, spec.RepoIndexFeedRef(registry.Owner))
+	if err != nil {
+		return spec.RepoIndexDocument{}, fmt.Errorf("resolve repo index feed: %w", err)
+	}
+
+	bounded, ok := r.Docs.(BoundedReader)
+	if !ok {
+		return spec.RepoIndexDocument{}, errors.New("repo index reader does not support bounded reads")
+	}
+	data, err := bounded.ReadBounded(ctx, indexRef, spec.RepoIndexDocumentMaxBytes)
+	if err != nil {
+		return spec.RepoIndexDocument{}, fmt.Errorf("read repo index document: %w", err)
+	}
+
+	doc, err := spec.DecodeRepoIndexDocument(data)
+	if err != nil {
+		return spec.RepoIndexDocument{}, err
+	}
+	if doc.Registry != registry.Host {
+		return spec.RepoIndexDocument{}, fmt.Errorf("repo index document registry mismatch: got %q want %q", doc.Registry, registry.Host)
+	}
+	for repo, entry := range doc.Repos {
+		if want := spec.RepoStateFeedRef(registry.Owner, repo); entry.StateFeed != want {
+			return spec.RepoIndexDocument{}, fmt.Errorf("repo index document repo %q state feed mismatch: got %q want %q", repo, entry.StateFeed, want)
+		}
+	}
 	return doc, nil
 }
 
