@@ -12,6 +12,7 @@ import (
 	beecrypto "github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/feeds"
 	"github.com/ethersphere/bee/v2/pkg/feeds/sequence"
+	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/resolve"
@@ -186,9 +187,11 @@ func TestLatestBoundedProbesLargeFeed(t *testing.T) {
 	}
 }
 
-// TestLatestStopsAtFirstGap: updates after a gap are ignored; the answer is the
-// last index of the contiguous prefix.
-func TestLatestStopsAtFirstGap(t *testing.T) {
+// TestLatestGapsWhereProbesLand: a gap is corruption and outside the
+// contract. These cases pin what the probes do see: a gap the gallop probes land
+// on ends the prefix; a gap the gallop jumps over (5 missing, 7 present) is not
+// detected and yields the later index. Callers must not rely on either.
+func TestLatestGapsWhereProbesLand(t *testing.T) {
 	cases := []struct {
 		name    string
 		indices []uint64
@@ -196,6 +199,7 @@ func TestLatestStopsAtFirstGap(t *testing.T) {
 	}{
 		{"gap-at-3", []uint64{0, 1, 2, 4}, 2},
 		{"gap-at-1", []uint64{0, 2}, 0},
+		{"gap-skipped-by-gallop", []uint64{0, 1, 2, 3, 4, 7}, 7},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,5 +265,47 @@ func TestSeqIndexMatchesBeeSequenceIndex(t *testing.T) {
 		if _, err := mem.Get(context.Background(), addr); err != nil {
 			t.Fatalf("index %d: local address %s absent from Bee-written store: %v", i, addr, err)
 		}
+	}
+}
+
+// flipStore hides every index >= hideFrom for the first hideGets Gets, then
+// serves them: an inconsistent store that first reports the end of the feed and
+// then reveals more updates.
+type flipStore struct {
+	*chunkstore.Memory
+	hidden   map[string]bool
+	hideGets int
+	gets     int
+}
+
+func (s *flipStore) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	s.gets++
+	if s.gets <= s.hideGets && s.hidden[a.String()] {
+		return nil, storage.ErrNotFound
+	}
+	return s.Memory.Get(ctx, a)
+}
+
+// TestLatestInconsistentStoreIsBounded: a store that reports the end of the
+// feed during the search and then reveals dozens of later updates must not make
+// the lookup walk on; an unexpectedly present k+1 is a malformed feed.
+func TestLatestInconsistentStoreIsBounded(t *testing.T) {
+	signer, owner := newSigner(t)
+	mem := chunkstore.NewMemory()
+	writeUpdates(t, mem, signer, testTopic(), 100)
+	hidden := map[string]bool{}
+	for i := uint64(64); i < 100; i++ {
+		hidden[feedUpdateAddr(t, owner, testTopic(), i).String()] = true
+	}
+	hidden[feedUpdateAddr(t, owner, testTopic(), 127).String()] = true
+	// 8 gallop probes + 6 search probes, then the store reveals itself.
+	st := &flipStore{Memory: mem, hidden: hidden, hideGets: 14}
+	r := &FeedReader{Store: st}
+	_, err := r.Latest(context.Background(), owner, testTopic())
+	if !errors.Is(err, ErrMalformedFeed) {
+		t.Fatalf("err = %v, want ErrMalformedFeed", err)
+	}
+	if st.gets > 14+maxPrefixAdvance+2 {
+		t.Fatalf("gets = %d: the lookup kept walking", st.gets)
 	}
 }

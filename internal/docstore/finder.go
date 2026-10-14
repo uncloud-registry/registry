@@ -34,6 +34,11 @@ var _ feeds.Index = seqIndex(0)
 // address with a chunk cannot make the lookup run without end.
 const maxGallopLevel = 62
 
+// maxPrefixAdvance bounds requirePrefix. In a consistent feed the search ends on
+// the last present index, so k+1 is absent and the loop does not advance at
+// all; more than a few steps means the store contradicted itself.
+const maxPrefixAdvance = 8
+
 // feedFinder is a reader-owned sequence lookup. Unlike Bee's
 // sequence.NewAsyncFinder it treats every probe outcome honestly:
 //
@@ -43,7 +48,7 @@ const maxGallopLevel = 62
 //     reinterpreted as "not found".
 //
 // The feed is a gap-free sequence written by a single writer, so the latest
-// update is the last index of the contiguous prefix: 0..k present, k+1 absent.
+// update is the last index of the sequence: 0..k present, k+1 absent.
 // A gap is outside the contract (a single writer never skips an index). The
 // lookup then stops at a missing index that its probes land on, but it does not
 // scan linearly, so a gap that the exponential probes jump over (for example
@@ -122,12 +127,16 @@ func (f *feedFinder) search(ctx context.Context, lo, hi uint64, loChunk swarm.Ch
 	return lo, loChunk, nil
 }
 
-// requirePrefix enforces the deterministic contract: k is present and k+1 is
-// conclusively absent. A present k+1 can only survive the search when the feed
-// has a gap, in which case the lookup advances linearly to the first absent
-// index so the answer is always the missing index that ends the prefix.
+// requirePrefix double-checks the end of the search: k is present and k+1 is
+// absent. In a consistent feed k+1 is absent at once. A present k+1 means the
+// store contradicted itself between probes (or the feed has a gap the search
+// stepped over); the lookup advances at most maxPrefixAdvance steps and then
+// fails with ErrMalformedFeed instead of walking on without a bound.
 func (f *feedFinder) requirePrefix(ctx context.Context, k uint64, kChunk swarm.Chunk) (swarm.Chunk, uint64, error) {
-	for {
+	for advanced := 0; ; advanced++ {
+		if advanced > maxPrefixAdvance {
+			return nil, 0, fmt.Errorf("docstore: feed store contradicts itself (index %d present after the search ended): %w", k, ErrMalformedFeed)
+		}
 		ch, err := f.probe(ctx, k+1)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
