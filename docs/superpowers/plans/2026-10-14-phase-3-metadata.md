@@ -1,0 +1,207 @@
+# Phase 3: Metadata layer and data path (feeds, documents, catalog, wiring)
+
+> Master plan: `2026-10-12-node-free-storage-master-plan.md`. Spec: `specs/2026-10-12-metadata-layer-design.md`.
+> Depends on Phase 1 (ChunkStore, Split/Join, WindowedPutter) and Phase 2 (stamper, client, snapshots,
+> all merged). The Phase 2 wiring preconditions (end of `2026-10-13-phase-2-stamper.md`) are Task 3.9.
+
+**Goal:** The registry and control plane read and write everything (documents, feeds, blobs,
+manifests) as chunks through `chunkstore.Gateways`, stamped by the Phase 2 stamper. No Bee node API
+(`/bytes`, `/bzz`, `/feeds`, `/soc`, `/stamps`) is called. `_catalog` and `tags/list` work.
+
+## Decisions that change the spec (please confirm or overrule)
+
+1. **By-reference documents only in Phase 3. The inline form is deferred.** The spec writes small
+   documents inline (the feed SOC wraps the JSON, one stamped chunk). Every existing seam passes a
+   64-hex reference: `ObjectUploader.Put -> ref`, `FeedUpdater.UpdateFeed(feed, ref)`,
+   `FeedResolver.ResolveFeed -> ref`, `Reader.Read(ref)`, plus the reconciler and feed signer
+   comparing the feed's ref with the uploaded ref. An inline document has no standalone chunk, so
+   `ResolveFeed` would return a ref that `Read` cannot fetch. By-reference keeps every seam and test
+   as is. Cost: a small document is 2 stamped chunks (document root + SOC), the same as today. The
+   one-chunk inline form becomes Task 3.12 (needs a combined `PublishDocument` seam). This also
+   removes the 48/80-byte padding guard from this phase, since a by-reference reader never
+   interprets document bytes as a reference.
+2. **Dual backend until Task 3.11.** The new path is selected by gateway configuration. The legacy
+   Bee-node path stays until the last task deletes `internal/swarm`, so the existing suite (many
+   mock-Bee httptest tests) stays green while the new path lands. Cost: some duplicate wiring.
+3. **New registries only.** Feeds written by the old updater (32-byte payload, no timestamp) are not
+   read by the new reader. Existing testnet registries are recreated; their batch is owned by the
+   Bee node key anyway, so the stamper cannot sign for it.
+4. **Control-plane writes stamp in process.** The control plane already owns `stamper.Service`; its
+   documents and feed updates use an in-process `BatchStamper` adapter, not the HTTP client. Only
+   the data plane (registry) uses the HTTP stamp client, for blob chunks.
+5. **Index cache is a measured follow-up, not a precondition.** The sequence finder probes indexes
+   in order. Use Bee's async finder first; Task 3.0 measures absent-chunk latency on real Bee and
+   decides whether the control plane needs a latest-index cache (Task 3.13).
+
+## Conventions (unchanged from Phases 1 and 2)
+
+One worktree and branch per task under `.worktrees/`; DeepSeek v4.1 flash implements, gpt-5.6-sol
+reviews, I check each finding and gate (gofmt, vet, `-race`, full suite alone, one job at a time).
+New tests are shown red on old code. Small, reviewer-specified fixes I may apply directly with a
+red-then-green test. Max 3 review rounds per task. No push. No sBZZ spend without your approval.
+
+## Package layout
+
+New package `internal/docstore` (name reflects: documents, feeds, files over a `chunkstore.Store`):
+
+| file | content |
+|---|---|
+| `payload.go` | feed payload codec: legacy `timestamp(8) \| ref(32)`, parse and build |
+| `feedread.go` | `FeedReader`: latest update via Bee's async finder; ref, index, timestamp |
+| `feedwrite.go` | `FeedWriter`: sign and put the next update; create-only; read-back verify |
+| `files.go` | `Files`: Put/PutStream (Split), Read/ReadBounded/OpenObject (Join) with bounds |
+| `catalog.go` | repo index document and its writer (Task 3.7) |
+
+Existing sentinels move here or to `resolve` (`ErrFeedAlreadyExists`, `ErrFeedNotFound`,
+`ErrDocumentNotFound`) with aliases left in `internal/swarm` until it is deleted.
+
+## Tasks
+
+### 3.0 Measure on real Bee (read-only; needs your go-ahead, no sBZZ)
+
+On the pop-os Bee node and the configured public gateway: latency and status of `GET /chunks/<absent>`
+(a Bee node tries network retrieval before it 404s; every feed lookup ends with one absent probe),
+of a present chunk, and of a feed lookup at depth 1, 10, 100 using the Phase 1 integration helper.
+Output: numbers in this plan, and the decision on the lookup timeout and the Task 3.13 cache.
+Does not block 3.1 to 3.8 (the lookup timeout is a parameter).
+
+### 3.1 Feed payload codec and reader
+
+`FeedReader.Latest(ctx, owner, topic) (Update, error)` where `Update{Ref swarm.Address, Index uint64,
+Timestamp int64}`. Uses `feeds/sequence.NewAsyncFinder` over a `chunkstore.Store`, `feeds.FromChunk`
+and a strict payload parse (exactly 8 span + 8 timestamp + 32 ref bytes; anything else is
+`ErrMalformedFeed`). Absent feed is `resolve.ErrFeedNotFound` (index 0 absent). Implements
+`resolve.FeedResolver` (`feed://owner/topic` to lowercase 64-hex ref). Tests: Bee's own
+`feeds.Putter` writes into `chunkstore.Memory` as the oracle (N = 0, 1, 2, 9, 100 updates, latest
+wins); malformed payload lengths; a SOC whose signature or owner does not match the requested feed
+is rejected (Gateways verifies chunk addresses, the reader must verify the SOC owner); lookup honours
+context cancellation and a per-lookup timeout option.
+
+### 3.2 Feed writer
+
+`FeedWriter.Update(ctx, FeedUpdate{Feed, Ref, CreateOnly})` using `feeds.NewPutter` with a
+`crypto.Signer` built from the registry key (EIP-191, Bee's own code; the old regression test
+`soc_signature_test.go` must keep passing against it) over a stamping putter. Next index from
+`FeedReader` (single writer per registry, as today's locks). Create-only: index 0 must be absent
+before the write and the read-back must show index 0 with this ref, else `ErrFeedAlreadyExists`
+(same algorithm as `verifyCreateOnlyFeed`, which ends in the same two outcomes). Validates feed,
+owner and ref before any put. Tests: sequential updates, create-only win and loss (two writers),
+ambiguous put (error then read-back shows our update), wrong owner refused, no put on validation
+failure, put error leaves the feed unchanged. In-memory only.
+
+### 3.3 Files (documents, blobs, manifests)
+
+`Files{Store, Putter-factory}`: `Put(ctx, data, batch)` and `PutStream(ctx, r, size, batch)` through
+`chunkstore.Split` and a stamping putter for the batch; `Read`, `ReadBounded(maxBytes)`,
+`OpenObject(maxBytes)` through `chunkstore.Join`, bound enforced before allocation and during
+streaming, never a truncated result. Satisfies `registry.ObjectUploader`, `registry.ObjectStore`,
+`registry.BoundedBytesReader`, `registry.BoundedObjectStreamer`, `resolve.Reader`,
+`swarm.BoundedBytesReader` (compile-time assertions). `ErrUploaderPreSideEffect` wrapped only for
+failures before the first chunk is put. Size exactly checked on `PutStream`. Absent chunk is
+`resolve.ErrDocumentNotFound`. Tests over `chunkstore.Memory`: sizes 0, 1, 4095, 4096, 4097, 1 MiB,
+multi-level; bound at and above; short and long streams; cancel mid-stream; round trip against Bee's
+`joiner` directly.
+
+### 3.4 Data plane read path
+
+`cmd/registry` builds a `chunkstore.Gateways` from config (list, per-gateway timeouts, health) and
+wires `docstore` for `ResolveFeed`, `Read`, `ReadBounded`, `OpenObject`; readiness probe becomes the
+gateway health check. Selected when `GATEWAYS` is set; legacy `BEE_API_URL` path untouched. Existing
+registry tests untouched; add a wiring test that pulls a manifest and blob from an in-memory store
+through the real handler. Check `cmd/registry/*_test.go` for tests pinned to `swarm.*` types.
+
+### 3.5 Control plane write path
+
+In-process `BatchStamper` adapter over `stamper.Service` (key via the existing `KeySource`); a
+`Publisher` and `FeedSigner` variant built on `docstore.Files` and `docstore.FeedWriter`;
+`BeeRegistryFeedUpdater` keeps its `UpdateRegistryFeed` contract and gets a sibling using the writer;
+the key still only through `WithDecryptedFeedKey`, never logged. Reconciler read-back through
+`FeedReader`. Selected by gateway config in `cmd/controlplane`; the stamps route no longer needs a
+Bee URL (Phase 2 limit). Tests: provisioning round trip against in-memory chunk store and a fake
+`KeySource`; the generation, create-only and idempotency tests that exist for the legacy updater
+re-run against the new one where they are parameterised over the updater.
+
+### 3.6 Blob and manifest data path
+
+Registry finalization `PutStream` and artifact reads through `Files` with the HTTP stamp client
+(`internal/stamper/client`) behind `WindowedPutter` (window 512, always a deadline, Phase 2
+precondition 10). Staged-blob lookup and pull streaming use `OpenObject`. `Unpinner` becomes a no-op
+implementation (there is no pin on the chunk network; data lives until the batch expires), with the
+cleanup unit tests adjusted. Tests: push then pull of a multi-layer image through the handler over
+`Memory`, interrupted push leaves nothing referenced, stamp failure (402 and 5xx) classified as
+permanent or retryable per Phase 1 rules.
+
+### 3.7 Repo index (`v1:repos`)
+
+`RepoIndexDocument{version, registry, repos: {name: {stateFeed, createdAt, stamp}}}`, writer behind
+the single-writer lock (`publish/locks.go`), size cap on write (repos per registry limit in config),
+create-on-first-push before the state feed is written, idempotent. It supersedes
+`RootRegistryDocument.Repos`; the other root document fields stay. Tests: concurrent first pushes
+to different repos, retry after a crash between index write and state write, cap rejection (never
+truncation on read).
+
+### 3.8 Catalog and tag listing
+
+`GET /v2/_catalog` and `GET /v2/<name>/tags/list` with `n` and `last` per the distribution spec,
+sorted, `Link` header, filtered to repos the caller can pull (existing policy evaluation).
+Update `docs/compatibility.md` (the 405 `UNSUPPORTED` row and the tag-listing sentence) and the
+README lines that say these are unsupported. Tests: pagination edges (n=0, n larger than the set,
+`last` past the end), ordering, unauthorised repos omitted, anonymous pull token sees only
+anonymous-pull repos.
+
+### 3.9 Phase 2 wiring preconditions
+
+Do all twelve items listed under "Wiring preconditions" in the Phase 2 plan. In particular:
+`Prewarm` before listeners accept traffic; `Snapshotter` (adopts its sink) or `Options.Heads`;
+`MaxTail` on, restore margin `MarginForTail(MaxTail)`; snapshot immediately after any restore and
+refuse the batch until it succeeds; `OnError` surfaced; one `Service` per database. Tests: start-up
+order test (no traffic before `Prewarm` returns), restore then forced snapshot, refusal while a batch
+is restoring.
+
+### 3.10 Integration test (opt-in, needs your approval and sBZZ)
+
+Build-tagged test: push an image through a real gateway with a batch owned by the registry key, pull
+it back, read the feed with a stock Bee node's `/feeds` for compatibility (spec open item 1). Needs
+a funded immutable batch; blocked on `cmd/buybatch` or a manual purchase (not started).
+
+### 3.11 Remove `internal/swarm`
+
+When nothing imports it: move `CanonicalObjectRef`, health probe and sentinels to their final homes,
+delete the package and the legacy wiring and env vars, move the mock-Bee httptest tests to
+`chunkstore.Memory`. `go.mod` unchanged. Docs: README and operations notes.
+
+### 3.12 (optional) One-chunk inline documents
+
+Combined `PublishDocument(feed, data)` seam: small JSON as the SOC payload, one stamped chunk;
+reader accepts both forms; padding guard at the 48 and 80 byte boundaries with tests at 4096, 4097.
+Only if capacity measurements (3.0, Phase 4.3) say two chunks per update hurts.
+
+### 3.13 (conditional) Latest-index cache
+
+If 3.0 shows feed lookup cost matters: cache the latest index per feed in the control plane (writer
+side) and a short TTL cache on the reader.
+
+## Order and parallelism
+
+3.1, 3.2 and 3.3 are independent packages and ship first, one after another (one implementer at a
+time; two opencode runs lock each other). 3.4 and 3.5 follow, then 3.6. 3.7 and 3.8 can start after
+3.5. 3.9 is last before the integration test. 3.11 closes the phase.
+
+## Phase 3 exit criteria
+
+- `go test ./... -race -count=1` passes, including the untouched legacy suites.
+- With gateways configured, a full push and pull of an image works over `chunkstore.Memory` through
+  the real handler and control plane, with no call to a Bee node API.
+- `_catalog` and `tags/list` pass the distribution conformance cases the repo already runs.
+- Every Phase 2 wiring precondition has a test.
+- No real-network step without your approval (3.0 read-only and 3.10 are separate approvals).
+
+## Risks
+
+- **Feed lookups end in an absent-chunk probe.** On a real node an absent chunk may take seconds to
+  404. 3.0 measures it; until then the lookup timeout is a parameter and reads are cached nowhere.
+- **`feed_signer.go` is 2,113 lines of tested behaviour.** 3.5 adds a sibling, it does not rewrite it.
+  Resist cleanup there.
+- **Dual backends double test surface until 3.11.** Keep the new path behind one switch.
+- **Gateway behaviour.** The assumption that gateways accept pre-signed stamps (told to assume) is
+  still unverified until 3.10.
