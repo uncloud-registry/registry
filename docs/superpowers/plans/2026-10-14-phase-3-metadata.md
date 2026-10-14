@@ -124,6 +124,18 @@ reconciler's stage-3 read-back through `FeedReader`.
 adapter), no wiring; **3.5b2** = config (`CHUNKSTORE_GATEWAYS` mutually exclusive with
 `CONTROLPLANE_BEE_API_URL`, internal listener pair required for either) and `cmd/controlplane` wiring.
 
+**3.5b1 review carry-overs (for 3.5b2 and later):**
+- Reconciler and publisher MUST upload through `ChunkObjectStore.PutForRegistry(reg.ID, ...)`, never plain
+  `Put`: plain Put stamps with the owner of whatever batch id it is given, and `defaultStampBatchID` is
+  not validated against the registry that sets it (service.go settings/create). Validate ownership there too.
+- Nothing in production writes `stamp_batches` rows (tests seed them). 3.5b2 cannot run for a real
+  deployment until a batch registration/import path exists (Phase 4 funding flow); say so in 3.5b2.
+- Known, not fixed: a stale retry of an OLD ref after the feed advanced re-appends it (reverts the feed).
+  Legacy Bee had the same last-call-wins property; the outbox cannot reach it (one job per
+  registry+kind), concurrent settings calls can (settings commit to the DB before publishing, unordered).
+- Known: a PENDING create wedges later different-ref publications to that feed until the first ref is
+  retried; only direct Publisher use can reach it.
+
 **3.5a** (`internal/controlplane`, `internal/stamper` adapter): in-process `chunkstore.BatchStamper`
 over `stamper.Service.StampMany`; `ChunkRegistryFeedUpdater` implementing `RegistryFeedUpdater` over
 `docstore.FeedWriter` with a durable "feed created" record (migration 21, two-phase: pending row before
