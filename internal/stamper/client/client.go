@@ -59,19 +59,21 @@ const defaultTimeout = 30 * time.Second
 // Sentinels. The permanent class wraps chunkstore.ErrPermanent so the
 // gateway/putter retry logic can treat it as terminal:
 //
-//	ErrBadRequest, ErrUnauthorized, ErrForbidden, ErrBatchUnknown,
-//	ErrBucketFull, ErrIDConflict, ErrBatchExpired, ErrTooManyItems.
+//	ErrBadRequest, ErrPaymentRequired, ErrUnauthorized, ErrForbidden,
+//	ErrBatchUnknown, ErrBucketFull, ErrIDConflict, ErrBatchExpired,
+//	ErrTooManyItems.
 //
 // ErrUnavailable (retryable) and ErrBadResponse (not retried) do not.
 var (
-	ErrBadRequest   = fmt.Errorf("stamper client: bad request: %w", chunkstore.ErrPermanent)
-	ErrUnauthorized = fmt.Errorf("stamper client: unauthorized: %w", chunkstore.ErrPermanent)
-	ErrForbidden    = fmt.Errorf("stamper client: forbidden: %w", chunkstore.ErrPermanent)
-	ErrBatchUnknown = fmt.Errorf("stamper client: batch unknown: %w", chunkstore.ErrPermanent)
-	ErrBucketFull   = fmt.Errorf("stamper client: bucket full: %w", chunkstore.ErrPermanent)
-	ErrIDConflict   = fmt.Errorf("stamper client: id conflict: %w", chunkstore.ErrPermanent)
-	ErrBatchExpired = fmt.Errorf("stamper client: batch expired: %w", chunkstore.ErrPermanent)
-	ErrTooManyItems = fmt.Errorf("stamper client: too many items: %w", chunkstore.ErrPermanent)
+	ErrBadRequest      = fmt.Errorf("stamper client: bad request: %w", chunkstore.ErrPermanent)
+	ErrPaymentRequired = fmt.Errorf("stamper client: payment required: %w", chunkstore.ErrPermanent)
+	ErrUnauthorized    = fmt.Errorf("stamper client: unauthorized: %w", chunkstore.ErrPermanent)
+	ErrForbidden       = fmt.Errorf("stamper client: forbidden: %w", chunkstore.ErrPermanent)
+	ErrBatchUnknown    = fmt.Errorf("stamper client: batch unknown: %w", chunkstore.ErrPermanent)
+	ErrBucketFull      = fmt.Errorf("stamper client: bucket full: %w", chunkstore.ErrPermanent)
+	ErrIDConflict      = fmt.Errorf("stamper client: id conflict: %w", chunkstore.ErrPermanent)
+	ErrBatchExpired    = fmt.Errorf("stamper client: batch expired: %w", chunkstore.ErrPermanent)
+	ErrTooManyItems    = fmt.Errorf("stamper client: too many items: %w", chunkstore.ErrPermanent)
 
 	// ErrUnavailable is the retryable class: 5xx, transport failures, and
 	// response read failures.
@@ -456,6 +458,10 @@ func classifyStatus(status int, body []byte) error {
 			return ErrBadRequest
 		}
 		return ErrBadResponse
+	case http.StatusPaymentRequired:
+		// Payment Required is a permanent postage/batch rejection: like the
+		// chunk gateway's own 402 classification, retrying cannot help.
+		return ErrPaymentRequired
 	case http.StatusUnauthorized:
 		return ErrUnauthorized
 	case http.StatusForbidden:

@@ -288,27 +288,44 @@ func TestChunkBackendReads(t *testing.T) {
 	}
 }
 
-// TestChunkBackendWritesFailPreSideEffect proves the chunk backend's write path
-// is not configured in this task: Put/PutStream fail wrapping
-// ErrUploaderPreSideEffect and no request reaches the gateway.
-func TestChunkBackendWritesFailPreSideEffect(t *testing.T) {
-	f := newChunkGatewayFixture(t)
-	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
+// TestChunkBackendWiresChunkWriter proves the chunk backend's write path is
+// configured from the control-plane connection: a PutStream through
+// newChunkBackend stamps via the stub service and uploads through the SAME
+// gateway store used for reads, and the object round-trips back through the
+// backend.
+func TestChunkBackendWiresChunkWriter(t *testing.T) {
+	gw := newWriteGateway(t)
+	fs := newFakeStamps(t)
+	t.Setenv("CHUNKSTORE_GATEWAYS", gw.srv.URL)
 	t.Setenv("BEE_API_URL", "")
-	backend, err := newChunkBackend()
+	backend, err := newChunkBackend(chunkControlPlane{url: fs.srv.URL, secret: []byte(fs.secret)})
 	if err != nil {
 		t.Fatalf("newChunkBackend: %v", err)
 	}
 
-	ctx := context.Background()
-	if _, err := backend.objects.Put(ctx, []byte("data"), "batch-1"); !errors.Is(err, resolve.ErrUploaderPreSideEffect) {
-		t.Fatalf("Put err = %v, want ErrUploaderPreSideEffect", err)
+	data := bytes.Repeat([]byte("chunk-writer-"), 200)
+	ctx := resolve.WithRegistryIdentity(context.Background(), resolve.RegistryIdentity{
+		Host: chunkWriteHost, Owner: fs.ownerHex(), RegistryID: 7,
+	})
+	ref, err := backend.objects.PutStream(ctx, bytes.NewReader(data), int64(len(data)), fs.batchHex())
+	if err != nil {
+		t.Fatalf("PutStream err = %v, want success", err)
 	}
-	if _, err := backend.objects.PutStream(ctx, bytes.NewReader([]byte("data")), 4, "batch-1"); !errors.Is(err, resolve.ErrUploaderPreSideEffect) {
-		t.Fatalf("PutStream err = %v, want ErrUploaderPreSideEffect", err)
+	if ref == "" {
+		t.Fatal("PutStream returned an empty reference")
 	}
-	if n := f.postCount(); n != 0 {
-		t.Fatalf("gateway saw %d POSTs, want 0", n)
+	if n := gw.putCount(); n == 0 {
+		t.Fatal("gateway saw no chunk PUTs")
+	}
+	if n := fs.requestCount(); n == 0 {
+		t.Fatal("stamps endpoint saw no requests")
+	}
+	got, err := backend.objects.ReadBounded(context.Background(), ref, 1<<20)
+	if err != nil {
+		t.Fatalf("ReadBounded: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("round trip returned %d bytes, want %d identical", len(got), len(data))
 	}
 }
 

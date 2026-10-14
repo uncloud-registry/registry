@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -12,7 +12,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/observability"
-	"github.com/uncloud-registry/registry/internal/resolve"
 )
 
 // noopUnpinner satisfies staging.Unpinner for the chunk backend: there is no
@@ -23,30 +22,44 @@ type noopUnpinner struct{}
 func (noopUnpinner) Unpin(context.Context, string) error { return nil }
 
 // chunkObjects is the chunk-network object store: docstore.Files (over the
-// gateways) plus the no-op Unpinner. Its write path is intentionally not
-// configured in this task (Task 3.6 wires the HTTP stamp client and
-// WindowedPutter), so Put/PutStream fail before any side effect.
+// gateways) plus the no-op Unpinner. Writes go through the HTTP stamp client
+// behind a WindowedPutter, configured from the control-plane connection.
 type chunkObjects struct {
 	*docstore.Files
 	noopUnpinner
 }
 
+// chunkControlPlane is the optional control-plane connection the chunk backend
+// uses to stamp writes. It is supplied by buildBeeHandler from the SAME URL,
+// credential and bounded client the feed committer/binder use; when absent
+// (read-only test wiring) the write path fails pre-side-effect.
+type chunkControlPlane struct {
+	url    string
+	secret []byte
+	client *http.Client
+}
+
 // newChunkBackend builds the chunk-store backend from CHUNKSTORE_GATEWAYS. All
-// reads — documents, blobs and feeds — go through the gateways. Writes are not
-// configured yet, so Put/PutStream fail cleanly wrapping
-// resolve.ErrUploaderPreSideEffect. A bad gateway list (unset, empty entry,
-// unsupported scheme, ...) is an error that never names a URL.
-func newChunkBackend() (storageBackend, error) {
+// reads — documents, blobs and feeds — go through the gateways. When a
+// control-plane connection is supplied, writes are stamped by the HTTP stamp
+// client and uploaded back through the SAME gateway store used for reads; any
+// missing/extra identity or malformed batch fails before the first chunk,
+// wrapping resolve.ErrUploaderPreSideEffect. A bad gateway list (unset, empty
+// entry, unsupported scheme, ...) is an error that never names a URL.
+func newChunkBackend(cp ...chunkControlPlane) (storageBackend, error) {
 	gws, err := chunkstore.GatewaysFromEnv()
 	if err != nil {
 		return storageBackend{}, err
 	}
 	store := chunkstore.NewGateways(gws, chunkstore.DefaultConfig())
+	var cpc chunkControlPlane
+	if len(cp) > 0 {
+		cpc = cp[0]
+	}
+	writer := newChunkWriter(store, cpc.url, cpc.secret, cpc.client)
 	files := &docstore.Files{
-		Getter: store,
-		NewPutter: func(context.Context, string) (docstore.BatchPutter, error) {
-			return nil, fmt.Errorf("chunk write path not configured (Task 3.6): %w", resolve.ErrUploaderPreSideEffect)
-		},
+		Getter:    store,
+		NewPutter: writer.newPutter,
 	}
 	return storageBackend{
 		docs:    files,

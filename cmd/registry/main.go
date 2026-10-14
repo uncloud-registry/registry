@@ -179,18 +179,34 @@ func buildBeeHandler() (http.Handler, error) {
 	// http.DefaultClient (its zero timeouts would let a stalled dependency
 	// block a request forever).
 	depClient := buildDependencyHTTPClient()
+	// Repository-state commits go exclusively through the control plane's
+	// internal feed signer. The registry process NEVER holds or accepts the
+	// feed-owner signing key: BEE_FEED_SIGNER_PRIVATE_KEY is not read in Bee
+	// mode, and there is no local signer. Fail closed if the control-plane URL
+	// or the shared internal credential is not configured, and require an
+	// unambiguous control-plane RegistryID for every resolved host.
+	//
+	// The connection is loaded BEFORE the storage backend so the chunk-mode
+	// write path can reuse the SAME origin, credential and bounded client the
+	// feed committer/binder use. A missing or malformed control-plane
+	// configuration is reported only AFTER the backend has validated its own
+	// data-free configuration, preserving the gateway-list error precedence.
+	cpURL, internalSecret, cpHTTPClient, cpErr := loadControlPlaneClientConfig()
 	// Storage backend selection: the chunk-gateway backend when
 	// CHUNKSTORE_GATEWAYS is set, otherwise the legacy Bee node HTTP adapters
 	// (see newBeeBackend / newChunkBackend for the read layering each wires).
 	var backend storageBackend
 	if chunkBackend {
-		b, err := newChunkBackend()
+		b, err := newChunkBackend(chunkControlPlane{url: cpURL, secret: internalSecret, client: cpHTTPClient})
 		if err != nil {
 			return nil, err
 		}
 		backend = b
 	} else {
 		backend = newBeeBackend(beeURL, depClient)
+	}
+	if cpErr != nil {
+		return nil, cpErr
 	}
 	docs := backend.docs
 	objects := backend.objects
@@ -201,31 +217,6 @@ func buildBeeHandler() (http.Handler, error) {
 		return nil, err
 	}
 
-	// Bee-mode repository-state commits go exclusively through the control
-	// plane's internal feed signer. The registry process NEVER holds or accepts
-	// the feed-owner signing key: BEE_FEED_SIGNER_PRIVATE_KEY is not read in
-	// Bee mode, and there is no local signer. Fail closed if the control-plane
-	// URL or the shared internal credential is not configured, and require an
-	// unambiguous control-plane RegistryID for every resolved host.
-	cpURL := strings.TrimSpace(os.Getenv("CONTROLPLANE_URL"))
-	if cpURL == "" {
-		return nil, fmt.Errorf("CONTROLPLANE_URL is required when REGISTRY_BACKEND=bee (repository feed commits are signed by the control plane)")
-	}
-	secretPath, err := envRequired("CONTROLPLANE_INTERNAL_SECRET_FILE")
-	if err != nil {
-		return nil, fmt.Errorf("registry-to-control-plane credential: %w", err)
-	}
-	internalSecret, err := credential.LoadSecretFile(secretPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := credential.ValidateSecret(internalSecret); err != nil {
-		return nil, err
-	}
-	cpHTTPClient, err := buildControlPlaneHTTPClient(cpURL)
-	if err != nil {
-		return nil, err
-	}
 	// The controlplane resolution mode needs the same control-plane origin,
 	// credential, and bounded client the committer/binder use. Build the
 	// resolver after they are loaded so the three control-plane clients can
@@ -600,6 +591,36 @@ func validateBeeBaseURL(raw string) error {
 		return errors.New("BEE_API_URL must be an origin with no path")
 	}
 	return nil
+}
+
+// loadControlPlaneClientConfig loads the shared control-plane connection used
+// by the feed committer/binder, the dynamic registry-identity resolver and the
+// chunk-mode HTTP stamp client, so none of them can drift onto different
+// origins or credentials. It fails closed on a missing URL or credential file,
+// exactly as the Bee-mode wiring always has; the CALLER decides when to
+// surface the error so the storage backend still validates its own config
+// first. Errors never include the URL or secret.
+func loadControlPlaneClientConfig() (string, []byte, *http.Client, error) {
+	cpURL := strings.TrimSpace(os.Getenv("CONTROLPLANE_URL"))
+	if cpURL == "" {
+		return "", nil, nil, fmt.Errorf("CONTROLPLANE_URL is required when REGISTRY_BACKEND=bee (repository feed commits are signed by the control plane)")
+	}
+	secretPath, err := envRequired("CONTROLPLANE_INTERNAL_SECRET_FILE")
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("registry-to-control-plane credential: %w", err)
+	}
+	internalSecret, err := credential.LoadSecretFile(secretPath)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if err := credential.ValidateSecret(internalSecret); err != nil {
+		return "", nil, nil, err
+	}
+	cpHTTPClient, err := buildControlPlaneHTTPClient(cpURL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return cpURL, internalSecret, cpHTTPClient, nil
 }
 
 // buildControlPlaneHTTPClient builds the DEDICATED HTTP client the registry

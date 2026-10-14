@@ -443,6 +443,14 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Carry the resolved identity on the request context for the rest of the
+	// request. Every write path (blob finalize via Uploader.PutStream,
+	// manifest/index documents via publish.Publisher.Objects) derives its write
+	// context from this one, so the chunk-mode stamp client can recover the
+	// RegistryID and feed-owner address without widening the ObjectUploader
+	// interface. Values are additive only; no other request behaviour changes.
+	r = r.WithContext(resolve.WithRegistryIdentity(r.Context(), registryIdentity))
+
 	action, ok := routeAction(resource, r.Method)
 	if !ok {
 		writeError(w, http.StatusNotFound, ErrorCodeNameUnknown, messageUnknownPath)
