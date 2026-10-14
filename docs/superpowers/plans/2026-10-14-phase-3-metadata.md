@@ -202,6 +202,17 @@ README lines that say these are unsupported. Tests: pagination edges (n=0, n lar
 `last` past the end), ordering, unauthorised repos omitted, anonymous pull token sees only
 anonymous-pull repos.
 
+**3.8 split (decided after tracing the authentication and resolver seams).** Catalog identity and
+repository scope are deliberately separate: a valid login or repository token establishes the
+caller, but the catalog still evaluates the current pull policy for every indexed repository; the
+token does not grant pulls outside its own scope. Malformed tokens fail rather than becoming an
+empty catalog. Anonymous requests use the anonymous principal and are filtered by the same policy.
+- **3.8a**: add strict identity-only validation for registry bearer tokens (all token structure and
+  claims still validated, but no one repository/action selected), a bounded repo-index read on
+  `RegistryResolver`, and shared lexical `n`/`last` pagination with correct next-link construction.
+- **3.8b**: implement and wire the catalog and tag-list HTTP routes, policy filtering, error
+  classification, conformance tests, and compatibility/README updates.
+
 ### 3.9 Phase 2 wiring preconditions
 
 Do all twelve items listed under "Wiring preconditions" in the Phase 2 plan. In particular:
