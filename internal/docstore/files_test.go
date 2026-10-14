@@ -12,8 +12,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/bmt"
+	"github.com/ethersphere/bee/v2/pkg/cac"
+	"github.com/ethersphere/bee/v2/pkg/file/pipeline/builder"
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -692,3 +695,133 @@ func TestFilesConcurrentReads(t *testing.T) {
 }
 
 var _ BatchPutter = (*testBatchPutter)(nil)
+
+// hostileSpanRoot stores a correctly hashed chunk whose 8-byte span has the
+// given last byte (0x80 decodes to 2^63, a negative int64 inside Bee's joiner)
+// and returns its address. A content-addressed store accepts it: BMT hashing
+// puts no limit on the span bytes.
+func hostileSpanRoot(t *testing.T, mem *chunkstore.Memory, lastSpanByte byte) swarm.Address {
+	t.Helper()
+	data := make([]byte, swarm.SpanSize+2*swarm.HashSize)
+	data[7] = lastSpanByte
+	for i := swarm.SpanSize; i < len(data); i++ {
+		data[i] = byte(i)
+	}
+	ch, err := cac.NewWithDataSpan(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := postage.NewStamp(make([]byte, 32), make([]byte, 8), make([]byte, 8), make([]byte, 65))
+	if err := mem.Put(context.Background(), ch.WithStamp(st)); err != nil {
+		t.Fatal(err)
+	}
+	return ch.Address()
+}
+
+// TestFilesHostileNegativeSpan: a chunk whose span decodes negative must be
+// rejected by every read path, never panic and never read as empty content.
+func TestFilesHostileNegativeSpan(t *testing.T) {
+	for _, last := range []byte{0x80, 0xff} {
+		mem := chunkstore.NewMemory()
+		root := hostileSpanRoot(t, mem, last)
+		f, _ := newTestFiles(mem)
+		ref := root.String()
+		t.Run("ReadBounded", func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panic: %v", r)
+				}
+			}()
+			if b, err := f.ReadBounded(context.Background(), ref, 1<<20); err == nil {
+				t.Fatalf("read %d bytes of a hostile object, want an error", len(b))
+			}
+		})
+		t.Run("OpenObject", func(t *testing.T) {
+			rc, err := f.OpenObject(context.Background(), ref, 1<<20)
+			if err == nil {
+				b, rerr := io.ReadAll(rc)
+				_ = rc.Close()
+				t.Fatalf("opened a hostile object (read %d bytes, err %v), want an open error", len(b), rerr)
+			}
+		})
+	}
+}
+
+// blockingSource blocks in Read until released, ignoring the context.
+type blockingSource struct{ release chan struct{} }
+
+func (b *blockingSource) Read(p []byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+// TestFilesCancelWhileSourceBlocked: PutStream must return when the context is
+// cancelled even though the source is blocked inside Read.
+func TestFilesCancelWhileSourceBlocked(t *testing.T) {
+	mem := chunkstore.NewMemory()
+	f, _ := newTestFiles(mem)
+	src := &blockingSource{release: make(chan struct{})}
+	defer close(src.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.PutStream(ctx, src, 1<<20, strings.Repeat("ab", 32))
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("PutStream did not return after cancel while the source was blocked")
+	}
+}
+
+// TestFilesRootMatchesBeeBuilderDirect: Bee's pipeline builder, called
+// directly into a plain store, gives the same root as Files.Put.
+func TestFilesRootMatchesBeeBuilderDirect(t *testing.T) {
+	for _, n := range []int{0, 1, 4096, 4097, 300 << 10} {
+		data := seededData(n, int64(n)+7)
+		plain := &sinkPutter{}
+		pipe := builder.NewPipelineBuilder(context.Background(), plain, false, redundancy.NONE)
+		want, err := builder.FeedPipeline(context.Background(), pipe, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, _ := newTestFiles(chunkstore.NewMemory())
+		got, err := f.Put(context.Background(), data, strings.Repeat("ab", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want.String() {
+			t.Fatalf("n=%d: root %s, Bee builder %s", n, got, want)
+		}
+	}
+}
+
+type sinkPutter struct{}
+
+func (*sinkPutter) Put(context.Context, swarm.Chunk) error { return nil }
+
+// TestFilesDefaultBoundIs8MiB pins the legacy document bound.
+func TestFilesDefaultBoundIs8MiB(t *testing.T) {
+	mem := chunkstore.NewMemory()
+	f, _ := newTestFiles(mem)
+	ok, err := f.Put(context.Background(), make([]byte, 8<<20), strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Read(context.Background(), ok); err != nil {
+		t.Fatalf("8 MiB read: %v", err)
+	}
+	big, err := f.Put(context.Background(), make([]byte, 8<<20+1), strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Read(context.Background(), big); !errors.Is(err, ErrObjectTooLarge) {
+		t.Fatalf("8 MiB + 1 read: err = %v, want ErrObjectTooLarge", err)
+	}
+}

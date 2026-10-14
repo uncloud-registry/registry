@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -107,7 +108,7 @@ func (f *Files) PutStream(ctx context.Context, src io.Reader, size int64, batchI
 	defer p.Close()
 
 	counted := &countingReader{r: io.LimitReader(&ctxReader{ctx: ctx, r: src}, size+1)}
-	root, err := chunkstore.Split(ctx, p, counted, redundancy.NONE)
+	root, err := splitCtx(ctx, p, counted)
 	if err != nil {
 		return "", fmt.Errorf("docstore: split object: %w", err)
 	}
@@ -150,9 +151,14 @@ func (f *Files) ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]
 		return nil, errors.New("docstore: files has no getter")
 	}
 
-	rc, size, err := chunkstore.Join(ctx, f.Getter, root, redundancy.NONE)
+	spanG := &rootSpanGetter{g: f.Getter, root: root}
+	rc, size, err := chunkstore.Join(ctx, spanG, root, redundancy.NONE)
 	if err != nil {
 		return nil, wrapJoinOpenError(err)
+	}
+	if size < 0 || !spanG.plain() {
+		_ = rc.Close()
+		return nil, errInvalidSpan
 	}
 	if size > maxBytes {
 		_ = rc.Close()
@@ -183,9 +189,14 @@ func (f *Files) OpenObject(ctx context.Context, ref string, maxBytes int64) (io.
 		return nil, errors.New("docstore: files has no getter")
 	}
 
-	rc, size, err := chunkstore.Join(ctx, f.Getter, root, redundancy.NONE)
+	spanG := &rootSpanGetter{g: f.Getter, root: root}
+	rc, size, err := chunkstore.Join(ctx, spanG, root, redundancy.NONE)
 	if err != nil {
 		return nil, wrapJoinOpenError(err)
+	}
+	if size < 0 || !spanG.plain() {
+		_ = rc.Close()
+		return nil, errInvalidSpan
 	}
 	if size > maxBytes {
 		_ = rc.Close()
@@ -200,6 +211,38 @@ func (f *Files) readBound() int64 {
 	}
 	return f.MaxDocumentBytes
 }
+
+// errInvalidSpan: the root chunk is correctly hashed but its span does not
+// decode to a valid size (a hostile root can carry any 8 span bytes; Bee casts
+// the uint64 span to int64 without validation).
+var errInvalidSpan = errors.New("docstore: object root has an invalid span")
+
+// rootSpanGetter records the top span byte of the root chunk as the joiner
+// fetches it. Files only ever writes plain (non-erasure-coded) objects, so
+// every legitimate root has a zero top span byte. A non-zero byte means a
+// level-encoded span (a hostile or foreign root: Bee would read it as a valid,
+// possibly empty, object with an unvalidated redundancy level) or a size of
+// 2^56 or more; both are rejected. The byte is stored once and read after Join.
+type rootSpanGetter struct {
+	g    storage.Getter
+	root swarm.Address
+	top  atomic.Int32 // 0 = not seen, 1 = plain, 2 = not plain
+}
+
+func (r *rootSpanGetter) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	ch, err := r.g.Get(ctx, a)
+	if err == nil && a.Equal(r.root) && len(ch.Data()) >= swarm.SpanSize {
+		if ch.Data()[swarm.SpanSize-1] == 0 {
+			r.top.CompareAndSwap(0, 1)
+		} else {
+			r.top.Store(2)
+		}
+	}
+	return ch, err
+}
+
+// plain reports whether the root was seen and has a zero top span byte.
+func (r *rootSpanGetter) plain() bool { return r.top.Load() == 1 }
 
 func objectTooLarge(size, maxBytes int64) error {
 	return fmt.Errorf("docstore: object size %d exceeds bound %d: %w", size, maxBytes, ErrObjectTooLarge)
@@ -246,6 +289,30 @@ func wrapJoinOpenError(err error) error {
 // corruption, not absence.
 func wrapReadError(err error) error {
 	return fmt.Errorf("docstore: read object: %w", err)
+}
+
+// splitCtx runs Split and returns as soon as ctx is done, even when the source
+// is blocked inside Read (Bee's pipeline only checks the context between
+// reads). The abandoned Split goroutine ends when the source Read returns; the
+// caller (PutStream) closes the putter, so nothing more is stored after the
+// putter is closed. A source that never returns keeps that goroutine alive, so
+// sources should honour cancellation themselves.
+func splitCtx(ctx context.Context, p storage.Putter, r io.Reader) (swarm.Address, error) {
+	type result struct {
+		root swarm.Address
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		root, err := chunkstore.Split(ctx, p, r, redundancy.NONE)
+		done <- result{root, err}
+	}()
+	select {
+	case res := <-done:
+		return res.root, res.err
+	case <-ctx.Done():
+		return swarm.ZeroAddress, ctx.Err()
+	}
 }
 
 // countingReader counts the bytes a pipeline actually consumed.
