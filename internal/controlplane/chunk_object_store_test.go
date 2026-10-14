@@ -166,3 +166,61 @@ func TestChunkObjectStoreStamperFailureNoRef(t *testing.T) {
 		t.Fatalf("a failed put must not return a ref, got %q", ref)
 	}
 }
+
+func TestChunkObjectStorePutForRegistryRefusesAnotherRegistrysBatch(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t) // batch w.batch belongs to w.registry
+	vs := newVerifyingChunkStore(w.owner)
+	objects := NewChunkObjectStore(w.store, vs, w.stamper)
+
+	other := w.registry.ID + 1000
+	_, err := objects.PutForRegistry(ctx, other, []byte("payload"), w.batch)
+	if !errors.Is(err, resolve.ErrUploaderPreSideEffect) {
+		t.Fatalf("another registry's batch: err = %v, want ErrUploaderPreSideEffect", err)
+	}
+	if _, puts := vs.counts(); puts != 0 {
+		t.Fatalf("refused upload must do zero puts, got %d", puts)
+	}
+	ref, err := objects.PutForRegistry(ctx, w.registry.ID, []byte("payload"), w.batch)
+	if err != nil || len(ref) != 64 {
+		t.Fatalf("own batch: ref=%q err=%v", ref, err)
+	}
+}
+
+func TestChunkObjectStoreNilDependenciesFailClosed(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	var typedNil *chunkstore.Memory
+	for name, o := range map[string]*ChunkObjectStore{
+		"nil chunks":  NewChunkObjectStore(w.store, nil, w.stamper),
+		"typed nil":   NewChunkObjectStore(w.store, typedNil, w.stamper),
+		"nil stamper": NewChunkObjectStore(w.store, chunkstore.NewMemory(), nil),
+		"nil store":   NewChunkObjectStore(nil, chunkstore.NewMemory(), w.stamper),
+	} {
+		if _, err := o.Put(ctx, []byte("x"), w.batch); !errors.Is(err, resolve.ErrUploaderPreSideEffect) {
+			t.Fatalf("%s: Put err = %v, want ErrUploaderPreSideEffect", name, err)
+		}
+		if _, err := o.PutForRegistry(ctx, w.registry.ID, []byte("x"), w.batch); !errors.Is(err, resolve.ErrUploaderPreSideEffect) {
+			t.Fatalf("%s: PutForRegistry err = %v, want ErrUploaderPreSideEffect", name, err)
+		}
+		if name == "nil chunks" || name == "typed nil" {
+			if _, err := o.Get(ctx, strings.Repeat("ab", 32)); err == nil {
+				t.Fatalf("%s: Get must fail closed", name)
+			}
+			if _, err := o.ReadBounded(ctx, strings.Repeat("ab", 32), 100); err == nil {
+				t.Fatalf("%s: ReadBounded must fail closed", name)
+			}
+		}
+	}
+}
+
+func TestChunkObjectStoreCancelledLookupKeepsContextClass(t *testing.T) {
+	w := newChunkFeedWorld(t)
+	objects := NewChunkObjectStore(w.store, chunkstore.NewMemory(), w.stamper)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := objects.Put(ctx, []byte("x"), w.batch)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled lookup: err = %v, want context.Canceled", err)
+	}
+}

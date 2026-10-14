@@ -98,7 +98,8 @@ func (f *Files) PutStream(ctx context.Context, src io.Reader, size int64, batchI
 
 	p, err := f.NewPutter(ctx, batchID)
 	if err != nil {
-		return "", fmt.Errorf("%w: new putter: %v", resolve.ErrUploaderPreSideEffect, err)
+		// Both classes stay visible: pre-side-effect AND the factory's own (e.g. a cancelled context).
+		return "", fmt.Errorf("%w: new putter: %w", resolve.ErrUploaderPreSideEffect, err)
 	}
 	if p == nil {
 		return "", fmt.Errorf("%w: putter factory returned nil", resolve.ErrUploaderPreSideEffect)

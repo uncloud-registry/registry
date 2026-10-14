@@ -52,6 +52,10 @@ var (
 // NewChunkObjectStore builds the ObjectStore over a chunk source and an
 // in-process stamper Service. The Files getter is chunks; the per-batch putter
 // is resolved lazily on every Put from the caller's batch id.
+//
+// A nil (or typed-nil) dependency does not panic at construction: every
+// operation then fails closed with a data-free error before any chunk work,
+// because a nil sink would otherwise panic inside the putter's worker.
 func NewChunkObjectStore(store *Store, chunks chunkstore.Store, stamps *stamper.Service) *ChunkObjectStore {
 	o := &ChunkObjectStore{store: store, chunks: chunks, stamps: stamps}
 	o.files = &docstore.Files{
@@ -67,24 +71,41 @@ func NewChunkObjectStore(store *Store, chunks chunkstore.Store, stamps *stamper.
 // registry's key. Any failure here is pre-side-effect: the caller wraps it and
 // no chunk is stored.
 func (o *ChunkObjectStore) newPutter(ctx context.Context, batchID string) (docstore.BatchPutter, error) {
+	return o.newPutterFor(ctx, 0, false, batchID)
+}
+
+// newPutterFor is newPutter with an optional acting-registry scope: when scoped
+// is true the batch's owning registry MUST equal registryID, else the upload
+// is refused before any work (a registry may never spend another registry's
+// postage batch or have chunks stamped with another registry's key).
+func (o *ChunkObjectStore) newPutterFor(ctx context.Context, registryID int64, scoped bool, batchID string) (docstore.BatchPutter, error) {
 	batch, err := parseObjectBatchID(batchID)
 	if err != nil {
 		return nil, err
 	}
-	if o.store == nil || o.store.DB == nil {
+	if isNilDependency(o.chunks) || o.stamps == nil || o.store == nil || o.store.DB == nil {
 		return nil, fmt.Errorf("%w: chunk object store is not configured", resolve.ErrUploaderPreSideEffect)
 	}
-	var registryID int64
-	err = o.store.DB.QueryRowContext(ctx, `select registry_id from stamp_batches where batch_id = ?`, batch[:]).Scan(&registryID)
+	var ownerID int64
+	err = o.store.DB.QueryRowContext(ctx, `select registry_id from stamp_batches where batch_id = ?`, batch[:]).Scan(&ownerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: unknown postage batch", resolve.ErrUploaderPreSideEffect)
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Keep the context class so callers can tell cancellation from a
+			// broken lookup; still pre-side-effect (nothing was stored).
+			return nil, fmt.Errorf("%w: %w: look up postage batch", resolve.ErrUploaderPreSideEffect, ctxErr)
+		}
 		return nil, fmt.Errorf("%w: look up postage batch", resolve.ErrUploaderPreSideEffect)
+	}
+	if scoped && ownerID != registryID {
+		// Same message as an unknown batch: do not reveal that it exists.
+		return nil, fmt.Errorf("%w: unknown postage batch", resolve.ErrUploaderPreSideEffect)
 	}
 	return chunkstore.NewWindowedPutter(o.chunks, LocalBatchStamper{
 		Svc:        o.stamps,
-		RegistryID: registryID,
+		RegistryID: ownerID,
 		BatchID:    batch,
 	}, 0, 0), nil
 }
@@ -102,9 +123,40 @@ func (o *ChunkObjectStore) Put(ctx context.Context, data []byte, batchID string)
 	return ref, nil
 }
 
+// PutForRegistry is Put scoped to the acting registry: the batch must be owned
+// by registryID (stamp_batches.registry_id), else the upload fails
+// pre-side-effect with the same error as an unknown batch.
+//
+// The plain Put has NO acting-registry parameter (the ObjectStore contract), so
+// it stamps with the OWNING registry of whatever batch id it is handed. Callers
+// that act for a registry (the reconciler and publisher, wired in 3.5b2) MUST
+// use PutForRegistry; plain Put is safe only where the batch id is trusted.
+func (o *ChunkObjectStore) PutForRegistry(ctx context.Context, registryID int64, data []byte, batchID string) (string, error) {
+	if o == nil || o.files == nil {
+		return "", dataFreeObject("put", errors.New("chunk object store is not configured"))
+	}
+	scoped := &docstore.Files{
+		Getter: o.chunks,
+		NewPutter: func(ctx context.Context, batchID string) (docstore.BatchPutter, error) {
+			return o.newPutterFor(ctx, registryID, true, batchID)
+		},
+	}
+	if isNilDependency(o.chunks) {
+		return "", dataFreeObject("put", fmt.Errorf("%w: chunk object store is not configured", resolve.ErrUploaderPreSideEffect))
+	}
+	ref, err := scoped.Put(ctx, data, batchID)
+	if err != nil {
+		return "", dataFreeObject("put", err)
+	}
+	return ref, nil
+}
+
 // Get reads the immutable object at ref (bounded by the Files default).
 func (o *ChunkObjectStore) Get(ctx context.Context, ref string) ([]byte, error) {
 	if o == nil || o.files == nil {
+		return nil, dataFreeObject("get", errors.New("chunk object store is not configured"))
+	}
+	if isNilDependency(o.chunks) {
 		return nil, dataFreeObject("get", errors.New("chunk object store is not configured"))
 	}
 	data, err := o.files.Get(ctx, ref)
@@ -119,6 +171,9 @@ func (o *ChunkObjectStore) Get(ctx context.Context, ref string) ([]byte, error) 
 // serve bounded verification reads.
 func (o *ChunkObjectStore) ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error) {
 	if o == nil || o.files == nil {
+		return nil, dataFreeObject("bounded read", errors.New("chunk object store is not configured"))
+	}
+	if isNilDependency(o.chunks) {
 		return nil, dataFreeObject("bounded read", errors.New("chunk object store is not configured"))
 	}
 	data, err := o.files.ReadBounded(ctx, ref, maxBytes)
@@ -162,15 +217,17 @@ func (e *objectStoreError) Unwrap() error { return e.kind }
 // which classifies different sentinels.
 func dataFreeObject(op string, err error) error {
 	var kind error
+	// Context classes win over the pre-side-effect class: a cancelled lookup
+	// is both, and callers that branch on cancellation must see it.
 	switch {
-	case errors.Is(err, resolve.ErrUploaderPreSideEffect):
-		kind = resolve.ErrUploaderPreSideEffect
-	case errors.Is(err, resolve.ErrDocumentNotFound):
-		kind = resolve.ErrDocumentNotFound
 	case errors.Is(err, context.Canceled):
 		kind = context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
 		kind = context.DeadlineExceeded
+	case errors.Is(err, resolve.ErrUploaderPreSideEffect):
+		kind = resolve.ErrUploaderPreSideEffect
+	case errors.Is(err, resolve.ErrDocumentNotFound):
+		kind = resolve.ErrDocumentNotFound
 	}
 	return &objectStoreError{msg: "chunk object store: " + op + " failed", kind: kind}
 }
