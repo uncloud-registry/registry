@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -422,6 +423,187 @@ func TestChunkFeedUpdaterInvalidInputZeroKeyAccess(t *testing.T) {
 			if err == nil {
 				t.Fatalf("%s (createOnly=%v): expected an error", tc.name, createOnly)
 			}
+		}
+	}
+}
+
+func TestChunkFeedUpdaterPendingRetryDifferentRefRefusedEvenWhenHeadHidden(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	putter := &storeThenFail{inner: mem}
+	read := &hidingStore{inner: mem, hide: true} // the gateway keeps hiding attempt A
+	upd := w.updater(putter, &docstore.FeedReader{Store: read})
+
+	refA := randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, true); !errors.Is(err, docstore.ErrOutcomeUnknown) {
+		t.Fatalf("ambiguous create: err = %v, want ErrOutcomeUnknown", err)
+	}
+	refB := randHexN(t, 32)
+	err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refB, w.batch, true)
+	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+		t.Fatalf("different ref while A is hidden: err = %v, want ErrFeedAlreadyExists", err)
+	}
+	if got := putter.putCount(); got != 1 {
+		t.Fatalf("different-ref retry must not put: puts=%d, want 1", got)
+	}
+	read.setHide(false)
+	latest, rerr := (&docstore.FeedReader{Store: mem}).LatestHex(ctx, w.owner, w.topic)
+	if rerr != nil || latest.Ref.String() != refA {
+		t.Fatalf("feed must still hold A: %v %v", latest.Ref, rerr)
+	}
+}
+
+func TestChunkFeedUpdaterForeignHeadNeverMarksDone(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	putter := &storeThenFail{inner: mem}
+	read := &hidingStore{inner: mem, hide: true}
+	upd := w.updater(putter, &docstore.FeedReader{Store: read})
+
+	refA := randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, true); !errors.Is(err, docstore.ErrOutcomeUnknown) {
+		t.Fatalf("ambiguous create: err = %v", err)
+	}
+	// Someone else advanced the feed to index 1 behind our back.
+	read.setHide(false)
+	other := &ChunkRegistryFeedUpdater{Keys: w.service, Store: w.store, Chunks: mem, Stamps: w.stamper, Reader: &docstore.FeedReader{Store: mem}}
+	if err := w.store.CompleteFeedCreate(ctx, w.registry.ID, w.topic); err != nil {
+		t.Fatalf("seed done: %v", err)
+	}
+	if err := other.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, false); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	// Reset the record to pending (as if completion had been lost) and retry.
+	if _, err := w.store.DB.ExecContext(ctx, `update feed_created set state='pending' where registry_id=? and topic=?`, w.registry.ID, w.topic); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, true); !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+		t.Fatalf("retry over an advanced feed: err = %v, want ErrFeedAlreadyExists", err)
+	}
+	state, _, _, _ := w.store.FeedCreated(ctx, w.registry.ID, w.topic)
+	if state != FeedCreatePending {
+		t.Fatalf("a feed holding another update must not be marked done; state = %q", state)
+	}
+}
+
+func TestChunkFeedUpdaterRegularRetryAfterAmbiguousDoesNotAppendTwice(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	fail := &failAfterNPuts{inner: mem, okPuts: 1, hidden: map[string]bool{}}
+	upd := w.updater(fail, &docstore.FeedReader{Store: fail})
+
+	ref0, ref1 := randHexN(t, 32), randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, ref0, w.batch, true); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// The update's put lands but reports failure, and the landed chunk is not
+	// visible to the read-back on this attempt.
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, ref1, w.batch, false); !errors.Is(err, docstore.ErrOutcomeUnknown) {
+		t.Fatalf("ambiguous update: err = %v, want ErrOutcomeUnknown", err)
+	}
+	putsAfter := fail.putCount()
+	fail.reveal()
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, ref1, w.batch, false); err != nil {
+		t.Fatalf("retry of the same update: %v", err)
+	}
+	if got := fail.putCount(); got != putsAfter {
+		t.Fatalf("retry must reconcile, not re-put: puts %d -> %d", putsAfter, got)
+	}
+	latest, err := (&docstore.FeedReader{Store: mem}).LatestHex(ctx, w.owner, w.topic)
+	if err != nil || latest.Index != 1 {
+		t.Fatalf("head index = %d (%v), want 1: the update must not be appended twice", latest.Index, err)
+	}
+}
+
+// failAfterNPuts stores every chunk but reports failure from put number
+// okPuts+1 on; chunks from failed puts stay hidden from Get until reveal().
+type failAfterNPuts struct {
+	inner  *chunkstore.Memory
+	mu     sync.Mutex
+	puts   int
+	okPuts int
+	hidden map[string]bool
+}
+
+func (f *failAfterNPuts) reveal() {
+	f.mu.Lock()
+	f.hidden = map[string]bool{}
+	f.mu.Unlock()
+}
+
+func (f *failAfterNPuts) Put(ctx context.Context, ch swarm.Chunk) error {
+	f.mu.Lock()
+	f.puts++
+	n := f.puts
+	f.mu.Unlock()
+	if err := f.inner.Put(ctx, ch); err != nil {
+		return err
+	}
+	if n > f.okPuts {
+		f.mu.Lock()
+		f.hidden[ch.Address().ByteString()] = true
+		f.mu.Unlock()
+		return errors.New("ambiguous store failure")
+	}
+	return nil
+}
+func (f *failAfterNPuts) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	f.mu.Lock()
+	h := f.hidden[a.ByteString()]
+	f.mu.Unlock()
+	if h {
+		return nil, storage.ErrNotFound
+	}
+	return f.inner.Get(ctx, a)
+}
+func (f *failAfterNPuts) putCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.puts }
+
+func TestChunkFeedUpdaterErrorsAreDataFree(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	secret := "https://gw.secret.example/chunks/" + strings.Repeat("ab", 32) + " batch " + w.batch
+	for _, createOnly := range []bool{true, false} {
+		w := newChunkFeedWorld(t)
+		mem := chunkstore.NewMemory()
+		upd := w.updater(&leakyStore{inner: mem, msg: secret}, &docstore.FeedReader{Store: mem})
+		if !createOnly {
+			if err := w.updater(mem, &docstore.FeedReader{Store: mem}).UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, true); err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+		}
+		err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, createOnly)
+		if err == nil {
+			t.Fatalf("createOnly=%v: expected an error", createOnly)
+		}
+		for _, leak := range []string{"gw.secret", "chunks/", w.batch, strings.Repeat("ab", 32)} {
+			if strings.Contains(err.Error(), leak) {
+				t.Fatalf("createOnly=%v: error leaks %q: %v", createOnly, leak, err)
+			}
+		}
+	}
+}
+
+type leakyStore struct {
+	inner *chunkstore.Memory
+	msg   string
+}
+
+func (l *leakyStore) Put(context.Context, swarm.Chunk) error { return errors.New(l.msg) }
+func (l *leakyStore) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	return l.inner.Get(ctx, a)
+}
+
+func TestChunkFeedUpdaterOwnerMismatchZeroKeyAccess(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	foreign := "feed://" + strings.Repeat("ab", 20) + "/" + w.topic
+	for _, createOnly := range []bool{true, false} {
+		upd := &ChunkRegistryFeedUpdater{Keys: failingKeysCountKeyAccess{t: t}, Store: w.store, Chunks: chunkstore.NewMemory(), Stamps: w.stamper}
+		if err := upd.UpdateRegistryFeed(ctx, w.registry, foreign, randHexN(t, 32), w.batch, createOnly); err == nil {
+			t.Fatalf("createOnly=%v: a feed owned by another address must be refused", createOnly)
 		}
 	}
 }

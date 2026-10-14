@@ -117,61 +117,71 @@ func (u *ChunkRegistryFeedUpdater) UpdateRegistryFeed(ctx context.Context, regis
 
 // createOnly implements the create-only contract (rule a).
 func (u *ChunkRegistryFeedUpdater) createOnly(ctx context.Context, registry Registry, reader *docstore.FeedReader, owner common.Address, topicBytes []byte, topicHex, feed, ref string, batch [32]byte) error {
-	state, _, found, err := u.Store.FeedCreated(ctx, registry.ID, topicHex)
+	state, recorded, found, err := u.Store.FeedCreated(ctx, registry.ID, topicHex)
 	if err != nil {
-		return fmt.Errorf("chunk feed updater: read create record: %w", err)
+		return dataFree("read create record", err)
 	}
 	if found && state == FeedCreateDone {
 		// Refused by the RECORD alone: zero chunk reads, zero chunk writes.
 		return fmt.Errorf("create-only feed update: %w", registryswarm.ErrFeedAlreadyExists)
 	}
 	if found {
-		// A pending row from an earlier ambiguous attempt. Reconcile against
-		// the network before any put.
+		// A pending row from an earlier attempt whose outcome is unknown. The
+		// retry must carry the RECORDED reference: a different one could
+		// overwrite the earlier attempt's index 0 when a gateway hides it.
+		if recorded != ref {
+			return fmt.Errorf("create-only feed update: a create with a different reference is pending: %w", registryswarm.ErrFeedAlreadyExists)
+		}
 		upd, rerr := reader.Latest(ctx, owner, topicBytes)
 		switch {
 		case rerr == nil:
 			if upd.Index == 0 && upd.Ref.String() == ref {
-				return u.Store.CompleteFeedCreate(ctx, registry.ID, topicHex)
+				return u.completeCreate(ctx, registry, topicHex)
 			}
-			// The feed exists at another reference (or has advanced past
-			// index 0). Record it and refuse without overwriting.
-			if cerr := u.Store.CompleteFeedCreate(ctx, registry.ID, topicHex); cerr != nil {
-				return fmt.Errorf("chunk feed updater: complete create record: %w", cerr)
-			}
-			return fmt.Errorf("create-only feed update: %w", registryswarm.ErrFeedAlreadyExists)
+			// The feed holds something else. The record stays pending (it is
+			// NOT promoted: done means index 0 holds the recorded reference).
+			return fmt.Errorf("create-only feed update: feed holds a different update: %w", registryswarm.ErrFeedAlreadyExists)
 		case errors.Is(rerr, resolve.ErrFeedNotFound):
-			// Absent: retry the create below.
+			// Absence is NOT authenticated: a gateway may be hiding the
+			// earlier attempt. Re-putting the SAME recorded reference is the
+			// documented, unavoidable limit (it may replace index 0 with a
+			// newer stamp carrying identical content); a different reference
+			// was refused above.
 		default:
-			return fmt.Errorf("chunk feed updater: lookup feed: %w", rerr)
+			return dataFree("lookup feed", rerr)
 		}
 	} else if _, err := u.Store.BeginFeedCreate(ctx, registry.ID, topicHex, ref); err != nil {
-		return fmt.Errorf("chunk feed updater: begin create record: %w", err)
+		return dataFree("begin create record", err)
 	}
 
 	werr := u.withWriter(ctx, registry, reader, batch, func(w *docstore.FeedWriter) error {
 		return w.Update(ctx, docstore.FeedUpdate{Feed: feed, Ref: ref, CreateOnly: true})
 	})
 	if werr == nil {
-		return u.Store.CompleteFeedCreate(ctx, registry.ID, topicHex)
+		return u.completeCreate(ctx, registry, topicHex)
 	}
 	if errors.Is(werr, docstore.ErrFeedAlreadyExists) {
-		// The writer proved the feed exists. Mark the record done, then return
-		// the stable contract sentinel; an index-0 match with our reference is
-		// the idempotent success of a create that already committed.
-		completeErr := u.Store.CompleteFeedCreate(ctx, registry.ID, topicHex)
+		// The writer proved a feed exists. It is ours only if index 0 holds
+		// the reference this create carries; otherwise the record stays
+		// pending and the caller gets the stable sentinel.
 		upd, rerr := reader.Latest(ctx, owner, topicBytes)
-		if completeErr != nil {
-			return fmt.Errorf("chunk feed updater: complete create record: %w", completeErr)
-		}
 		if rerr == nil && upd.Index == 0 && upd.Ref.String() == ref {
-			return nil
+			return u.completeCreate(ctx, registry, topicHex)
 		}
 		return fmt.Errorf("create-only feed update: %w", registryswarm.ErrFeedAlreadyExists)
 	}
 	// docstore.ErrOutcomeUnknown and every other failure leave the pending
 	// record for the caller to reconcile; never retried here.
-	return fmt.Errorf("chunk feed updater: %w", werr)
+	return dataFree("create feed", werr)
+}
+
+// completeCreate promotes the record to done after index 0 was proven to hold
+// the recorded reference.
+func (u *ChunkRegistryFeedUpdater) completeCreate(ctx context.Context, registry Registry, topicHex string) error {
+	if err := u.Store.CompleteFeedCreate(ctx, registry.ID, topicHex); err != nil {
+		return dataFree("complete create record", err)
+	}
+	return nil
 }
 
 // regular implements the non-create-only contract (rule b): the feed must have
@@ -180,16 +190,24 @@ func (u *ChunkRegistryFeedUpdater) createOnly(ctx context.Context, registry Regi
 func (u *ChunkRegistryFeedUpdater) regular(ctx context.Context, registry Registry, reader *docstore.FeedReader, feed, ref, topicHex string, batch [32]byte) error {
 	state, _, found, err := u.Store.FeedCreated(ctx, registry.ID, topicHex)
 	if err != nil {
-		return fmt.Errorf("chunk feed updater: read create record: %w", err)
+		return dataFree("read create record", err)
 	}
 	if !found || state != FeedCreateDone {
 		return errors.New("chunk feed updater: this control plane never created the feed; refusing a non-create update")
+	}
+	// Reconcile before writing: an earlier call whose outcome was unknown may
+	// have landed. When the head already carries this reference the update is
+	// done; appending it again would only add a duplicate index.
+	if owner, topic, perr := u.feedParts(feed); perr == nil {
+		if upd, rerr := reader.Latest(ctx, owner, topic); rerr == nil && upd.Ref.String() == ref {
+			return nil
+		}
 	}
 	werr := u.withWriter(ctx, registry, reader, batch, func(w *docstore.FeedWriter) error {
 		return w.Update(ctx, docstore.FeedUpdate{Feed: feed, Ref: ref, CreateOnly: false})
 	})
 	if werr != nil {
-		return fmt.Errorf("chunk feed updater: %w", werr)
+		return dataFree("update feed", werr)
 	}
 	return nil
 }
@@ -279,4 +297,46 @@ func isHexString(s string) bool {
 		}
 	}
 	return true
+}
+
+// feedParts returns the owner address and topic bytes of a canonical feed.
+func (u *ChunkRegistryFeedUpdater) feedParts(feed string) (common.Address, []byte, error) {
+	ownerHex, topicHex, err := publish.ParseCanonicalFeed(feed)
+	if err != nil {
+		return common.Address{}, nil, err
+	}
+	topic, err := hex.DecodeString(topicHex)
+	if err != nil {
+		return common.Address{}, nil, err
+	}
+	return common.HexToAddress(ownerHex), topic, nil
+}
+
+// dataFreeError carries a FIXED message plus the sentinel that classifies it.
+// The wrapped raw error is dropped: writer, store and stamper errors can embed
+// chunk addresses, batch ids or gateway response bodies, none of which may
+// cross the RegistryFeedUpdater boundary.
+type dataFreeError struct {
+	msg  string
+	kind error
+}
+
+func (e *dataFreeError) Error() string { return e.msg }
+func (e *dataFreeError) Unwrap() error { return e.kind }
+
+// dataFree maps err to a data-free error that keeps only the classes callers
+// act on: unknown outcome, conflict, cancellation and deadline.
+func dataFree(op string, err error) error {
+	var kind error
+	switch {
+	case errors.Is(err, docstore.ErrOutcomeUnknown):
+		kind = docstore.ErrOutcomeUnknown
+	case errors.Is(err, docstore.ErrFeedConflict):
+		kind = docstore.ErrFeedConflict
+	case errors.Is(err, context.Canceled):
+		kind = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		kind = context.DeadlineExceeded
+	}
+	return &dataFreeError{msg: "chunk feed updater: " + op + " failed", kind: kind}
 }
