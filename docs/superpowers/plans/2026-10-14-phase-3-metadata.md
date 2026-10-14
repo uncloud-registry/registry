@@ -112,6 +112,14 @@ through the real handler. Check `cmd/registry/*_test.go` for tests pinned to `sw
 
 ### 3.5 Control plane write path (split: 3.5a updater + stamper adapter, 3.5b wiring)
 
+**3.5b MUST (3.5a review, blocker 3):** the reconciler bootstraps every new registry with
+`UpdateRegistryFeed(..., createOnly=false)` (reconciler.go stage 2) and `ChunkRegistryFeedUpdater`
+refuses a non-create update with no `done` feed_created record, so wired as is, new registries stay in
+provisioning forever. Initial bootstrap writes must be create-only (and the reconciler must treat
+`swarm.ErrFeedAlreadyExists` with a matching head as success). Also: the reconciler retries any updater
+failure without reading the feed; the updater now reconciles itself (3.5a), but 3.5b must keep the
+reconciler's stage-3 read-back through `FeedReader`.
+
 **3.5a** (`internal/controlplane`, `internal/stamper` adapter): in-process `chunkstore.BatchStamper`
 over `stamper.Service.StampMany`; `ChunkRegistryFeedUpdater` implementing `RegistryFeedUpdater` over
 `docstore.FeedWriter` with a durable "feed created" record (migration 21, two-phase: pending row before
