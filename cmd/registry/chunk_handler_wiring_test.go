@@ -29,6 +29,13 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	manifestBody := []byte(`{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":20,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000001"},"layers":[]}`)
 	manifestRef := seedObject(t, f.mem, manifestBody)
 	manifestDigest := publish.ComputeDigest(manifestBody)
+	// A multi-chunk blob the handler must stream and verify.
+	blobBody := make([]byte, 3*4096+123)
+	for i := range blobBody {
+		blobBody[i] = byte(i*7 + i/251)
+	}
+	blobRef := seedObject(t, f.mem, blobBody)
+	blobDigest := publish.ComputeDigest(blobBody)
 
 	repoStateDoc := fmt.Sprintf(`{
 		"version":1,
@@ -36,8 +43,9 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 		"generation":5,
 		"tags":{"latest":%q},
 		"manifests":{%q:{"swarmRef":%q,"mediaType":"application/vnd.oci.image.manifest.v1+json","size":%d}},
-		"blobs":{}
-	}`, manifestDigest, manifestDigest, hex.EncodeToString(manifestRef.Bytes()), len(manifestBody))
+		"blobs":{%q:{"swarmRef":%q,"mediaType":"application/octet-stream","size":%d}}
+	}`, manifestDigest, manifestDigest, hex.EncodeToString(manifestRef.Bytes()), len(manifestBody),
+		blobDigest, hex.EncodeToString(blobRef.Bytes()), len(blobBody))
 	repoStateRef := seedObject(t, f.mem, []byte(repoStateDoc))
 	seedFeed(t, f.mem, signer, owner, mustDecodeTopic(t, spec.RepoStateFeedRef(ownerStr, "backend/api")), repoStateRef)
 
@@ -117,6 +125,30 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	}
 	if !bytes.Equal(body, manifestBody) {
 		t.Fatalf("manifest body = %q, want %q", body, manifestBody)
+	}
+	bresp := func(method string) (*http.Response, []byte) {
+		req, err := http.NewRequest(method, server.URL+"/v2/backend/api/blobs/"+blobDigest, nil)
+		if err != nil {
+			t.Fatalf("create blob request: %v", err)
+		}
+		req.Host = beeWiringHost
+		req.Header.Set("Authorization", "Bearer "+raw)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("blob request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read blob body: %v", err)
+		}
+		return resp, b
+	}
+	if resp, b := bresp(http.MethodGet); resp.StatusCode != http.StatusOK || !bytes.Equal(b, blobBody) {
+		t.Fatalf("blob pull = %d (%d bytes), want 200 and %d identical bytes", resp.StatusCode, len(b), len(blobBody))
+	}
+	if resp, _ := bresp(http.MethodHead); resp.StatusCode != http.StatusOK {
+		t.Fatalf("blob HEAD = %d, want 200", resp.StatusCode)
 	}
 	if f.postCount() != 0 {
 		t.Fatalf("gateway saw %d POSTs, want 0 on the read path", f.postCount())

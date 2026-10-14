@@ -173,6 +173,37 @@ func TestChunkBackendSelection(t *testing.T) {
 		})
 	}
 
+	t.Run("whitespace-only gateways do not select chunk mode", func(t *testing.T) {
+		t.Setenv("CHUNKSTORE_GATEWAYS", "  \t ")
+		t.Setenv("BEE_API_URL", "")
+		_, err := buildBeeHandler()
+		if err == nil || !strings.Contains(err.Error(), "BEE_API_URL is required") {
+			t.Fatalf("blank gateways: err = %v, want the BEE_API_URL-required error", err)
+		}
+	})
+
+	t.Run("whitespace-only Bee URL with gateways selects chunk mode", func(t *testing.T) {
+		t.Setenv("CHUNKSTORE_GATEWAYS", "http://gw.example")
+		t.Setenv("BEE_API_URL", "   ")
+		_, err := buildBeeHandler()
+		if err != nil && strings.Contains(err.Error(), "mutually exclusive") {
+			t.Fatalf("blank BEE_API_URL must not count as set: %v", err)
+		}
+	})
+
+	t.Run("chunk backend leaves cleanup off", func(t *testing.T) {
+		f := newChunkGatewayFixture(t)
+		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
+		t.Setenv("BEE_API_URL", "")
+		b, err := newChunkBackend()
+		if err != nil {
+			t.Fatalf("newChunkBackend: %v", err)
+		}
+		if b.cleanupEnabled {
+			t.Fatal("chunk mode must not run the staging reaper (no-op unpinner)")
+		}
+	})
+
 	t.Run("neither set keeps the legacy error", func(t *testing.T) {
 		t.Setenv("CHUNKSTORE_GATEWAYS", "")
 		t.Setenv("BEE_API_URL", "")
@@ -294,6 +325,21 @@ func TestChunkBackendProbe(t *testing.T) {
 		}
 		if err := backend.probe(context.Background()); err != nil {
 			t.Fatalf("probe = %v, want ready", err)
+		}
+	})
+
+	t.Run("not ready when no gateway was ever reachable", func(t *testing.T) {
+		f := newChunkGatewayFixture(t)
+		url := f.srv.URL
+		f.srv.Close() // nothing listens: a fresh process has never seen a success
+		t.Setenv("CHUNKSTORE_GATEWAYS", url)
+		t.Setenv("BEE_API_URL", "")
+		backend, err := newChunkBackend()
+		if err != nil {
+			t.Fatalf("newChunkBackend: %v", err)
+		}
+		if err := backend.probe(context.Background()); err == nil {
+			t.Fatal("probe = ready with an unreachable gateway and no traffic yet")
 		}
 	})
 

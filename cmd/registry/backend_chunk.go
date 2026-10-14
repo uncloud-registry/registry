@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/storage"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/observability"
@@ -60,17 +63,43 @@ func newChunkBackend() (storageBackend, error) {
 // chunk backend: every configured gateway is cooling down. It names no URL.
 var errChunkGatewaysCooling = errors.New("all chunk gateways are cooling down")
 
-// chunkGatewayProbe is a PASSIVE readiness check: it reads the in-process
-// gateway health snapshot and reports ready when at least one gateway is not
-// cooling down. It issues no network request — readiness must not add load —
-// gateway health is maintained by real read/write traffic.
+// errChunkGatewaysUnreachable is the fixed, data-free failure when the probe
+// lookup got no usable answer from any gateway.
+var errChunkGatewaysUnreachable = errors.New("no chunk gateway answered the readiness lookup")
+
+// chunkProbeTimeout bounds one readiness check. A lookup of an absent chunk
+// can be slow on a real node (Task 3.0 measures how slow), so the bound is
+// generous but finite: readiness must never hang.
+const chunkProbeTimeout = 3 * time.Second
+
+// chunkProbeAddr is a fixed address no one stores a chunk at (the BMT hash of
+// no data is never served as a 4096-byte-span-0 chunk of this content).
+var chunkProbeAddr = swarm.NewAddress(bytes.Repeat([]byte{0xA5}, swarm.HashSize))
+
+// chunkGatewayProbe is a bounded ACTIVE readiness check: not ready when every
+// gateway is cooling down; otherwise it looks up a fixed absent chunk, and a
+// clean "not found" (or a found chunk) proves some gateway answered. Any other
+// failure (connect error, 5xx, timeout) is not ready, so a gateway that was
+// never reachable does not pass readiness just because no traffic has failed
+// yet. A hostile gateway can still answer 404 to everything: readiness shows
+// reachability, not honesty.
 func chunkGatewayProbe(store *chunkstore.Gateways) observability.Probe {
-	return func(context.Context) error {
+	return func(ctx context.Context) error {
+		cooling := true
 		for _, h := range store.Health() {
 			if !h.CoolingUntil.After(time.Now()) {
-				return nil
+				cooling = false
+				break
 			}
 		}
-		return errChunkGatewaysCooling
+		if cooling {
+			return errChunkGatewaysCooling
+		}
+		ctx, cancel := context.WithTimeout(ctx, chunkProbeTimeout)
+		defer cancel()
+		if _, err := store.Get(ctx, chunkProbeAddr); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return errChunkGatewaysUnreachable
+		}
+		return nil
 	}
 }
