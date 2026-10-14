@@ -663,3 +663,32 @@ func TestChunkFeedUpdaterRegularRefusesPendingWhenHeadIsNotTheRecordedCreate(t *
 		t.Fatalf("refused update must write nothing: lookup err = %v", perr)
 	}
 }
+
+// A pending record is promoted only by INDEX 0 holding the recorded ref. A head
+// at a later index that happens to carry the same ref proves nothing about the
+// create, so the update stays refused.
+func TestChunkFeedUpdaterRegularRefusesPendingWhenRecordedRefIsOnlyAtALaterIndex(t *testing.T) {
+	ctx := context.Background()
+	w := newChunkFeedWorld(t)
+	mem := chunkstore.NewMemory()
+	upd := w.updater(mem, &docstore.FeedReader{Store: mem})
+
+	first, second := randHexN(t, 32), randHexN(t, 32)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, first, w.batch, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, second, w.batch, false); err != nil {
+		t.Fatal(err)
+	}
+	// Rewind the record to pending with a reference that is only at index 1.
+	if _, err := w.store.DB.ExecContext(ctx, `update feed_created set state = 'pending', reference = ? where registry_id = ? and topic = ?`, second, w.registry.ID, w.topic); err != nil {
+		t.Fatal(err)
+	}
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, false); err == nil {
+		t.Fatal("update over a pending record whose ref is only at index 1 must be refused")
+	}
+	state, _, _, _ := w.store.FeedCreated(ctx, w.registry.ID, w.topic)
+	if state != FeedCreatePending {
+		t.Fatalf("record = %q, want still pending", state)
+	}
+}
