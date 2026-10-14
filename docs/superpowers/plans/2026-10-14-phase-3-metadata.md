@@ -184,6 +184,15 @@ create-on-first-push before the state feed is written, idempotent. It supersedes
 to different repos, retry after a crash between index write and state write, cap rejection (never
 truncation on read).
 
+**3.7 split (decided while reading the seams).** The repo-state commit lives inside `FeedSigner`
+(claims, leases, operation ids; 2.1k lines), so 3.7 is two tasks:
+- **3.7a**: `spec.RepoIndexDocument` (strict decode, canonical encode, validation) and a
+  `RepoIndexWriter` in `internal/controlplane` (new files only): `EnsureRepo` under a per-registry lock,
+  read-modify-write of the `v1:repos` feed through the merged adapters (bootstrap wrapper for the
+  feed, `PutForRegistry` for the document), idempotent, capped by a configured maximum.
+- **3.7b**: call `EnsureRepo` from the signer's create path (generation 0) before the state feed is
+  written, so a crash between the two is retried idempotently; wire it in `cmd/controlplane`.
+
 ### 3.8 Catalog and tag listing
 
 `GET /v2/_catalog` and `GET /v2/<name>/tags/list` with `n` and `last` per the distribution spec,
