@@ -48,13 +48,11 @@ func (p *parkedCommittedRefs) CommittedRefs(ctx context.Context, repo string) (m
 	return map[string]struct{}{}, nil
 }
 
-type noopUnpinner struct{}
 type noopCommitted struct{}
 
 func (noopCommitted) CommittedRefs(context.Context, string) (map[string]struct{}, error) {
 	return map[string]struct{}{}, nil
 }
-func (noopUnpinner) Unpin(context.Context, string) error { return nil }
 
 // seedExpiredFinalizedBlob inserts an expired finalized staged blob directly
 // into the live durable staging DB so a real cleanup pass has a candidate to

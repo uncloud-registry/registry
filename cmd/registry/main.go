@@ -30,7 +30,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/server"
 	"github.com/uncloud-registry/registry/internal/staging"
-	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
 func main() {
@@ -157,13 +156,20 @@ func buildStagingService(rc config.RegistryConfig) (staging.RegistryStore, obser
 
 func buildBeeHandler() (http.Handler, error) {
 	beeURL := strings.TrimSpace(os.Getenv("BEE_API_URL"))
-	if beeURL == "" {
+	chunkBackend := chunkBackendConfigured()
+	if beeURL == "" && !chunkBackend {
 		return nil, fmt.Errorf("BEE_API_URL is required when REGISTRY_BACKEND=bee")
 	}
-	// Fail closed BEFORE any listener/client: the Bee base URL must be an
-	// absolute http(s) ORIGIN (no userinfo/path/query/fragment).
-	if err := validateBeeBaseURL(beeURL); err != nil {
-		return nil, fmt.Errorf("BEE_API_URL: %w", err)
+	if beeURL != "" && chunkBackend {
+		// Ambiguous storage configuration: fail closed rather than pick one.
+		return nil, fmt.Errorf("CHUNKSTORE_GATEWAYS and BEE_API_URL are mutually exclusive; configure exactly one storage backend")
+	}
+	if beeURL != "" {
+		// Fail closed BEFORE any listener/client: the Bee base URL must be an
+		// absolute http(s) ORIGIN (no userinfo/path/query/fragment).
+		if err := validateBeeBaseURL(beeURL); err != nil {
+			return nil, fmt.Errorf("BEE_API_URL: %w", err)
+		}
 	}
 	// Task 23 telemetry is process-global: one instrumentation instance and
 	// one JSON request logger, wired to the handler and the cleanup loop.
@@ -173,23 +179,22 @@ func buildBeeHandler() (http.Handler, error) {
 	// http.DefaultClient (its zero timeouts would let a stalled dependency
 	// block a request forever).
 	depClient := buildDependencyHTTPClient()
-	docs := swarm.NewBeeDocumentStore(beeURL, depClient)
-	objects := swarm.NewBeeObjectStore(beeURL, depClient)
-	// The post-commit verification reads artifact BODIES through an explicit
-	// bounded byte reader (the /bytes object path); it never falls back to an
-	// unbounded read. The compile-time assertion pins the object store to that
-	// bounded reader so a future store that stops implementing it fails to
-	// build (startup) rather than silently running without it.
-	var _ registry.BoundedBytesReader = objects
-	// Production Bee read layering (Task 13): repository/auth/stamp feeds are
-	// resolved through the BeeFeedResolver — GET /feeds/{owner}/{topic}
-	// returns the 32 RAW BINARY payload bytes (with the required index
-	// headers), which it decodes to the canonical immutable 64-hex reference.
-	// The BeeDocumentStore serves ONLY immutable /bzz/{ref} document reads,
-	// and BeeObjectStore serves objects. IdentityFeedResolver is NEVER used in
-	// Bee mode: its in-memory identity pairing exists for identity mode and
-	// would mis-decode binary feed payloads.
-	feeds := swarm.NewBeeFeedResolver(beeURL, depClient)
+	// Storage backend selection: the chunk-gateway backend when
+	// CHUNKSTORE_GATEWAYS is set, otherwise the legacy Bee node HTTP adapters
+	// (see newBeeBackend / newChunkBackend for the read layering each wires).
+	var backend storageBackend
+	if chunkBackend {
+		b, err := newChunkBackend()
+		if err != nil {
+			return nil, err
+		}
+		backend = b
+	} else {
+		backend = newBeeBackend(beeURL, depClient)
+	}
+	docs := backend.docs
+	objects := backend.objects
+	feeds := backend.feeds
 	authRealm := envOrDefault("REGISTRY_AUTH_REALM", "https://auth.uncloud-registry.com/token")
 	authenticator, err := buildAuthenticator()
 	if err != nil {
@@ -291,7 +296,7 @@ func buildBeeHandler() (http.Handler, error) {
 	// which controlplane resolution cannot enumerate at startup. Under
 	// controlplane resolution the loop is NOT started — staged uploads still
 	// expire via the upload-time checks, but the periodic reaper is off.
-	if _, isStatic := registryResolver.(resolve.StaticRegistryIdentityResolver); isStatic {
+	if _, isStatic := registryResolver.(resolve.StaticRegistryIdentityResolver); isStatic && backend.cleanupEnabled {
 		cleanup, err := buildCleanup(stageStore, objects, resolver)
 		if err != nil {
 			return nil, fmt.Errorf("staging cleanup: %w", err)
@@ -347,14 +352,14 @@ func buildBeeHandler() (http.Handler, error) {
 		rh.PingChallenge = envOrDefault("REGISTRY_PING_CHALLENGE", "") == "true"
 		// Task 23 telemetry + readiness wiring: the request middleware, the
 		// operational endpoints, the staged-bytes/sessions gauges (durable
-		// staging source), and the Bee readiness probe. The Bee probe uses the
-		// bounded dependency client so readiness never hangs on a stalled node.
+		// staging source), and the storage readiness probe (Bee /health in Bee
+		// mode; the passive gateway-health check in chunk mode).
 		rh.Metrics = metrics
 		rh.Logger = logger
 		if err := metrics.RegisterStaging(stageStats); err != nil {
 			return nil, fmt.Errorf("register staging metrics source: %w", err)
 		}
-		rh.BeeProbe = swarm.ProbeHealth(beeURL, depClient)
+		rh.BeeProbe = backend.probe
 	}
 	// The handler now owns the (cancelOnCloseStore-wrapped) staging store via
 	// its Close; disable the startup-failure deferred close.
@@ -365,43 +370,6 @@ func buildBeeHandler() (http.Handler, error) {
 // ---------------------------------------------------------------------------
 // Task 18: periodic staging cleanup wiring.
 // ---------------------------------------------------------------------------
-
-// committedRefProvider resolves the Bee refs currently referenced by committed
-// repository state for a repo, across every registry identity the resolver
-// serves. A repo's committed state document's Blobs are the contents a live
-// publication references; their refs must never be unpinned. A conclusive
-// absent feed yields no refs; any resolution error FAILS CLOSED so the cleanup
-// refuses to unpin without authoritative committed-state knowledge. No
-// configured identity also fails closed (an empty committed set would silently
-// permit unpinning published blobs).
-type committedRefProvider struct {
-	resolver   resolve.RegistryResolver
-	identities []resolve.RegistryIdentity
-}
-
-func (p *committedRefProvider) CommittedRefs(ctx context.Context, repo string) (map[string]struct{}, error) {
-	if len(p.identities) == 0 {
-		return nil, errors.New("cleanup committed-state provider has no registry identity")
-	}
-	refs := make(map[string]struct{})
-	for _, id := range p.identities {
-		doc, found, err := p.resolver.ResolveRepoStateOptional(ctx, id, repo)
-		if err != nil {
-			// Fail closed: without authoritative committed-state knowledge we
-			// must not unpin anything this pass.
-			return nil, err
-		}
-		if !found {
-			continue
-		}
-		for _, blob := range doc.Blobs {
-			if blob.SwarmRef != "" {
-				refs[swarm.CanonicalObjectRef(blob.SwarmRef)] = struct{}{}
-			}
-		}
-	}
-	return refs, nil
-}
 
 // registryIdentities extracts the static host -> RegistryIdentity map as a
 // slice. Bee-mode requires exactly such a static map (see requireRegistryIDs);
