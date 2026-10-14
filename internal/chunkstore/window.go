@@ -99,6 +99,19 @@ type buffered struct {
 // NewWindowedPutter builds a putter. window <= 0 means 512, > 2048 means 2048;
 // concurrency <= 0 means 8, > 64 means 64.
 func NewWindowedPutter(next storage.Putter, s BatchStamper, window, concurrency int) *WindowedPutter {
+	return NewWindowedPutterContext(context.Background(), next, s, window, concurrency)
+}
+
+// NewWindowedPutterContext is NewWindowedPutter with an explicit parent for the
+// putter's lifetime: the background uploads (and stamping interrupted by Close)
+// end when parent ends, in addition to Close. A deadline on parent therefore
+// bounds the WHOLE upload, including gateway PUTs that outlive the Put/Flush
+// call that started them. Values on parent still do not reach uploads' callers'
+// contexts. A nil parent means context.Background().
+func NewWindowedPutterContext(parent context.Context, next storage.Putter, s BatchStamper, window, concurrency int) *WindowedPutter {
+	if parent == nil {
+		parent = context.Background()
+	}
 	switch {
 	case window <= 0:
 		window = defaultWindow
@@ -111,7 +124,7 @@ func NewWindowedPutter(next storage.Putter, s BatchStamper, window, concurrency 
 	case concurrency > maxConcurrency:
 		concurrency = maxConcurrency
 	}
-	life, lifeCancel := context.WithCancelCause(context.Background())
+	life, lifeCancel := context.WithCancelCause(parent)
 	return &WindowedPutter{
 		next:        next,
 		stamper:     s,

@@ -1493,3 +1493,54 @@ func TestWindowedPutterCloseReturnsGenuineFailureBehindCloseSticky(t *testing.T)
 		t.Fatalf("Put after Close = %v, want the genuine failure", err)
 	}
 }
+
+// blockUntilCtxPutter blocks every Put until the ctx it is given ends.
+type blockUntilCtxPutter struct{ started chan struct{} }
+
+func (p *blockUntilCtxPutter) Put(ctx context.Context, _ swarm.Chunk) error {
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A parent deadline given at construction governs the background gateway
+// uploads, not only the Put/Flush calls: a hung gateway cannot outlive it.
+func TestWindowedPutterParentDeadlineBoundsUploads(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	next := &blockUntilCtxPutter{started: make(chan struct{}, 1)}
+	w := NewWindowedPutterContext(parent, next, &fakeBatchStamper{}, 4, 2)
+	defer w.Close()
+
+	for _, ch := range testChunks(t, 2) {
+		if err := w.Put(context.Background(), ch); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.Flush(context.Background()) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("flush err = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush outlived the parent deadline: uploads are not bound to it")
+	}
+}
+
+func TestWindowedPutterNilParentMeansBackground(t *testing.T) {
+	w := NewWindowedPutterContext(nil, NewMemory(), &fakeBatchStamper{}, 4, 2) //nolint:staticcheck
+	defer w.Close()
+	for _, ch := range testChunks(t, 2) {
+		if err := w.Put(context.Background(), ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+}

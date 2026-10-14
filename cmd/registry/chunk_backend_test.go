@@ -195,7 +195,7 @@ func TestChunkBackendSelection(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 		t.Setenv("BEE_API_URL", "")
-		b, err := newChunkBackend()
+		b, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}
@@ -231,7 +231,7 @@ func TestChunkBackendReads(t *testing.T) {
 
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 	t.Setenv("BEE_API_URL", "")
-	backend, err := newChunkBackend()
+	backend, err := newChunkBackend(readOnlyChunkControlPlane())
 	if err != nil {
 		t.Fatalf("newChunkBackend: %v", err)
 	}
@@ -336,7 +336,7 @@ func TestChunkBackendProbe(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 		t.Setenv("BEE_API_URL", "")
-		backend, err := newChunkBackend()
+		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}
@@ -351,7 +351,7 @@ func TestChunkBackendProbe(t *testing.T) {
 		f.srv.Close() // nothing listens: a fresh process has never seen a success
 		t.Setenv("CHUNKSTORE_GATEWAYS", url)
 		t.Setenv("BEE_API_URL", "")
-		backend, err := newChunkBackend()
+		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}
@@ -365,7 +365,7 @@ func TestChunkBackendProbe(t *testing.T) {
 		f.status.Store(http.StatusInternalServerError)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 		t.Setenv("BEE_API_URL", "")
-		backend, err := newChunkBackend()
+		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}

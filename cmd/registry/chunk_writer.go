@@ -99,7 +99,10 @@ func (w *chunkWriter) newPutter(ctx context.Context, batchID string) (docstore.B
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		putCtx, cancel = context.WithTimeout(ctx, chunkWriteTimeout)
 	}
-	putter := chunkstore.NewWindowedPutter(w.gateways, client.BatchStamper(), chunkWriteWindow, chunkWriteConcurrency)
+	// The pinned ctx is the putter's PARENT: the background gateway uploads end
+	// with the deadline too, not only the Put/Flush calls (Phase 2 precondition
+	// 10). Request VALUES do not matter to uploads; only its end does.
+	putter := chunkstore.NewWindowedPutterContext(putCtx, w.gateways, client.BatchStamper(), chunkWriteWindow, chunkWriteConcurrency)
 	return &chunkBatchPutter{WindowedPutter: putter, ctx: putCtx, cancel: cancel}, nil
 }
 

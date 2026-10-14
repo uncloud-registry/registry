@@ -62,11 +62,16 @@ type writeGateway struct {
 	puts       int
 	gets       int
 	unexpected int
+
+	// failPutsAfter, when >= 0, answers 400 to every chunk PUT after that many
+	// successful ones. -1 disables.
+	failPutsAfter int
+	putAttempts   int
 }
 
 func newWriteGateway(t *testing.T) *writeGateway {
 	t.Helper()
-	g := &writeGateway{mem: chunkstore.NewMemory()}
+	g := &writeGateway{mem: chunkstore.NewMemory(), failPutsAfter: -1}
 	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
 	t.Cleanup(g.srv.Close)
 	return g
@@ -93,6 +98,16 @@ func (g *writeGateway) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(ch.Data())
 	case r.Method == http.MethodPost && r.URL.Path == "/chunks":
 		body, _ := io.ReadAll(r.Body)
+		// Decide atomically: chunk PUTs arrive concurrently, so counting
+		// successes would let every in-flight request pass the check.
+		g.mu.Lock()
+		g.putAttempts++
+		reject := g.failPutsAfter >= 0 && g.putAttempts > g.failPutsAfter
+		g.mu.Unlock()
+		if reject {
+			http.Error(w, "rejected", http.StatusBadRequest)
+			return
+		}
 		ch, err := cac.NewWithDataSpan(body)
 		if err != nil {
 			http.Error(w, "bad chunk", http.StatusBadRequest)
@@ -145,6 +160,8 @@ type fakeStamps struct {
 	mu         sync.Mutex
 	requests   int
 	unexpected int
+	// seen counts stamp requests per "registry_id/batch_id" as received.
+	seen map[string]int
 
 	status atomic.Int32
 	hang   atomic.Bool
@@ -167,6 +184,7 @@ func newFakeStamps(t *testing.T) *fakeStamps {
 		owner:  owner,
 		secret: chunkSecret,
 		done:   make(chan struct{}),
+		seen:   map[string]int{},
 	}
 	for i := range f.batch {
 		f.batch[i] = 0x11
@@ -177,6 +195,17 @@ func newFakeStamps(t *testing.T) *fakeStamps {
 		f.srv.Close()
 	})
 	return f
+}
+
+// seenRequests returns a copy of the per-"registry/batch" request counts.
+func (f *fakeStamps) seenRequests() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.seen))
+	for k, v := range f.seen {
+		out[k] = v
+	}
+	return out
 }
 
 func (f *fakeStamps) ownerHex() string { return "0x" + hex.EncodeToString(f.owner.Bytes()) }
@@ -238,6 +267,9 @@ func (f *fakeStamps) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	f.mu.Lock()
+	f.seen[fmt.Sprintf("%d/%s", req.RegistryID, req.BatchID)]++
+	f.mu.Unlock()
 	batch, err := hex.DecodeString(req.BatchID)
 	if err != nil || len(batch) != 32 {
 		http.Error(w, "bad batch", http.StatusBadRequest)
@@ -490,6 +522,13 @@ func TestChunkWriteFullPushPull(t *testing.T) {
 	if n := st.stamps.unexpectedCount(); n != 0 {
 		t.Fatalf("stamps endpoint saw %d unexpected requests, want 0", n)
 	}
+	// Every stamp request must carry the RESOLVED registry id and the policy
+	// batch, and nothing else.
+	seen := st.stamps.seenRequests()
+	want := fmt.Sprintf("%d/%s", st.identity.RegistryID, st.batchHex)
+	if len(seen) != 1 || seen[want] == 0 {
+		t.Fatalf("stamp requests by registry/batch = %v, want only %q", seen, want)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -647,12 +686,22 @@ func TestChunkWriteMissingIdentityPreSideEffect(t *testing.T) {
 type blockingReader struct {
 	ctx  context.Context
 	sent bool
+	// second is closed when the reader is asked for more after its first
+	// bytes, i.e. the upload is blocked mid-stream.
+	second chan struct{}
 }
 
 func (r *blockingReader) Read(p []byte) (int, error) {
 	if !r.sent {
 		r.sent = true
 		return copy(p, "hello"), nil
+	}
+	if r.second != nil {
+		select {
+		case <-r.second:
+		default:
+			close(r.second)
+		}
 	}
 	<-r.ctx.Done()
 	return 0, r.ctx.Err()
@@ -662,12 +711,13 @@ func TestChunkWriteInterruptedPushReferencesNothing(t *testing.T) {
 	st := newChunkWriteStack(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	idctx := resolve.WithRegistryIdentity(ctx, st.identity)
+	reader := &blockingReader{ctx: ctx, second: make(chan struct{})}
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		<-reader.second
 		cancel()
 	}()
 
-	_, err := st.objects.PutStream(idctx, &blockingReader{ctx: ctx}, 1024, st.batchHex)
+	_, err := st.objects.PutStream(idctx, reader, 1024, st.batchHex)
 	if err == nil {
 		t.Fatal("expected the interrupted push to fail")
 	}
@@ -699,5 +749,118 @@ func TestChunkWriteRequiresControlPlaneAtStartup(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), f.srv.URL) || strings.Contains(err.Error(), "127.0.0.1") {
 		t.Fatalf("startup error leaked a URL: %v", err)
+	}
+}
+
+// (g) Clients are cached per (registry, batch, owner): same key reuses, any
+// differing component builds another, and the cache is bounded.
+func TestChunkWriterClientCache(t *testing.T) {
+	st := newChunkWriteStack(t)
+	w := st.writer
+	owner := st.stamps.owner
+	otherOwner := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	b1 := swarm.NewAddress(bytes.Repeat([]byte{1}, 32))
+	b2 := swarm.NewAddress(bytes.Repeat([]byte{2}, 32))
+
+	base, err := w.clientFor(7, b1, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _ := w.clientFor(7, b1, owner)
+	if again != base {
+		t.Fatal("the same registry/batch/owner must reuse the cached client")
+	}
+	for name, mk := range map[string]func() (*stamperclient.Client, error){
+		"registry": func() (*stamperclient.Client, error) { return w.clientFor(8, b1, owner) },
+		"batch":    func() (*stamperclient.Client, error) { return w.clientFor(7, b2, owner) },
+		"owner":    func() (*stamperclient.Client, error) { return w.clientFor(7, b1, otherOwner) },
+	} {
+		c, err := mk()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c == base {
+			t.Fatalf("a different %s must not share a client", name)
+		}
+	}
+	for i := int64(100); i < 100+2*chunkWriteClientBound; i++ {
+		if _, err := w.clientFor(i, b1, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.mu.Lock()
+	n := len(w.clients)
+	w.mu.Unlock()
+	if n > chunkWriteClientBound {
+		t.Fatalf("client cache holds %d entries, bound is %d", n, chunkWriteClientBound)
+	}
+}
+
+// (h) A gateway failure AFTER some chunks were stored is not pre-side-effect:
+// the registry must keep its finalize claim (a release would allow a second,
+// duplicate write).
+func TestChunkWriteGatewayFailureAfterFirstChunkIsNotPreSideEffect(t *testing.T) {
+	st := newChunkWriteStack(t)
+	st.gw.mu.Lock()
+	st.gw.failPutsAfter = 2
+	st.gw.mu.Unlock()
+
+	// Distinct chunks: identical ones would dedupe below the failure threshold.
+	data := make([]byte, 6*4096)
+	for i := range data {
+		data[i] = byte(i*31 + i/4096*7)
+	}
+	_, err := st.objects.PutStream(st.identityCtx(), bytes.NewReader(data), int64(len(data)), st.batchHex)
+	if err == nil {
+		t.Fatal("expected the upload to fail")
+	}
+	if errors.Is(err, resolve.ErrUploaderPreSideEffect) {
+		t.Fatalf("a failure after stored chunks must NOT be pre-side-effect: %v", err)
+	}
+	if n := st.gw.putCount(); n != 2 {
+		t.Fatalf("stored chunks = %d, want exactly 2 before the rejection", n)
+	}
+}
+
+// (i) A HUNG GATEWAY (not stamp server) is bounded by the upload deadline: the
+// background chunk PUTs must end with it, and the call must return.
+func TestChunkWriteGatewayHangDeadline(t *testing.T) {
+	old := chunkWriteTimeout
+	chunkWriteTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { chunkWriteTimeout = old })
+
+	st := newChunkWriteStack(t)
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(func() { close(release); hung.Close() })
+	// Writes go to the hung gateway; stamps still succeed.
+	hungStore := chunkstore.NewGateways([]*chunkstore.Gateway{chunkstore.NewGateway(hung.URL, nil)}, chunkstore.DefaultConfig())
+	w := newChunkWriter(hungStore, st.stamps.srv.URL, []byte(st.stamps.secret), nil)
+	files := &docstore.Files{Getter: hungStore, NewPutter: w.newPutter}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := files.PutStream(st.identityCtx(), bytes.NewReader([]byte("hung gateway payload")), 20, st.batchHex)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected the hung gateway upload to fail")
+		}
+		if errors.Is(err, resolve.ErrUploaderPreSideEffect) {
+			t.Fatalf("a failure after the stamp round trip must not be pre-side-effect: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hung gateway outlived the upload deadline")
 	}
 }

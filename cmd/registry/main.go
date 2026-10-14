@@ -186,12 +186,19 @@ func buildBeeHandler() (http.Handler, error) {
 	// or the shared internal credential is not configured, and require an
 	// unambiguous control-plane RegistryID for every resolved host.
 	//
-	// The connection is loaded BEFORE the storage backend so the chunk-mode
-	// write path can reuse the SAME origin, credential and bounded client the
-	// feed committer/binder use. A missing or malformed control-plane
-	// configuration is reported later (see cpErr below), preserving the
-	// original error precedence.
-	cpURL, internalSecret, cpHTTPClient, cpErr := loadControlPlaneClientConfig()
+	// Chunk mode loads the connection BEFORE the storage backend because the
+	// write path reuses the SAME origin, credential and bounded client the
+	// feed committer/binder use. Bee mode loads it at its original point
+	// (after the authenticator), so its side-effect order is unchanged.
+	var (
+		cpURL          string
+		internalSecret []byte
+		cpHTTPClient   *http.Client
+		cpErr          error
+	)
+	if chunkBackend {
+		cpURL, internalSecret, cpHTTPClient, cpErr = loadControlPlaneClientConfig()
+	}
 	// Storage backend selection: the chunk-gateway backend when
 	// CHUNKSTORE_GATEWAYS is set, otherwise the legacy Bee node HTTP adapters
 	// (see newBeeBackend / newChunkBackend for the read layering each wires).
@@ -214,9 +221,10 @@ func buildBeeHandler() (http.Handler, error) {
 		return nil, err
 	}
 	// Control-plane configuration errors surface HERE, exactly where the Bee
-	// wiring always reported them (after the backend and the authenticator),
-	// so the error precedence for a doubly-misconfigured Bee deployment is
-	// unchanged.
+	// wiring always reported them (after the backend and the authenticator).
+	if !chunkBackend {
+		cpURL, internalSecret, cpHTTPClient, cpErr = loadControlPlaneClientConfig()
+	}
 	if cpErr != nil {
 		return nil, cpErr
 	}

@@ -29,15 +29,20 @@ type chunkObjects struct {
 	noopUnpinner
 }
 
-// chunkControlPlane is the optional control-plane connection the chunk backend
-// uses to stamp writes. It is supplied by buildBeeHandler from the SAME URL,
-// credential and bounded client the feed committer/binder use; when absent
-// (read-only test wiring) the write path fails pre-side-effect.
+// chunkControlPlane is the control-plane connection the chunk backend uses to
+// stamp writes. buildBeeHandler supplies it from the SAME URL, credential and
+// bounded client the feed committer/binder use. A zero value (read-only test
+// wiring, see readOnlyChunkControlPlane) makes every write fail
+// pre-side-effect.
 type chunkControlPlane struct {
 	url    string
 	secret []byte
 	client *http.Client
 }
+
+// readOnlyChunkControlPlane is the explicit zero connection for tests that only
+// exercise reads: writes through it fail pre-side-effect.
+func readOnlyChunkControlPlane() chunkControlPlane { return chunkControlPlane{} }
 
 // newChunkBackend builds the chunk-store backend from CHUNKSTORE_GATEWAYS. All
 // reads — documents, blobs and feeds — go through the gateways. When a
@@ -46,16 +51,12 @@ type chunkControlPlane struct {
 // missing/extra identity or malformed batch fails before the first chunk,
 // wrapping resolve.ErrUploaderPreSideEffect. A bad gateway list (unset, empty
 // entry, unsupported scheme, ...) is an error that never names a URL.
-func newChunkBackend(cp ...chunkControlPlane) (storageBackend, error) {
+func newChunkBackend(cpc chunkControlPlane) (storageBackend, error) {
 	gws, err := chunkstore.GatewaysFromEnv()
 	if err != nil {
 		return storageBackend{}, err
 	}
 	store := chunkstore.NewGateways(gws, chunkstore.DefaultConfig())
-	var cpc chunkControlPlane
-	if len(cp) > 0 {
-		cpc = cp[0]
-	}
 	writer := newChunkWriter(store, cpc.url, cpc.secret, cpc.client)
 	files := &docstore.Files{
 		Getter:    store,
