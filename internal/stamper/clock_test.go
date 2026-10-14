@@ -228,3 +228,122 @@ func TestClockTwoServicesSharePersistedMark(t *testing.T) {
 		t.Fatalf("persisted mark %d does not match the largest issued timestamp %d", after, maxB)
 	}
 }
+
+// The exact condition Bee rejects: a chunk already stamped is stamped AGAIN
+// after a restart whose clock is behind. It reuses its slot, so the new stamp
+// must carry a strictly later timestamp than the old one, for several items.
+func TestClockSameSlotAfterRestartIsLater(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(4003)
+	insertBatchRow(t, db, batchID, 20, nil)
+	ks := newFakeKeySource(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	items := []Item{cac(addr(0x9301, 1)), cac(addr(0x9302, 1)), cac(addr(0x9303, 1))}
+
+	first := NewService(db, Options{Keys: ks, Now: func() time.Time { return base }})
+	old, err := first.StampMany(ctx, 1, batchID, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := NewService(db, Options{Keys: ks, Now: func() time.Time { return base.Add(-time.Hour) }})
+	again, err := second.StampMany(ctx, 1, batchID, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSlots, newSlots := stampSlots(t, old), stampSlots(t, again)
+	for i := range items {
+		if oldSlots[i] != newSlots[i] {
+			t.Fatalf("item %d moved slot: %v -> %v", i, oldSlots[i], newSlots[i])
+		}
+		if stampTS(t, again[i]) <= stampTS(t, old[i]) {
+			t.Fatalf("item %d: re-stamp ts %d <= original %d; Bee would reject it", i, stampTS(t, again[i]), stampTS(t, old[i]))
+		}
+	}
+}
+
+// After a failed persist the retry is still strictly later than anything the
+// failed call assigned, and the persisted mark ends at or above every stamp
+// that was returned.
+func TestClockRetryAfterFailedPersistStaysMonotonic(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(4004)
+	insertBatchRow(t, db, batchID, 20, nil)
+	ks := newFakeKeySource(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	svc := NewService(db, Options{Keys: ks, Now: func() time.Time { return base }})
+	ctx := context.Background()
+	items := []Item{cac(addr(0x9401, 1)), cac(addr(0x9402, 1))}
+
+	var commits int32
+	svc.commitExec = func(ctx context.Context, c *sql.Conn) error {
+		if atomic.AddInt32(&commits, 1) == 2 {
+			return errors.New("injected clock persist failure")
+		}
+		_, err := c.ExecContext(ctx, `commit`)
+		return err
+	}
+	if _, err := svc.StampMany(ctx, 1, batchID, items); err == nil {
+		t.Fatal("expected the persist failure")
+	}
+	failedHigh := svc.lastTS // timestamps the failed call assigned (never returned)
+	svc.commitExec = nil
+	retry, err := svc.StampMany(ctx, 1, batchID, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxRet uint64
+	for _, raw := range retry {
+		ts := stampTS(t, raw)
+		if int64(ts) <= failedHigh {
+			t.Fatalf("retry ts %d <= the failed call's %d", ts, failedHigh)
+		}
+		if ts > maxRet {
+			maxRet = ts
+		}
+	}
+	var hw int64
+	if err := db.QueryRow(`select high_water from stamp_clock`).Scan(&hw); err != nil {
+		t.Fatal(err)
+	}
+	if uint64(hw) < maxRet {
+		t.Fatalf("persisted mark %d is below a returned timestamp %d", hw, maxRet)
+	}
+}
+
+// A failed read of the mark must fail the call, and the NEXT call must still
+// honour the mark: the failure is never cached as "no mark".
+func TestClockLoadFailureIsNotCachedAsEmpty(t *testing.T) {
+	db := newIssuerTestDB(t)
+	batchID := i32(4005)
+	insertBatchRow(t, db, batchID, 20, nil)
+	ks := newFakeKeySource(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	first := NewService(db, Options{Keys: ks, Now: func() time.Time { return base }})
+	old, err := first.StampMany(ctx, 1, batchID, []Item{cac(addr(0x9501, 1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := NewService(db, Options{Keys: ks, Now: func() time.Time { return base.Add(-time.Hour) }})
+	fail := true
+	second.clockLoadHook = func() error {
+		if fail {
+			return errors.New("injected read failure")
+		}
+		return nil
+	}
+	if _, err := second.StampMany(ctx, 1, batchID, []Item{cac(addr(0x9502, 1))}); err == nil {
+		t.Fatal("a failed clock load must fail the call")
+	}
+	fail = false
+	second.clockLoadHook = nil
+	got, err := second.StampMany(ctx, 1, batchID, []Item{cac(addr(0x9502, 1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stampTS(t, got[0]) <= stampTS(t, old[0]) {
+		t.Fatalf("after a failed load the mark was ignored: ts %d <= %d", stampTS(t, got[0]), stampTS(t, old[0]))
+	}
+}

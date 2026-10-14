@@ -52,6 +52,11 @@ func indexBytes(bucket, index uint32) []byte {
 // returns errTimestampRange and leaves lastTS unchanged, never wrapping or
 // going backwards. A failure to read the persisted mark is returned and
 // retried on the next call.
+//
+// Limit: the mark lives in this database. A database restored from an older
+// backup carries an older mark, while Bee may already hold newer stamps, so
+// after such a restore the guarantee holds only once the clock has passed the
+// newest timestamp ever issued.
 func (s *Service) nextTS(ctx context.Context) (int64, error) {
 	s.tsMu.Lock()
 	defer s.tsMu.Unlock()
@@ -81,7 +86,12 @@ func (s *Service) loadClock(ctx context.Context) error {
 		return nil
 	}
 	var hw int64
-	err := s.db.QueryRowContext(ctx, `select high_water from stamp_clock where id = 1`).Scan(&hw)
+	var err error
+	if s.clockLoadHook != nil {
+		err = s.clockLoadHook()
+	} else {
+		err = s.db.QueryRowContext(ctx, `select high_water from stamp_clock where id = 1`).Scan(&hw)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		hw = 0
 	} else if err != nil {

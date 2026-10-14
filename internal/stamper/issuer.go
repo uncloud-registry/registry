@@ -230,9 +230,16 @@ type Service struct {
 	// callback (when non-nil) after the load. A test uses it to cancel a context
 	// mid-load or to count how many loads overlap. Production never sets it.
 	prewarmHook func() func()
+
+	// clockLoadHook is TEST-ONLY: when set, loadClock returns its error instead
+	// of reading the persisted mark. Production never sets it.
+	clockLoadHook func() error
 }
 
-// NewService builds a reservation Service. Idle batches are evicted lazily by a
+// NewService builds a reservation Service. Run exactly ONE Service per
+// database: the timestamp high-water mark is read once per Service, so a second
+// live Service on the same database can issue a timestamp at or below one the
+// first already returned. Idle batches are evicted lazily by a
 // sweep at the start of Reserve; there is no background goroutine.
 func NewService(db *sql.DB, opts Options) *Service {
 	s := &Service{
