@@ -72,6 +72,14 @@ type repoIndexFeedStore struct {
 	mu       sync.Mutex
 	updates  int
 	failOnce bool
+	landFail bool
+}
+
+// landButFailNext makes the next update LAND and still return an error.
+func (s *repoIndexFeedStore) landButFailNext() {
+	s.mu.Lock()
+	s.landFail = true
+	s.mu.Unlock()
 }
 
 func (s *repoIndexFeedStore) UpdateRegistryFeed(ctx context.Context, reg Registry, feed, ref, batchID string, createOnly bool) error {
@@ -83,7 +91,15 @@ func (s *repoIndexFeedStore) UpdateRegistryFeed(ctx context.Context, reg Registr
 	if fail {
 		return errors.New("injected feed update failure")
 	}
-	return s.MemoryRegistryFeedStore.UpdateRegistryFeed(ctx, reg, feed, ref, batchID, createOnly)
+	err := s.MemoryRegistryFeedStore.UpdateRegistryFeed(ctx, reg, feed, ref, batchID, createOnly)
+	s.mu.Lock()
+	land := s.landFail
+	s.landFail = false
+	s.mu.Unlock()
+	if land && err == nil {
+		return errors.New("injected lost outcome")
+	}
+	return err
 }
 
 func (s *repoIndexFeedStore) updateCalls() int {
@@ -106,6 +122,7 @@ func newRepoIndexWriter(t *testing.T, maxRepos int) (*RepoIndexWriter, *repoInde
 		Documents: objs,
 		Feeds:     feeds,
 		Resolve:   feeds,
+		Heads:     newMemRepoIndexHeads(),
 		MaxRepos:  maxRepos,
 		Now:       func() time.Time { return time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC) },
 	}
@@ -425,4 +442,213 @@ func TestRepoIndexWriterInvalidInputNoReadsWrites(t *testing.T) {
 	if objs.getCalls() != 0 || objs.putCalls() != 0 || feeds.updateCalls() != 0 {
 		t.Fatalf("invalid input touched the store: gets=%d puts=%d updates=%d", objs.getCalls(), objs.putCalls(), feeds.updateCalls())
 	}
+}
+
+// memRepoIndexHeads is an in-memory RepoIndexHeads.
+type memRepoIndexHeads struct {
+	mu                sync.Mutex
+	confirmed, intent map[string]string
+}
+
+func newMemRepoIndexHeads() *memRepoIndexHeads {
+	return &memRepoIndexHeads{confirmed: map[string]string{}, intent: map[string]string{}}
+}
+
+func (m *memRepoIndexHeads) key(id int64, feed string) string { return fmt.Sprintf("%d|%s", id, feed) }
+
+func (m *memRepoIndexHeads) RepoIndexHeads(_ context.Context, id int64, feed string) (string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confirmed[m.key(id, feed)], m.intent[m.key(id, feed)], nil
+}
+func (m *memRepoIndexHeads) SetRepoIndexIntended(_ context.Context, id int64, feed, ref string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.intent[m.key(id, feed)] = ref
+	return nil
+}
+func (m *memRepoIndexHeads) ConfirmRepoIndexHead(_ context.Context, id int64, feed, ref string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.confirmed[m.key(id, feed)] = ref
+	return nil
+}
+
+// A gateway that serves an OLD index (or hides the head) after later writes
+// must be refused, never extended: extending would drop repos added since.
+func TestRepoIndexWriterStaleHeadRefused(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	for _, r := range []string{"a", "b"} {
+		if err := w.EnsureRepo(ctx, reg, r, spec.RepoIndexStampManagement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+	cur := feeds.Feeds[feed]
+	// Stale: the feed shows the first document again.
+	feeds.Feeds[feed] = "ref-1"
+	puts, ups := objs.putCalls(), feeds.updateCalls()
+	err := w.EnsureRepo(ctx, reg, "c", spec.RepoIndexStampManagement)
+	if !errors.Is(err, ErrRepoIndexStale) {
+		t.Fatalf("stale head: err = %v, want ErrRepoIndexStale", err)
+	}
+	if objs.putCalls() != puts || feeds.updateCalls() != ups {
+		t.Fatal("a stale head must cause zero writes")
+	}
+	// Hidden: the feed resolves as absent after a confirmed head.
+	delete(feeds.Feeds, feed)
+	if err := w.EnsureRepo(ctx, reg, "c", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoIndexStale) {
+		t.Fatalf("hidden head: err = %v, want ErrRepoIndexStale", err)
+	}
+	// Restored: normal service resumes with nothing lost.
+	feeds.Feeds[feed] = cur
+	if err := w.EnsureRepo(ctx, reg, "c", spec.RepoIndexStampManagement); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRepoIndex(t, objs, feeds, reg); len(got.Repos) != 3 {
+		t.Fatalf("repos = %d, want 3", len(got.Repos))
+	}
+}
+
+// An update that landed but whose outcome was lost (error returned, head moved)
+// is recognised through the recorded intent and extended, not refused.
+func TestRepoIndexWriterLandedButUnconfirmedUpdateAccepted(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err != nil {
+		t.Fatal(err)
+	}
+	feeds.landButFailNext()
+	if err := w.EnsureRepo(ctx, reg, "b", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+	if err := w.EnsureRepo(ctx, reg, "c", spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("landed-but-unconfirmed head must be accepted: %v", err)
+	}
+	if got := readRepoIndex(t, objs, feeds, reg); len(got.Repos) != 3 {
+		t.Fatalf("repos = %d, want 3 (a, b, c)", len(got.Repos))
+	}
+}
+
+// The writer never publishes an index its own decoder rejects. The store is
+// seeded with a document just under the cap (building it entry by entry would be
+// quadratic), then one more repository must be refused by size.
+func TestRepoIndexWriterSelfReadableAtSizeCap(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 1_000_000)
+	ctx := context.Background()
+	doc := spec.RepoIndexDocument{Version: 1, Registry: reg.Host, Repos: map[string]spec.RepoIndexEntry{}}
+	long := strings.Repeat("x", 190)
+	entry := spec.RepoIndexEntry{
+		StateFeed: spec.RepoStateFeedRef(reg.FeedOwnerAddress, "r"),
+		CreatedAt: "2026-10-14T12:00:00Z",
+		Stamp:     spec.RepoIndexStampManagement,
+	}
+	// Size the fill from one entry's encoded cost: linear, not quadratic.
+	doc.Repos[fmt.Sprintf("%s/r%06d", long, 0)] = entry
+	one, err := doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, _ := spec.RepoIndexDocument{Version: 1, Registry: reg.Host, Repos: map[string]spec.RepoIndexEntry{}}.Encode()
+	per := len(one) - len(empty) + 1 // + the separating comma
+	n := (spec.RepoIndexDocumentMaxBytes - len(empty)) / per
+	for i := 0; i < n; i++ {
+		doc.Repos[fmt.Sprintf("%s/r%06d", long, i)] = entry
+	}
+	// Trim until the seed decodes, then it sits within one entry of the cap.
+	for {
+		b, _ := doc.Encode()
+		if len(b) <= spec.RepoIndexDocumentMaxBytes {
+			break
+		}
+		delete(doc.Repos, fmt.Sprintf("%s/r%06d", long, len(doc.Repos)-1))
+	}
+	data, _ := doc.Encode()
+	ref, err := objs.Put(ctx, data, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+	feeds.Feeds[feed] = ref
+	if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, feed, ref); err != nil {
+		t.Fatal(err)
+	}
+	ups := feeds.updateCalls()
+	if err := w.EnsureRepo(ctx, reg, strings.Repeat("y", 190)+"/over", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoLimit) {
+		t.Fatalf("over-cap add: err = %v, want ErrRepoLimit", err)
+	}
+	if feeds.updateCalls() != ups {
+		t.Fatal("an over-cap add must not update the feed")
+	}
+	if _, err := spec.DecodeRepoIndexDocument(data); err != nil {
+		t.Fatalf("the seeded index must decode: %v", err)
+	}
+}
+
+// Validation happens before the resolver is touched; a mismatched registry in
+// the stored document is refused with zero writes.
+func TestRepoIndexWriterValidatesBeforeResolveAndChecksRegistry(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	counting := &countingResolver{inner: feeds}
+	w.Resolve = counting
+	bad := reg
+	bad.FeedOwnerAddress = "0xnothex"
+	if err := w.EnsureRepo(ctx, bad, "repo", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected invalid owner error")
+	}
+	bad = reg
+	bad.DefaultStampBatchID = "short"
+	if err := w.EnsureRepo(ctx, bad, "repo", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected invalid batch error")
+	}
+	if counting.n != 0 {
+		t.Fatalf("resolver called %d times before validation", counting.n)
+	}
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err != nil {
+		t.Fatal(err)
+	}
+	other := reg
+	other.Host = "other.example.com"
+	puts, ups := objs.putCalls(), feeds.updateCalls()
+	if err := w.EnsureRepo(ctx, other, "b", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("a document for another registry host must be refused")
+	}
+	if objs.putCalls() != puts || feeds.updateCalls() != ups {
+		t.Fatal("registry mismatch must cause zero writes")
+	}
+}
+
+type countingResolver struct {
+	inner FeedResolver
+	n     int
+}
+
+func (c *countingResolver) ResolveFeed(ctx context.Context, f string) (string, error) {
+	c.n++
+	return c.inner.ResolveFeed(ctx, f)
+}
+
+// A resolver failure other than not-found must never be read as "empty index".
+func TestRepoIndexWriterResolveErrorIsNotEmptyIndex(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	w.Resolve = errResolver{}
+	if err := w.EnsureRepo(context.Background(), reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the resolver error")
+	}
+	if objs.putCalls() != 0 || feeds.updateCalls() != 0 {
+		t.Fatal("a resolver error must cause zero writes")
+	}
+}
+
+type errResolver struct{}
+
+func (errResolver) ResolveFeed(context.Context, string) (string, error) {
+	return "", errors.New("gateway exploded")
 }

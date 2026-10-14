@@ -14,11 +14,20 @@ import (
 
 // DefaultMaxReposPerRegistry is the number of repositories a single registry's
 // index holds when RepoIndexWriter.MaxRepos is left unset (0).
-const DefaultMaxReposPerRegistry = 10000
+//
+// The encoded index must stay within spec.RepoIndexDocumentMaxBytes (1 MiB) or
+// the decoder would reject the writer's own output; an entry is roughly
+// 190-250 bytes plus the name, so about 3-4 thousand repositories fit. The
+// default is below that, and EnsureRepo additionally refuses by encoded size.
+const DefaultMaxReposPerRegistry = 2000
 
 // ErrRepoLimit is returned by EnsureRepo when the registry's repo index is at
 // its configured maximum. It is a stable, data-free sentinel: the index is
 // never truncated to make room, and no write is performed.
+// ErrRepoIndexStale is returned when the resolved index head is not one this
+// writer recorded (a stale, foreign or hidden answer). Nothing is written.
+var ErrRepoIndexStale = errors.New("repo index head does not match the recorded head")
+
 var ErrRepoLimit = errors.New("registry repo index is at capacity")
 
 // RepoIndexWriter maintains the per-registry RepoIndexDocument behind the
@@ -43,6 +52,9 @@ type RepoIndexWriter struct {
 	// MaxRepos caps the repositories per registry. 0 means
 	// DefaultMaxReposPerRegistry.
 	MaxRepos int
+	// Heads is the durable stale-head guard. It is required: without it a
+	// stale gateway answer could silently roll the catalog back.
+	Heads RepoIndexHeads
 	// Now is the injectable clock for the entry createdAt.
 	Now func() time.Time
 
@@ -92,7 +104,7 @@ func (w *RepoIndexWriter) lock(registryID int64) func() {
 // never truncated. A corrupt or mismatched index is refused, never overwritten.
 func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo string, stamp string) error {
 	// 1. Validate everything before any read or write.
-	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil {
+	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil {
 		return dataFreeRepoIndex("ensure repo", errors.New("repo index writer is not configured"))
 	}
 	if !spec.IsValidRepoName(repo) {
@@ -101,8 +113,11 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	if !spec.IsValidRepoIndexStamp(stamp) {
 		return errors.New("repo index writer: invalid stamp")
 	}
-	if reg.FeedOwnerAddress == "" || reg.Host == "" {
-		return errors.New("repo index writer: registry is missing its feed owner or host")
+	if reg.Host == "" || len(spec.NormalizeOwner(reg.FeedOwnerAddress)) != 40 || !isHexString(spec.NormalizeOwner(reg.FeedOwnerAddress)) {
+		return errors.New("repo index writer: registry has no valid feed owner or host")
+	}
+	if len(reg.DefaultStampBatchID) != 64 || !isHexString(reg.DefaultStampBatchID) {
+		return errors.New("repo index writer: registry has no valid default stamp batch")
 	}
 
 	maxRepos := w.MaxRepos
@@ -116,9 +131,23 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 
 	indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
 
+	confirmed, intended, herr := w.Heads.RepoIndexHeads(ctx, reg.ID, indexFeed)
+	if herr != nil {
+		return dataFreeRepoIndex("read repo index heads", herr)
+	}
+
 	var doc spec.RepoIndexDocument
 	ref, err := w.Resolve.ResolveFeed(ctx, indexFeed)
+	// A resolved head must be one this writer knows: the confirmed head, or
+	// the intended one (an earlier update that landed but was never confirmed).
+	// Anything else, or a hidden head after one was confirmed, is a stale,
+	// foreign or withheld answer and is refused, never extended.
+	known := func(r string) bool { return r != "" && (r == confirmed || r == intended) }
 	switch {
+	case errors.Is(err, resolve.ErrFeedNotFound) && confirmed != "":
+		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+	case err == nil && !known(ref):
+		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
 	case errors.Is(err, resolve.ErrFeedNotFound):
 		// No feed yet: start a fresh index.
 		doc = spec.RepoIndexDocument{
@@ -141,6 +170,11 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 			return dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
 		}
 		doc = decoded
+		if ref != confirmed {
+			if cerr := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, ref); cerr != nil {
+				return dataFreeRepoIndex("confirm repo index head", cerr)
+			}
+		}
 	}
 
 	// 3. Idempotent: an existing entry is never modified.
@@ -162,12 +196,23 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	if err != nil {
 		return dataFreeRepoIndex("encode repo index document", err)
 	}
+	if len(data) > spec.RepoIndexDocumentMaxBytes {
+		return ErrRepoLimit
+	}
 	ref2, err := putDocument(ctx, w.Documents, reg, data)
 	if err != nil {
 		return dataFreeRepoIndex("upload repo index document", err)
 	}
+	// Record the intent BEFORE the update: if the update's outcome is lost, the
+	// next call still recognises the head it may have produced.
+	if err := w.Heads.SetRepoIndexIntended(ctx, reg.ID, indexFeed, ref2); err != nil {
+		return dataFreeRepoIndex("record repo index intent", err)
+	}
 	if err := w.Feeds.UpdateRegistryFeed(ctx, reg, indexFeed, ref2, reg.DefaultStampBatchID, false); err != nil {
 		return dataFreeRepoIndex("update repo index feed", err)
+	}
+	if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, ref2); err != nil {
+		return dataFreeRepoIndex("confirm repo index head", err)
 	}
 	return nil
 }
@@ -202,6 +247,9 @@ func dataFreeRepoIndex(op string, err error) error {
 		kind = context.DeadlineExceeded
 	case errors.Is(err, docstore.ErrOutcomeUnknown):
 		kind = docstore.ErrOutcomeUnknown
+	}
+	if errors.Is(err, ErrRepoIndexStale) {
+		kind = ErrRepoIndexStale
 	}
 	return &repoIndexError{msg: "repo index writer: " + op + " failed", kind: kind}
 }
