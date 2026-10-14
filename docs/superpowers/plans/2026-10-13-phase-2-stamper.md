@@ -644,3 +644,85 @@ yield stamps older than ones already issued for the same slot. Reservation rows 
 timestamps. Fix: persist a per-batch high-water mark (schema migration, updated in the same
 transaction as the allocation, or seeded from a stored column), and start `lastTS` from it. Own
 task, own review; needs a migration and the same trigger discipline as Task 2.1.
+
+
+---
+
+## Phase 2 status: complete
+
+All tasks are merged to `main` (2.1 through 2.10, with 2.6, 2.7, 2.8 and 2.9 split as described
+above). The gates for the last merge: `go test ./internal/stamper -race -count=3` (about 550 s) and
+`go test ./... -race -count=1` (18 packages ok). Nothing here has touched a real network. The
+registry binary does not call the stamper; wiring is Phase 3.
+
+### What changed against this plan while it ran
+
+- **Margin policy.** A restore margin is safe when no bucket lost more than `margin` chunks since the
+  last snapshot. `MarginForRisk(tail, risk)` computes the smallest margin whose failure probability
+  is below `risk`; `MarginForTail(tail)` uses `DefaultMarginRisk = 1e-7`. Table at that policy:
+  256 -> 4, 512 -> 4, 2048 -> 5, 8192 -> 7. The old "3 is safe at 512" held only at 1e-5.
+  `DefaultRestoreMargin` is still 3, so wiring must pass `MarginForTail(MaxTail)`.
+- **Tail bound.** `Options.MaxTail` (off by default) refuses new rows with `ErrSnapshotBehind` once
+  the unsnapshotted tail reaches it; pure reuse is never refused. The committed tail never exceeds
+  `MaxTail`, so `MaxTail` must be at least `MaxItemsPerRequest`. `NewSnapshotter` clamps the count
+  trigger to half of `MaxTail`.
+- **Restore order.** marker `Put`, one transaction (rows, floor epoch of `Counts + margin`, cursor),
+  then `PublishHead`. A failed restore leaves no trace. A publish failure after the commit returns
+  `ErrRestoreHeadStale`, and the next snapshot heals the head even with nothing pending.
+- **Reserve guard.** `Reserve` refuses an empty batch (no rows, no floors) whose sink has a head with
+  `ErrRestoreRequired`.
+- **Compaction.** Restore markers are kept at their positions; old and new chains must replay
+  identically before anything is written; commit `snapshot_ref` by compare-and-swap, then publish.
+- **Usage.** One read transaction; ratio clamped to 1 (a floor can exceed capacity, Bee's issuer
+  cannot); expiry multiplies before dividing, in nanoseconds; an expired batch is 0, not an error.
+- **Clock.** `stamp_clock` (migration 20) holds a strictly increasing high-water mark, raised before
+  any stamp is returned.
+- **byID measurement (2.9).** A 64-bit-keyed map with a 64-bit address tag uses about 45 to 56 bytes
+  per row against about 134 to 168 for the exact map (336 MB against 112 MB at 2.5M rows), with no
+  slower lookups and no collisions in 2.5M random IDs. Not adopted: the keys are content hashes, so a
+  64-bit key can be collided on purpose (about 2^32 hashes), and an exact answer would need a
+  database check on every hit. Revisit only if resident memory becomes a constraint.
+
+### Wiring preconditions (Phase 3 must do these; nothing in-package enforces them)
+
+1. Call `Prewarm` before the listeners accept traffic. Nothing in production calls it yet.
+2. Build a `Snapshotter` (it adopts its sink as the head reader) or set `Options.Heads`. A `Service`
+   built without either has an unguarded `Reserve`, and `cmd/controlplane` builds it without
+   `Heads` today.
+3. Enable `MaxTail`, size the restore margin with `MarginForTail(MaxTail)`, and pass that margin to
+   `RestoreBatch` (its default of 3 fits only a tail of about 256 or fewer at the 1e-7 policy).
+4. After `RestoreBatch` returns, with or without `ErrRestoreHeadStale`, run `SnapshotBatch` right
+   away and refuse traffic for that batch until it succeeds.
+5. Supply `Snapshotter.Run`'s `OnError` callback and surface it (log and a metric). Without it the
+   loop fails silently.
+6. `Run` reads the sink head once per idle batch until it has verified the head matches; a batch
+   known to be in sync costs nothing after that.
+7. Run exactly one `stamper.Service` per database and one snapshot writer per batch. The heal path,
+   `repairHead` and the timestamp mark are single-writer by design.
+8. A database restored from an older backup is covered only for `snapshot_seq` 0 and empty
+   batches. A restored older timestamp mark can issue a stamp older than one Bee already holds
+   until the clock passes the newest timestamp ever issued.
+9. `Usage` runs one read transaction. In SQLite's default rollback-journal mode a long read can
+   delay a writer's commit; production does not enable WAL today. Decide whether to enable it.
+10. The registry-side putter must always pass a deadline (worst case about 90 s per page with none).
+    Map `KeySource` and signer errors to status codes without forwarding their text.
+11. Deploy migrations 19 and 20 with the new build. About 13 direct ungated writers rely on
+    SQLite's `busy_timeout`, and four hold deferred write transactions.
+12. Rerun the 2.6a measurement on pop-os before the first real push path ships.
+
+### Known limits accepted
+
+- No two-`Service` restore race test; `snapshot_ref` null-iff-seq-0 is application-enforced only.
+- Every restore adds a 256 KiB floor epoch that cold reloads read.
+- The crash tests model a known pre-commit rollback, not an ambiguous commit (except restore's).
+- `TestHeadReaderAdoptionIsRaceFree` and `TestUsageSnapshotIsCoherentUnderWrites` are regression
+  guards, not shown red (timing-dependent races).
+- `Usage` walks every index entry of the batch (hundreds of milliseconds to seconds at 2.5M rows);
+  cached counters would fix it. Unmeasured.
+- Each stamped request now costs a second write transaction for the clock mark. A durable lease
+  (persist a ceiling about 1 s ahead, write only when crossing it) would remove most of that; not
+  built.
+- Several timing-sensitive tests in `chunkstore` and `stamper/client` fail on a heavily loaded
+  machine (load average above 40) and pass when run alone.
+- `writeGateTestOverride` is a package global compiled into production, and the stamps route exists
+  only when a Bee URL is configured.

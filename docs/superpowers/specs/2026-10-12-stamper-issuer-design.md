@@ -129,17 +129,36 @@ derived from it.
 - **Restore.** Read the latest feed update, follow the segment chain back to the start, replay in
   order, then advance every bucket counter by `RESTORE_MARGIN` to cover reservations made after the
   last snapshot. The chain is read newest to oldest and replayed oldest to newest.
-- **Compaction.** When the chain gets long, write one full snapshot segment with no predecessor
-  and point the feed at it. Trigger by segment count (`SNAPSHOT_COMPACT_AFTER`).
+  The margin is persisted as an append-only per-batch floor (`stamp_floors`, one epoch per restore:
+  the replayed counters plus the margin, saturating). A floor only ever raises a counter, and the
+  derived counter is the elementwise maximum of the row counts and every floor epoch, so a margin
+  survives a restart. Order: put the marker segment, then one transaction (rows in 500-row
+  statements, the floor epoch, the snapshot cursor), then publish the head. A failed restore leaves
+  no trace. A publish failure after the commit returns `ErrRestoreHeadStale`; the next snapshot
+  heals the head even with nothing pending. A batch with no rows and no floors whose sink has a head
+  is refused for reservation (`ErrRestoreRequired`) until it is restored. An empty chain is refused.
+- **Compaction.** When the chain gets long, merge runs of adjacent entry segments into larger ones.
+  Restore markers are never merged away: a marker shifts every bucket counter, so replaying merged
+  entries without it would give counters lower than the live ones. Markers stay at their position
+  with their `advance` unchanged. Before anything is written, the old and the new chain are replayed
+  and must give identical rows, counters and last sequence. Order: put the new segments, commit the
+  new `snapshot_ref` by compare-and-swap, then publish the head. A lost swap publishes nothing; a
+  crash after the commit leaves the head on the old (still valid) chain and the next snapshot heals
+  it. Trigger by segment count; an over-long chain (more than 2^23 entries) is refused untouched.
 - **Triggers.** Every `SNAPSHOT_EVERY_N` reservations or every `SNAPSHOT_INTERVAL`, whichever
   comes first. Asynchronous, never blocks stamping. Segments are stamped from the management stamp.
   The management batch's own snapshots need no separate bootstrap: their segments are reserved from
   the management batch itself like any other write. A snapshot of 8192 entries costs about 65
   slots, so the trigger converges (65 is far below N).
 - **Margin.** Chunk addresses are hashes, so unsnapshotted reservations spread evenly across
-  65,536 buckets. With N = 8,192, the mean is 0.125 per bucket, and a margin of 3 covers the tail
-  with very high probability. This is probabilistic, not a hard bound, and it costs capacity (a
-  depth-20 bucket has 16 slots). Open point 1.
+  65,536 buckets. A restore is unsafe when some bucket lost more than `margin` chunks since the last
+  snapshot. This is probabilistic, and the original "margin 3 covers N = 8,192" was wrong: at a tail
+  of 8,192 a margin of 3 fails in about 45% of restores. The safe margin depends on the tail bound:
+  at a failure probability of 1e-7 (`DefaultMarginRisk`), a tail of 256 or 512 needs 4, 2048 needs
+  5 and 8192 needs 7 (`MarginForTail`). So the tail is bounded: `Options.MaxTail` refuses new
+  reservations (`ErrSnapshotBehind`) once the unsnapshotted tail reaches it, and the snapshot
+  trigger fires at half of it. Pure reuse is never refused. The margin costs capacity (a depth-20
+  bucket has 16 slots). Open point 1.
 - **Pruning.** Dropping entries from the list changes later indexes in that bucket, so the list
   cannot be pruned in place. It can only be rewritten at compaction for a retired batch.
 
@@ -179,9 +198,10 @@ and above left out because the slot cost is high next to a 16-slot bucket.
 
 ## Utilization and expiry (read side, for the dashboard)
 
-- `Utilization(batch)`: `max_bucket_count / 2^(depth - 16)`, the same measure Bee exposes. This
-  is the conservative figure shown in the UI, since a single full bucket blocks any chunk that
-  hashes to it.
+- `Usage(batch)`: `max_bucket_count / 2^(depth - 16)`, the same measure Bee exposes, read in one
+  transaction and clamped to 1 (a restore floor can exceed a bucket's capacity; Bee's issuer cannot
+  reach that). This is the conservative figure shown in the UI, since a single full bucket blocks
+  any chunk that hashes to it. It reads without taking the per-batch mutex or the write gate.
 - Time to expiry needs the batch's remaining balance and the chain's current price. A
   `BatchInfoProvider` interface returns `{remaining_balance, price_per_block, block_time}`; the
   chain reader behind it belongs to subsystem 4. This subsystem only consumes it.
@@ -203,9 +223,9 @@ and above left out because the slot cost is high next to a 16-slot bucket.
 
 ## Open points
 
-1. Confirm snapshot trigger and margin defaults (N = 8,192, margin = 3), or choose different
-   numbers. The trade-off: a smaller N means more snapshot writes (each costs stamp slots on the
-   management batch); a larger N needs a larger margin.
+1. Choose `MaxTail` and therefore the margin (see Margin above). The trade-off: a smaller tail means
+   more snapshot writes (each costs stamp slots on the management batch) and a smaller margin; a
+   larger tail needs a larger margin and costs more capacity.
 2. Single-instance control plane is assumed. High availability would need a different locking
    story and is out of scope here.
 
@@ -248,3 +268,12 @@ Conclusions (these are decisions, not suggestions):
 Not measured: a loaded production host; a real feed commit (the probe is a trivial write); the
 race detector's cost; any batch beyond depth 22. Rerun the test on pop-os before the first real
 push path ships.
+
+## Timestamp high-water mark (Task 2.10)
+
+Bee keeps the stamp with the higher timestamp per slot and rejects an equal or lower replacement. A
+clock that steps backwards across a restart would therefore yield stamps Bee refuses to replace. The
+highest timestamp ever issued is persisted in `stamp_clock` (a single row, strictly increasing,
+never deleted), raised in one write per request before any stamp is returned, and loaded once at
+start to seed the in-memory counter. Limits: one `Service` per database, and a database restored
+from an older backup carries an older mark.
