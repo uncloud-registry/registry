@@ -2,6 +2,7 @@ package stamper
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/big"
@@ -293,9 +294,13 @@ func TestTimeToExpiryTable(t *testing.T) {
 		wantBad  bool  // errors.Is(err, ErrBadBatchInfo)
 	}{
 		{name: "normal", batch: batchID, info: bi(1000, 10, time.Second), want: 100 * time.Second},
-		{name: "truncating", batch: batchID, info: bi(1000, 300, time.Second), want: 3 * time.Second},
+		{name: "truncating", batch: batchID, info: bi(1000, 300, time.Second), want: 3333333333 * time.Nanosecond},
 		{name: "remaining-zero", batch: batchID, info: bi(0, 10, time.Second), want: 0},
-		{name: "remaining-negative", batch: batchID, info: bi(-1, 10, time.Second), wantBad: true},
+		{name: "remaining-negative-is-expired", batch: batchID, info: bi(-1, 10, time.Second), want: 0},
+		// Bee multiplies before it divides: (10*2s)/6 = 3.33s, where dividing first
+		// would give (10/6)*2s = 2s.
+		{name: "multiply-before-divide", batch: batchID, info: bi(10, 6, 2*time.Second), want: 3333333333 * time.Nanosecond},
+		{name: "subsecond-block-time", batch: batchID, info: bi(1000, 10, 500*time.Millisecond), want: 50 * time.Second},
 		{name: "price-zero", batch: batchID, info: bi(1000, 0, time.Second), wantBad: true},
 		{name: "price-negative", batch: batchID, info: bi(1000, -1, time.Second), wantBad: true},
 		{name: "blocktime-zero", batch: batchID, info: bi(1000, 10, 0), wantBad: true},
@@ -340,4 +345,98 @@ func TestTimeToExpiryTable(t *testing.T) {
 			t.Fatalf("got %v, want ErrBadBatchInfo", err)
 		}
 	})
+}
+
+// Provider-owned big.Ints are never mutated by the projection.
+func TestTimeToExpiryDoesNotMutateProviderValues(t *testing.T) {
+	db := newIssuerTestDB(t)
+	svc := NewService(db, Options{})
+	id := i32(4200)
+	insertBatchRow(t, db, id, 20, nil)
+	rem, price := big.NewInt(1000), big.NewInt(7)
+	p := &fakeInfoProvider{info: map[[32]byte]BatchInfo{id: {RemainingBalance: rem, PricePerBlock: price, BlockTime: 5 * time.Second}}}
+	if _, err := svc.TimeToExpiry(context.Background(), id, p); err != nil {
+		t.Fatal(err)
+	}
+	if rem.Int64() != 1000 || price.Int64() != 7 {
+		t.Fatalf("provider values mutated: remaining %v price %v", rem, price)
+	}
+}
+
+// A restore floor above capacity keeps the raw count but the ratio stays <= 1.
+func TestUsageUtilizationClampedAtOne(t *testing.T) {
+	db := newIssuerTestDB(t)
+	svc := NewService(db, Options{})
+	id := i32(4201)
+	insertBatchRow(t, db, id, 17, nil) // upper bound 2
+	if _, err := svc.Reserve(context.Background(), id, []Item{cac(addr(0, 1))}); err != nil {
+		t.Fatal(err)
+	}
+	blob := make([]byte, 65536*4)
+	binary.LittleEndian.PutUint32(blob[0:], 5) // bucket 0 floor 5 > capacity 2
+	if _, err := db.Exec(`insert into stamp_floors(batch_id, epoch, floors) values (?, 1, ?)`, id[:], blob); err != nil {
+		t.Fatal(err)
+	}
+	u, err := svc.Usage(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.MaxBucketCount != 5 || u.Utilization != 1 {
+		t.Fatalf("MaxBucketCount=%d Utilization=%v, want 5 and exactly 1", u.MaxBucketCount, u.Utilization)
+	}
+}
+
+// A corrupt idx of 2^32 (count 2^32+1) must not wrap to 1 and slip past the
+// bound check. The update trigger forbids editing a row, so the corrupt row is
+// inserted directly into an otherwise empty batch.
+func TestUsageRejectsIdxBeyondUint32(t *testing.T) {
+	db := newIssuerTestDB(t)
+	svc := NewService(db, Options{})
+	id := i32(4202)
+	insertBatchRow(t, db, id, 20, nil)
+	a := addr(0, 1)
+	if _, err := db.Exec(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx) values (?, 1, ?, ?, 0, ?)`,
+		id[:], a[:], a[:], int64(1)<<32); err != nil {
+		t.Skipf("schema refuses the corrupt row (even better): %v", err)
+	}
+	if _, err := svc.Usage(context.Background(), id); err == nil {
+		t.Fatal("Usage accepted idx 2^32 (count 2^32+1 wraps to 1)")
+	}
+}
+
+// Usage reads one snapshot: while writers keep reserving, every result is
+// internally consistent (Reserved >= the fullest bucket's count and is never
+// behind it by more than the rows of one bucket).
+func TestUsageSnapshotIsCoherentUnderWrites(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	svc := NewService(db, Options{})
+	id := i32(4203)
+	insertBatchRow(t, db, id, 20, nil)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := svc.Reserve(ctx, id, []Item{cac(addr(3, uint16(i+1)))}); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		u, err := svc.Usage(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(u.MaxBucketCount) > int64(u.Reserved) {
+			t.Fatalf("incoherent: MaxBucketCount %d > Reserved %d", u.MaxBucketCount, u.Reserved)
+		}
+	}
+	close(stop)
+	<-done
 }

@@ -26,8 +26,9 @@ type Usage struct {
 	MaxBucketCount uint32
 	// BucketUpperBound is 1<<(depth-bucketDepth), the capacity of one bucket.
 	BucketUpperBound uint32
-	// Utilization is MaxBucketCount/BucketUpperBound, Bee's UtilizationRatio,
-	// and is 0 when depth < bucketDepth (an impossible schema state).
+	// Utilization is MaxBucketCount/BucketUpperBound (Bee's UtilizationRatio),
+	// clamped to 1 because a restore floor can exceed capacity, and 0 when
+	// depth < bucketDepth.
 	Utilization float64
 }
 
@@ -37,8 +38,17 @@ type Usage struct {
 // An expired batch still reports usage; reads do not check expiry. An unknown
 // batch is ErrBatchUnknown.
 func (s *Service) Usage(ctx context.Context, batchID [32]byte) (Usage, error) {
+	// One read transaction: the batch row, the grouped counts and the floors come
+	// from a single consistent state. In WAL mode this does not block writers; in
+	// the default rollback-journal mode a writer's commit waits for the scan.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Usage{}, err
+	}
+	defer tx.Rollback()
+
 	var depth, bucketDepth int
-	err := s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`select depth, bucket_depth from stamp_batches where batch_id = ?`,
 		batchID[:]).Scan(&depth, &bucketDepth)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -48,10 +58,10 @@ func (s *Service) Usage(ctx context.Context, batchID [32]byte) (Usage, error) {
 		return Usage{}, err
 	}
 
-	var reserved int
-	if err := s.db.QueryRowContext(ctx,
-		`select count(*) from stamp_items where batch_id = ?`, batchID[:]).Scan(&reserved); err != nil {
-		return Usage{}, err
+	// Validate before shifting or allocating: a corrupt row must be an error,
+	// never a panic or a huge allocation.
+	if bucketDepth < 1 || bucketDepth > 32 || depth < 1 || depth > 64 {
+		return Usage{}, fmt.Errorf("stamper: batch %x: implausible depth %d / bucket depth %d", batchID, depth, bucketDepth)
 	}
 
 	// Bee's bucket depth is at most the batch depth for every valid batch (the
@@ -64,30 +74,36 @@ func (s *Service) Usage(ctx context.Context, batchID [32]byte) (Usage, error) {
 	}
 
 	counts := make([]uint32, 1<<uint(bucketDepth))
-	rows, err := s.db.QueryContext(ctx,
-		`select bucket, max(idx)+1 from stamp_items where batch_id = ? group by bucket`, batchID[:])
+	rows, err := tx.QueryContext(ctx,
+		`select bucket, max(idx)+1, count(*) from stamp_items where batch_id = ? group by bucket`, batchID[:])
 	if err != nil {
 		return Usage{}, err
 	}
 	defer rows.Close()
+	var reserved int64
 	for rows.Next() {
-		var bucket, count int64
-		if err := rows.Scan(&bucket, &count); err != nil {
+		var bucket, count, n int64
+		if err := rows.Scan(&bucket, &count, &n); err != nil {
 			return Usage{}, err
 		}
 		if bucket < 0 || bucket >= int64(len(counts)) {
 			return Usage{}, fmt.Errorf("stamper: batch %x: stored bucket %d out of range", batchID, bucket)
 		}
-		if count < 1 || (upper > 0 && uint32(count) > upper) {
+		// Compare in int64 first: a corrupt 2^32+1 must not wrap to 1.
+		if count < 1 || count > math.MaxUint32 || (upper > 0 && count > int64(upper)) {
 			return Usage{}, fmt.Errorf("stamper: batch %x: stored idx out of range (count %d, upper bound %d)", batchID, count, upper)
 		}
 		counts[uint32(bucket)] = uint32(count)
+		reserved += n
 	}
 	if err := rows.Err(); err != nil {
 		return Usage{}, err
 	}
 
-	if _, err := foldBucketFloors(ctx, s.db, batchID, counts); err != nil {
+	if err := rows.Close(); err != nil {
+		return Usage{}, err
+	}
+	if _, err := foldBucketFloors(ctx, tx, batchID, counts); err != nil {
 		return Usage{}, err
 	}
 
@@ -97,9 +113,11 @@ func (s *Service) Usage(ctx context.Context, batchID [32]byte) (Usage, error) {
 			max = c
 		}
 	}
-	u := Usage{Reserved: reserved, MaxBucketCount: max, BucketUpperBound: upper}
+	u := Usage{Reserved: int(reserved), MaxBucketCount: max, BucketUpperBound: upper}
 	if upper > 0 {
-		u.Utilization = float64(max) / float64(upper)
+		// A restore floor may legitimately exceed capacity (Bee's own issuer can
+		// not), so the raw MaxBucketCount is kept but the ratio is clamped to 1.
+		u.Utilization = math.Min(1, float64(max)/float64(upper))
 	}
 	return u, nil
 }
@@ -118,14 +136,16 @@ type BatchInfoProvider interface {
 	Info(ctx context.Context, batchID [32]byte) (BatchInfo, error)
 }
 
-// TimeToExpiry projects how long a batch lasts: remaining/price*blockTime, all in
-// big.Int so a huge balance can never overflow a uint64 mid-way. The division
-// truncates (Bee's own formula), so the projection is a slight under-estimate.
+// TimeToExpiry projects how long a batch lasts: remaining*blockTime/price, all in
+// big.Int so a huge balance can never overflow mid-way. It multiplies before it
+// divides, as Bee's estimateBatchTTL does, but in nanoseconds rather than whole
+// seconds, so a sub-second block time is not truncated to zero. The final
+// division truncates.
 //
 // Rules: a nil provider, a nil balance or price, a non-positive price, a
-// non-positive block time or a negative balance is ErrBadBatchInfo (never a
-// panic or a divide by zero). A zero remaining balance is 0 (expired, nil
-// error). The batch must exist in the DB, else ErrBatchUnknown. A result above
+// non-positive block time is ErrBadBatchInfo (never a panic or a divide by
+// zero). A zero or negative remaining balance is 0: an expired batch is a
+// normal chain outcome, not a broken provider. The batch must exist in the DB, else ErrBatchUnknown. A result above
 // math.MaxInt64 nanoseconds SATURATES to time.Duration(math.MaxInt64) rather
 // than wrapping negative.
 func (s *Service) TimeToExpiry(ctx context.Context, batchID [32]byte, p BatchInfoProvider) (time.Duration, error) {
@@ -151,15 +171,12 @@ func (s *Service) TimeToExpiry(ctx context.Context, batchID [32]byte, p BatchInf
 	if info.PricePerBlock.Sign() <= 0 || info.BlockTime <= 0 {
 		return 0, ErrBadBatchInfo
 	}
-	if info.RemainingBalance.Sign() < 0 {
-		return 0, ErrBadBatchInfo
-	}
-	if info.RemainingBalance.Sign() == 0 {
+	if info.RemainingBalance.Sign() <= 0 {
 		return 0, nil
 	}
 
-	blocks := new(big.Int).Quo(info.RemainingBalance, info.PricePerBlock)
-	nanos := new(big.Int).Mul(blocks, big.NewInt(int64(info.BlockTime)))
+	nanos := new(big.Int).Mul(info.RemainingBalance, big.NewInt(int64(info.BlockTime)))
+	nanos.Quo(nanos, info.PricePerBlock)
 	// nanos is non-negative, so IsInt64 is exactly "fits in a time.Duration".
 	if !nanos.IsInt64() {
 		return time.Duration(math.MaxInt64), nil
