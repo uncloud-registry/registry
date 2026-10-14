@@ -627,8 +627,8 @@ func TestMigration17AcceptsCoherentHistoryAndEnforcesFence(t *testing.T) {
 			if err := ApplyMigrations(ctx, dbA); err != nil {
 				t.Fatalf("coherent pre-v17 history must upgrade cleanly, got %v", err)
 			}
-			if v, err := CurrentSchemaVersion(ctx, dbA); err != nil || v != 20 {
-				t.Fatalf("expected version 20, got %d (err %v)", v, err)
+			if v, err := CurrentSchemaVersion(ctx, dbA); err != nil || v != 21 {
+				t.Fatalf("expected version 21, got %d (err %v)", v, err)
 			}
 			if sqliteObjectCount(t, dbA, "trigger", "feed_signer_operations_publication_fence_ins") != 1 ||
 				sqliteObjectCount(t, dbA, "trigger", "feed_signer_operations_publication_fence_upd") != 1 {
@@ -750,8 +750,8 @@ func TestMigration17RejectsMalformedPredecessorAndIsIdempotent(t *testing.T) {
 		if err := ApplyMigrations(ctx, db); err != nil {
 			t.Fatalf("second apply must be a no-op: %v", err)
 		}
-		if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 20 {
-			t.Fatalf("expected version 20, got %d (err %v)", v, err)
+		if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 21 {
+			t.Fatalf("expected version 21, got %d (err %v)", v, err)
 		}
 		if sqliteObjectCount(t, db, "trigger", "feed_signer_operations_publication_fence_ins") != 1 ||
 			sqliteObjectCount(t, db, "trigger", "feed_signer_operations_publication_fence_upd") != 1 {

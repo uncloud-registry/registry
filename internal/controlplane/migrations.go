@@ -478,6 +478,30 @@ var migrations = []migration{
 		Version: 20,
 		SQL:     stamper.ClockSchemaStatements,
 	},
+	// Version 21 adds the durable "feed created" record (Task 3.5a): one row
+	// per (registry, topic) that records that THIS control plane created the
+	// feed, with a two-phase pending→done state around the chunk-network put.
+	// The create eligibility of a feed comes from this record, never from the
+	// network's not-found answer (a gateway can hide a head, and Bee replaces
+	// a same-address single-owner chunk on a newer stamp). The pending state is
+	// written BEFORE the put so an ambiguous failure (the put may or may not
+	// have committed) leaves a durable record the caller reconciles against
+	// before retrying. The primary key (registry_id, topic) makes exactly one
+	// writer authoritative per feed. This is pure forward DDL over a NEW table;
+	// it never reads, mutates, or drops any migration 1-20 state.
+	{
+		Version: 21,
+		SQL: []string{
+			`create table feed_created (
+				registry_id integer not null references registries(id),
+				topic text not null,
+				state text not null check (state in ('pending','done')),
+				reference text not null,
+				created_at text not null,
+				primary key (registry_id, topic)
+			)`,
+		},
+	},
 }
 
 // enableForeignKeys is intentionally NOT emitted inside migrations. SQLite only

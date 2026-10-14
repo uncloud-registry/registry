@@ -41,8 +41,8 @@ func TestApplyMigrationsCreatesConstrainedSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema version: %v", err)
 	}
-	if version != 20 {
-		t.Fatalf("expected schema version 20, got %d", version)
+	if version != 21 {
+		t.Fatalf("expected schema version 21, got %d", version)
 	}
 
 	// A fresh database must carry the full physical foreign-key graph, not just
@@ -79,8 +79,8 @@ func TestApplyMigrationsIsIdempotent(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if rows != 20 {
-		t.Fatalf("expected 20 migration rows, got %d", rows)
+	if rows != 21 {
+		t.Fatalf("expected 21 migration rows, got %d", rows)
 	}
 }
 
@@ -143,8 +143,8 @@ func TestUpgradeCurrentSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema version after upgrade: %v", err)
 	}
-	if version != 20 {
-		t.Fatalf("expected schema version 20 after upgrade, got %d", version)
+	if version != 21 {
+		t.Fatalf("expected schema version 21 after upgrade, got %d", version)
 	}
 
 	// Reapplying must be safe and not duplicate the migration row.
@@ -1138,8 +1138,8 @@ func TestFeedKeyEnvelopeMigrationAcceptsStructurallyValidRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != 20 {
-		t.Fatalf("expected version 20, got %d", version)
+	if version != 21 {
+		t.Fatalf("expected version 21, got %d", version)
 	}
 	assertFeedKeyEnvelopeTriggers(t, db)
 	assertInviteDigestSchema(t, db)
@@ -1157,8 +1157,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(context.Background(), db)
-		if version != 20 {
-			t.Fatalf("expected version 20, got %d", version)
+		if version != 21 {
+			t.Fatalf("expected version 21, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 		assertInviteDigestSchema(t, db)
@@ -1172,8 +1172,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(ctx, db)
-		if version != 20 {
-			t.Fatalf("expected version 20, got %d", version)
+		if version != 21 {
+			t.Fatalf("expected version 21, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 		// Legacy plaintext untouched by the schema migration (opt-in only).
@@ -1215,8 +1215,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations from v2: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(ctx, db)
-		if version != 20 {
-			t.Fatalf("expected version 20, got %d", version)
+		if version != 21 {
+			t.Fatalf("expected version 21, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 	})
