@@ -193,9 +193,12 @@ type Service struct {
 	// heads is the snapshot-head reader for the empty-batch restore guard
 	// (never used when nil).
 	heads atomic.Pointer[HeadReader]
-	// tsMu guards lastTS, the process-wide monotonic nanosecond timestamp.
-	tsMu   sync.Mutex
-	lastTS int64
+	// tsMu guards lastTS and clockLoaded: lastTS is the process-wide monotonic
+	// nanosecond timestamp, and clockLoaded reports whether lastTS has been
+	// seeded from the persisted high-water mark (stamp_clock).
+	tsMu        sync.Mutex
+	lastTS      int64
+	clockLoaded bool
 
 	// commitHook is TEST-ONLY: it runs immediately before COMMIT and, if it
 	// returns an error, forces the commit to fail (nothing is durable). A
@@ -585,14 +588,61 @@ func (s *Service) reserveCore(ctx context.Context, batchID [32]byte, items []Ite
 	}
 	timestamps := make([]int64, len(out))
 	for i := range out {
-		ts, err := s.nextTS()
+		ts, err := s.nextTS(ctx)
 		if err != nil {
 			st.reset()
 			return nil, nil, err
 		}
 		timestamps[i] = ts
 	}
+
+	// Persist the high-water mark BEFORE any stamp is returned: one write per
+	// request (the largest timestamp just assigned, never one per item), inside
+	// the WriteGate and the per-batch mutex, so the persisted mark can never
+	// regress below a timestamp already handed out. A failure resets the cache
+	// and returns the error and NO timestamps; the just-committed rows stay
+	// burned and a retry reuses the same indexes.
+	maxTS := timestamps[0]
+	for _, ts := range timestamps[1:] {
+		if ts > maxTS {
+			maxTS = ts
+		}
+	}
+	if err := s.persistClock(ctx, maxTS); err != nil {
+		st.reset()
+		return nil, nil, err
+	}
 	return out, timestamps, nil
+}
+
+// persistClock raises the persisted timestamp high-water mark to highWater, the
+// largest timestamp just assigned. It is called with the WriteGate and the
+// per-batch mutex already held (by reserveCore), so it is serialised with the
+// reservation commit and with every other Service stamped through the same
+// gate. The single-row stamp_clock table is created by the first call. Because
+// the schema's BEFORE INSERT guard aborts any insert while the row exists (it
+// closes the INSERT OR REPLACE hole), the upsert is issued as an
+// insert-only-when-absent followed by a conditional UPDATE that raises
+// high_water only when the new value is strictly greater — exactly what the
+// monotonic UPDATE trigger permits. One write per request, never per item.
+func (s *Service) persistClock(ctx context.Context, highWater int64) error {
+	return s.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
+		res, err := c.ExecContext(ctx, `insert into stamp_clock (id, high_water)
+			select 1, ? where not exists (select 1 from stamp_clock)`, highWater)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n > 0 {
+			return nil, nil
+		}
+		if _, err := c.ExecContext(ctx, `update stamp_clock set high_water = ?
+			where id = 1 and high_water < ?`, highWater, highWater); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
 }
 
 // sweepIdle drops cached batches whose last use is older than IdleEvict, except

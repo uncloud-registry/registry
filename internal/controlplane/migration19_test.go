@@ -9,8 +9,9 @@ import (
 	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
-// TestMigration19FreshSchema proves a fresh database reaches version 19 with the
-// stamp_floors table and its append-only/monotonic-epoch triggers installed.
+// TestMigration19FreshSchema proves a fresh database reaches version 19 (now the
+// latest is 20) with the stamp_floors table and its append-only/monotonic-epoch
+// triggers installed.
 func TestMigration19FreshSchema(t *testing.T) {
 	db := openRawTestDB(t)
 	ctx := context.Background()
@@ -18,8 +19,8 @@ func TestMigration19FreshSchema(t *testing.T) {
 		t.Fatalf("apply migrations: %v", err)
 	}
 	v, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || v != 19 {
-		t.Fatalf("expected schema version 19, got %d (err %v)", v, err)
+	if err != nil || v != 20 {
+		t.Fatalf("expected schema version 20, got %d (err %v)", v, err)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_floors") != 1 {
 		t.Fatal("stamp_floors must exist after migration 19")
@@ -65,8 +66,8 @@ func TestMigration19AppliesOnTopOf18(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("upgrade 18 -> 19: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 19 {
-		t.Fatalf("expected version 19 after upgrade, got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 20 {
+		t.Fatalf("expected version 20 after upgrade, got %d (err %v)", v, err)
 	}
 	for table, want := range before {
 		if got := dumpTable(t, db, table); got != want {
@@ -79,8 +80,9 @@ func TestMigration19AppliesOnTopOf18(t *testing.T) {
 	assertNoForeignKeyViolationsDB(t, db)
 }
 
-// TestMigration19IdempotentAt19 re-runs ApplyMigrations over an already-v19
-// database and proves it is a no-op.
+// TestMigration19IdempotentAt19 re-runs ApplyMigrations over a v19 database and
+// proves it advances only to the (now) latest v20 without disturbing the v19
+// objects.
 func TestMigration19IdempotentAt19(t *testing.T) {
 	db := openRawTestDB(t)
 	ctx := context.Background()
@@ -90,15 +92,15 @@ func TestMigration19IdempotentAt19(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("re-apply over v19: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 19 {
-		t.Fatalf("expected version 19, got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 20 {
+		t.Fatalf("expected version 20, got %d (err %v)", v, err)
 	}
 	var rows int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 19 {
-		t.Fatalf("expected 19 recorded migrations, got %d", rows)
+	if rows != 20 {
+		t.Fatalf("expected 20 recorded migrations, got %d", rows)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_floors") != 1 {
 		t.Fatal("stamp_floors must survive a re-apply")

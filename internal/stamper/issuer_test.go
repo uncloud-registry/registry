@@ -45,6 +45,9 @@ func openIssuerTestDB(t *testing.T, busyTimeoutMS int) (*sql.DB, string) {
 	if _, err := db.Exec(strings.Join(FloorSchemaStatements, ";\n") + ";"); err != nil {
 		t.Fatalf("install stamper floor schema: %v", err)
 	}
+	if _, err := db.Exec(strings.Join(ClockSchemaStatements, ";\n") + ";"); err != nil {
+		t.Fatalf("install stamper clock schema: %v", err)
+	}
 	if _, err := db.Exec(`insert into registries (id) values (1)`); err != nil {
 		t.Fatalf("seed registry: %v", err)
 	}

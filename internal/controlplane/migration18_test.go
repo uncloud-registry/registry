@@ -17,8 +17,8 @@ func TestMigration18FreshSchema(t *testing.T) {
 		t.Fatalf("apply migrations: %v", err)
 	}
 	v, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || v != 19 {
-		t.Fatalf("expected schema version 19 (18 is the stamper migration), got %d (err %v)", v, err)
+	if err != nil || v != 20 {
+		t.Fatalf("expected schema version 20 (18 is the stamper migration), got %d (err %v)", v, err)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_batches") != 1 || sqliteObjectCount(t, db, "table", "stamp_items") != 1 {
 		t.Fatal("stamp_batches and stamp_items must both exist after migration 18")
@@ -57,8 +57,8 @@ func TestMigration18UpgradeFrom17PreservesData(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("upgrade 17 -> 18: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 19 {
-		t.Fatalf("expected version 19 after upgrade (18 + floors), got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 20 {
+		t.Fatalf("expected version 20 after upgrade (18 + floors + clock), got %d (err %v)", v, err)
 	}
 
 	for table, want := range before {
@@ -83,15 +83,15 @@ func TestMigration18IdempotentAt18(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("re-apply over v18: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 19 {
-		t.Fatalf("expected version 19, got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 20 {
+		t.Fatalf("expected version 20, got %d (err %v)", v, err)
 	}
 	var rows int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 19 {
-		t.Fatalf("expected 19 recorded migrations, got %d", rows)
+	if rows != 20 {
+		t.Fatalf("expected 20 recorded migrations, got %d", rows)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_items") != 1 {
 		t.Fatal("stamp_items must survive a re-apply")

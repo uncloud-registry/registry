@@ -464,6 +464,20 @@ var migrations = []migration{
 		Version: 19,
 		SQL:     stamper.FloorSchemaStatements,
 	},
+	// Version 20 adds the persisted timestamp high-water mark (Task 2.10):
+	// stamp_clock is a single-row table holding the highest nanosecond
+	// timestamp the stamper has ever issued. A clock that steps backwards
+	// across a restart can no longer issue a stamp older than one already
+	// issued: Bee keeps the higher stamp per slot and rejects an equal or
+	// lower replacement, so the service seeds its in-memory lastTS from
+	// high_water and raises it to every timestamp it hands out. Migration 19
+	// is untouched and stays byte-identical; this migration is pure forward
+	// DDL over a NEW table. BEFORE UPDATE/DELETE/INSERT guards make the mark
+	// strictly increasing, never deleted and never replaced.
+	{
+		Version: 20,
+		SQL:     stamper.ClockSchemaStatements,
+	},
 }
 
 // enableForeignKeys is intentionally NOT emitted inside migrations. SQLite only

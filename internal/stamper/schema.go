@@ -151,10 +151,46 @@ const (
 	stampFloorsEpochTriggerSQL = `CREATE TRIGGER stamp_floors_epoch_strict BEFORE INSERT ON stamp_floors
 	FOR EACH ROW WHEN NEW.epoch != 1 + coalesce((SELECT max(epoch) FROM stamp_floors WHERE batch_id = NEW.batch_id), 0)
 	BEGIN SELECT RAISE(ABORT, 'stamp_floors: epoch must be one past the highest existing epoch for the batch'); END`
+
+	// ---- Persisted timestamp high-water mark (migration 20). ----
+	//
+	// stamp_clock is a single-row table holding the highest nanosecond
+	// timestamp the stamper has ever issued. It exists so a clock that steps
+	// backwards across a restart cannot issue a stamp older than one already
+	// issued: Bee keeps the higher stamp per slot and rejects an equal or
+	// lower replacement. The service seeds its in-memory lastTS from
+	// high_water before the first nextTS and raises high_water to every
+	// timestamp it hands out. The row is never deleted and high_water only
+	// ever increases.
+	createStampClockSQL = `CREATE TABLE stamp_clock (
+	id         INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+	high_water INTEGER NOT NULL CHECK (typeof(high_water) = 'integer' AND high_water > 0)
+)`
+
+	// stampClockNoUpdateTriggerSQL makes monotonicity a schema invariant: an
+	// equal or lower replacement is aborted, so a refused write leaves the
+	// stored mark untouched.
+	stampClockNoUpdateTriggerSQL = `CREATE TRIGGER stamp_clock_no_update BEFORE UPDATE ON stamp_clock
+	FOR EACH ROW WHEN NEW.high_water <= OLD.high_water
+	BEGIN SELECT RAISE(ABORT, 'stamp_clock: high_water must strictly increase'); END`
+
+	// stampClockNoDeleteTriggerSQL forbids clearing the mark.
+	stampClockNoDeleteTriggerSQL = `CREATE TRIGGER stamp_clock_no_delete BEFORE DELETE ON stamp_clock
+	FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'stamp_clock: the high-water mark is never deleted'); END`
+
+	// stampClockNoReplaceTriggerSQL closes the INSERT OR REPLACE hole: a
+	// REPLACE resolves a conflict by deleting the old row without firing the
+	// UPDATE/DELETE triggers, so a BEFORE INSERT guard aborts any insert
+	// while the single row already exists. The stamper raises the mark with a
+	// conditional UPDATE once the row is present (never a REPLACE).
+	stampClockNoReplaceTriggerSQL = `CREATE TRIGGER stamp_clock_no_replace BEFORE INSERT ON stamp_clock
+	FOR EACH ROW WHEN EXISTS (SELECT 1 FROM stamp_clock WHERE id = NEW.id)
+	BEGIN SELECT RAISE(ABORT, 'stamp_clock: a high-water mark already exists'); END`
 )
 
 // SchemaSQL is the migration-18 stamper schema as one runnable script. The
-// floors table (migration 19) is FloorSchemaStatements, kept separate.
+// floors table (migration 19) is FloorSchemaStatements and the timestamp
+// high-water mark (migration 20) is ClockSchemaStatements, both kept separate.
 const SchemaSQL = createStampBatchesSQL + ";\n" + createStampItemsSQL + ";\n" +
 	stampItemsNoUpdateTriggerSQL + ";\n" + stampItemsNoDeleteTriggerSQL + ";\n" +
 	stampItemsNoReplaceSeqTriggerSQL + ";\n" + stampItemsNoReplaceIDTriggerSQL + ";\n" +
@@ -188,4 +224,15 @@ var FloorSchemaStatements = []string{
 	stampFloorsNoDeleteTriggerSQL,
 	stampFloorsNoReplaceTriggerSQL,
 	stampFloorsEpochTriggerSQL,
+}
+
+// ClockSchemaStatements is the migration-20 extension, kept SEPARATE from both
+// SchemaStatements (migration 18) and FloorSchemaStatements (migration 19) so
+// those stay byte-identical. The control-plane migration runner applies these
+// statements verbatim.
+var ClockSchemaStatements = []string{
+	createStampClockSQL,
+	stampClockNoUpdateTriggerSQL,
+	stampClockNoDeleteTriggerSQL,
+	stampClockNoReplaceTriggerSQL,
 }

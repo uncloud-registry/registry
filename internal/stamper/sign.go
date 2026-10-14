@@ -41,17 +41,23 @@ func indexBytes(bucket, index uint32) []byte {
 }
 
 // nextTS returns the next strictly increasing nanosecond timestamp shared
-// across all batches. A clock that steps backwards across a process restart can
-// still yield a timestamp earlier than a previously issued one. Known
-// limitation: Bee keeps the higher stamp per slot and rejects an equal or lower
-// replacement, so re-stamping a chunk after such a restart can fail until the
-// clock catches up (a persisted high-water mark would fix it). A clock
-// reading at or before the Unix epoch, or lastTS at the int64 maximum, has no
-// valid successor: then nextTS returns errTimestampRange and leaves lastTS
-// unchanged, never wrapping or going backwards.
-func (s *Service) nextTS() (int64, error) {
+// across all batches. The persisted high-water mark (stamp_clock) is loaded
+// once, under tsMu, before the first timestamp and seeds lastTS, so a clock
+// that steps backwards across a process restart cannot yield a timestamp
+// earlier than one already issued. That closes the former limitation where Bee
+// keeps the higher stamp per slot and rejects an equal or lower replacement, so
+// re-stamping a chunk after such a restart could fail until the clock caught
+// up: the persisted mark now fixes it. A clock reading at or before the Unix
+// epoch, or lastTS at the int64 maximum, has no valid successor: then nextTS
+// returns errTimestampRange and leaves lastTS unchanged, never wrapping or
+// going backwards. A failure to read the persisted mark is returned and
+// retried on the next call.
+func (s *Service) nextTS(ctx context.Context) (int64, error) {
 	s.tsMu.Lock()
 	defer s.tsMu.Unlock()
+	if err := s.loadClock(ctx); err != nil {
+		return 0, err
+	}
 	now := s.now().UnixNano()
 	if now < 1 {
 		return 0, errTimestampRange
@@ -64,6 +70,28 @@ func (s *Service) nextTS() (int64, error) {
 	}
 	s.lastTS = now
 	return now, nil
+}
+
+// loadClock seeds lastTS from the persisted high-water mark exactly once. The
+// caller holds tsMu. A missing row means no mark has ever been written (0). A
+// read error is returned WITHOUT caching success, so the next call retries the
+// load rather than silently starting from zero.
+func (s *Service) loadClock(ctx context.Context) error {
+	if s.clockLoaded {
+		return nil
+	}
+	var hw int64
+	err := s.db.QueryRowContext(ctx, `select high_water from stamp_clock where id = 1`).Scan(&hw)
+	if errors.Is(err, sql.ErrNoRows) {
+		hw = 0
+	} else if err != nil {
+		return fmt.Errorf("stamper: load clock high-water mark: %w", err)
+	}
+	if hw > s.lastTS {
+		s.lastTS = hw
+	}
+	s.clockLoaded = true
+	return nil
 }
 
 // timestampBytes renders a UnixNano timestamp as the 8-byte big-endian form the
