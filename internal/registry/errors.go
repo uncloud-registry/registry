@@ -128,6 +128,10 @@ const (
 	// ErrorCodeBlobUnknown is 404: the requested blob digest does not exist
 	// in the resolved repository state.
 	ErrorCodeBlobUnknown = "BLOB_UNKNOWN"
+	// ErrorCodePaginationInvalid is 400: the catalog/tags-list pagination
+	// parameters are malformed (a repeated n/last, a present-but-empty n, or a
+	// negative/unparseable n). Fixed and data-free.
+	ErrorCodePaginationInvalid = "PAGINATION_NUMBER_INVALID"
 )
 
 // ErrTargetNotCurrentState is returned by VerifyPublishedRetryState when the

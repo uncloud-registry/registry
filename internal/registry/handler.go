@@ -397,11 +397,13 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Deferred catalog: /v2/_catalog (and the trailing-slash form) is a
-	// documented, data-free 405 UNSUPPORTED answered BEFORE identity
-	// resolution or authentication — see docs/compatibility.md.
+	// Catalog is supported (GET only): /v2/_catalog and the trailing-slash
+	// form. Other methods are a fixed data-free 405 with Allow: GET. A
+	// NON-GET method short-circuits before identity resolution so the 405 is
+	// identical for every host and can never act as an existence oracle; the
+	// GET path resolves the registry identity FIRST (see handleCatalog).
 	if r.URL.Path == "/v2/_catalog" || r.URL.Path == "/v2/_catalog/" {
-		writeUnsupported(w, allowPing, messageCatalogDeferred)
+		h.handleCatalog(w, r)
 		return
 	}
 
@@ -1408,9 +1410,13 @@ const (
 	// cross-repository mounting operations. None carries request data, so the
 	// deferral can never act as an existence oracle.
 	messageUnsupportedMethod = "the requested method is not supported for this resource"
-	messageCatalogDeferred   = "the catalog API is not supported by this registry"
 	messageDeleteDeferred    = "manifest and blob deletion is not supported by this registry"
 	messageMountDeferred     = "cross-repository blob mounting is not supported by this registry; start a plain upload session instead"
+	// Fixed, data-free message for a presented but unacceptable catalog
+	// credential (identity-only validation).
+	messageCatalogAuthRequired = "authentication required"
+	// Fixed, data-free message for malformed catalog/tags-list pagination.
+	messagePaginationInvalid = "the pagination parameters are invalid"
 )
 
 // Allow contracts for the supported routes. Every 405 response carries the
@@ -1421,6 +1427,8 @@ const (
 	allowManifests   = "GET, HEAD, PUT"
 	allowUploadStart = "POST"
 	allowUploads     = "GET, PATCH, PUT, DELETE"
+	allowCatalog     = "GET"
+	allowTags        = "GET"
 )
 
 // headerAPIVersion is the Docker Distribution API version header set on the

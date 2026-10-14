@@ -29,7 +29,8 @@ import (
 //   - every supported route/method and its success status
 //   - the auth requirement per route (anonymous pull vs bearer push/pull)
 //   - unsupported methods on supported routes (405 UNSUPPORTED + Allow)
-//   - the deferred catalog, delete, and mount operations (data-free 405s
+//   - the supported catalog and tags-list routes (GET only)
+//   - the deferred delete and mount operations (data-free 405s
 //     answered before identity resolution or authentication)
 //   - the fixed Distribution error codes for the 400/401/403/404/405
 //     surfaces only; upload-range (416), idempotency/generation conflict
@@ -108,11 +109,16 @@ var conformanceMatrix = []conformanceCase{
 	{name: "unknown path", method: http.MethodGet, path: "/v2/not/a/route",
 		wantStatus: http.StatusNotFound, wantCode: ErrorCodeNameUnknown},
 
+	// --- catalog (supported: GET only) ---
+	{name: "catalog anonymous empty", method: http.MethodGet, path: "/v2/_catalog",
+		wantStatus: http.StatusOK, wantBody: `{"repositories":[]}`,
+		wantHeaders: map[string]string{"Content-Type": "application/json; charset=utf-8"}},
+	{name: "catalog anonymous empty slash", method: http.MethodGet, path: "/v2/_catalog/",
+		wantStatus: http.StatusOK, wantBody: `{"repositories":[]}`},
+	{name: "catalog unsupported method", method: http.MethodPost, path: "/v2/_catalog",
+		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowCatalog},
+
 	// --- deferred operations (answered before authentication) ---
-	{name: "catalog deferred", method: http.MethodGet, path: "/v2/_catalog",
-		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowPing},
-	{name: "catalog deferred slash", method: http.MethodGet, path: "/v2/_catalog/",
-		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowPing},
 	{name: "manifest delete deferred", method: http.MethodDelete, path: "/v2/backend/api/manifests/latest",
 		wantStatus: http.StatusMethodNotAllowed, wantCode: ErrorCodeUnsupported, wantAllow: allowManifests},
 	{name: "blob delete deferred", method: http.MethodDelete, path: "/v2/backend/api/blobs/{zero}",
