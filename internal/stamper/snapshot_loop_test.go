@@ -299,8 +299,19 @@ func TestSnapshotRunCompacts(t *testing.T) {
 		Every:                 1,
 		MaxSegmentEntries:     2,
 		CompactSegmentEntries: 64,
-		CompactEvery:          2,
+		CompactEvery:          1,
 	})
+
+	// Build the many-segment chain BEFORE the loop starts, so the "initial"
+	// length is deterministic (a loop that snapshots and compacts on adjacent
+	// ticks could otherwise be observed already compacted).
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatal(err)
+	}
+	initial := len(chainSegments(t, ctx, sink, batchID))
+	if initial < 2 {
+		t.Fatalf("initial chain has %d segments, want > 1", initial)
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -310,12 +321,6 @@ func TestSnapshotRunCompacts(t *testing.T) {
 			return [][32]byte{batchID}, nil
 		}, 10*time.Millisecond)
 	}()
-
-	waitSnapshotSeq(t, db, batchID, 12, 3*time.Second)
-	initial := len(chainSegments(t, ctx, sink, batchID))
-	if initial < 2 {
-		t.Fatalf("initial chain has %d segments, want > 1", initial)
-	}
 
 	end := time.Now().Add(3 * time.Second)
 	for time.Now().Before(end) {
