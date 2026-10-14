@@ -34,6 +34,10 @@ type Service struct {
 	// operations that would otherwise store or expose plaintext fail closed
 	// when it is nil.
 	FeedKeys *FeedKeyCipher
+	// BatchOwnerCheck, when non-nil, is the optional postage-batch ownership
+	// hook. Chunk mode sets it to StampBatchOwnerCheck so a registry can only
+	// set or create with a batch it owns. It is nil on the legacy Bee path.
+	BatchOwnerCheck func(ctx context.Context, registryID int64, batchID string) error
 }
 
 // errInvalidCredentials is the single, public credential failure. It is
@@ -196,6 +200,12 @@ func (s *Service) CreateRegistry(ctx context.Context, ownerUserID int64, slug st
 	if s.FeedKeys == nil {
 		return CreatedRegistry{}, errFeedKeyCipherNotConfigured
 	}
+	// A batch owned by the registry's own key cannot exist before the registry
+	// does, so in chunk mode (hook configured) a non-empty creation batch is
+	// refused before any key generation or DB write. The error is data-free.
+	if s.BatchOwnerCheck != nil && defaultStampBatchID != "" {
+		return CreatedRegistry{}, errBatchNotOwned
+	}
 	// The signing key is born as mutable bytes owned by this frame; it is
 	// wiped (defer) after the store has sealed it. It is never stringified.
 	priv, err := generatePrivateKeyBytes()
@@ -320,6 +330,14 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 	}
 	if membership.Role != "owner" && membership.Role != "admin" {
 		return RegistryDashboard{}, fmt.Errorf("user is not allowed to update registry settings")
+	}
+	// A postage batch may only be set by the registry that owns it. The check
+	// runs BEFORE the store write so a foreign or unknown batch can never be
+	// persisted. The error is data-free.
+	if s.BatchOwnerCheck != nil && defaultStampBatchID != "" {
+		if err := s.BatchOwnerCheck(ctx, registryID, defaultStampBatchID); err != nil {
+			return RegistryDashboard{}, errBatchNotOwned
+		}
 	}
 	registry, err := s.Store.UpdateRegistrySettings(ctx, registryID, anonymousPull, defaultStampBatchID)
 	if err != nil {

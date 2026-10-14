@@ -192,7 +192,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// Stage 1 — upload the deterministic canonical payload. Skip when the
 	// object ref is already persisted (upload completed on a prior attempt).
 	if job.ObjectRef == "" {
-		ref, err := r.Documents.Put(ctx, job.PayloadJSON, reg.DefaultStampBatchID)
+		ref, err := putDocument(ctx, r.Documents, reg, job.PayloadJSON)
 		if err != nil {
 			return r.failRetryable(ctx, job, worker, now, "upload failed")
 		}

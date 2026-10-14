@@ -297,6 +297,11 @@ type controlPlaneComponents struct {
 	// service); it is nil when no internal server / stamper is wired. Kept for
 	// tests to assert the wiring; production code does not read it after setup.
 	stampGate sync.Locker
+	// chunk is non-nil exactly when CHUNKSTORE_GATEWAYS selects the chunk
+	// backend. It carries the assembled components so tests can prove the
+	// single-stamper and single-feed-updater invariants; production code does
+	// not read it after setup.
+	chunk *chunkComponents
 }
 
 // prepareControlPlane assembles every component strictly in dependency order:
@@ -423,6 +428,20 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		}
 	}
 
+	// Chunk-network backend selection: config validation makes CHUNKSTORE_GATEWAYS
+	// and CONTROLPLANE_BEE_API_URL mutually exclusive, so at most one of the two
+	// publisher branches runs. The chunk branch builds the ONE shared
+	// stamper.Service + WriteGate for this database, the feed updater, the
+	// Publisher and the FeedSigner, all before any reconciler or listener starts.
+	var chunk *chunkComponents
+	if cfg.ChunkGateways != "" {
+		c, err := wireChunkBackend(cfg, store, service)
+		if err != nil {
+			return nil, err
+		}
+		chunk = c
+	}
+
 	// Task 23 telemetry: ONE instrumentation instance (the publication-queue
 	// gauges source is the Service's own OutboxStats) and the JSON request
 	// logger, wired onto the public router. The internal feed-signing
@@ -438,7 +457,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		hs.Logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
 
-	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert}
+	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert, chunk: chunk}
 	// Wire the provisioning reconciler against the validated, already-open
 	// store and the configured Bee object store / feed updater / feed
 	// resolver. Construction fails closed: a Publisher missing read-back
@@ -455,48 +474,66 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 
 	// The internal feed signer signs repository-state feed commits for the
 	// registry data plane and is served on its own dedicated listener. It is
-	// wired only when Bee feed capability is configured, and it depends on the
-	// same Bee object store / feed resolver / updater plus the pre-validated
-	// internal secret. Both CONTROPLANE_INTERNAL_ADDR and the secret file must
-	// be present, or startup fails closed before any listener binds.
-	if cfg.BeeAPIURL != nil {
+	// wired when either feed-signing backend (Bee or the chunk network) is
+	// configured, and it depends on that backend's feed updater/resolver plus
+	// the pre-validated internal secret. Both CONTROLPLANE_INTERNAL_ADDR and the
+	// secret file must be present, or startup fails closed before any listener
+	// binds.
+	if cfg.BeeAPIURL != nil || chunk != nil {
 		// Config validation has already required the internal addr + secret
-		// pair when Bee signing is enabled, so this is a defensive guard only.
+		// pair when feed signing is enabled, so this is a defensive guard only.
 		if cfg.InternalAddr == "" || len(internalSecret) == 0 {
-			return nil, errors.New("control-plane Bee feed signing requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE")
+			if cfg.BeeAPIURL != nil {
+				return nil, errors.New("control-plane Bee feed signing requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE")
+			}
+			return nil, errors.New("control-plane chunk-network feed signing requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE")
 		}
-		beeHTTPClient := buildDependencyHTTPClient()
-		signer := &controlplane.FeedSigner{
-			Store:        store,
-			Feeds:        controlplane.BeeRegistryFeedUpdater{BaseURL: cfg.BeeAPIURL.String(), HTTPClient: beeHTTPClient, Keys: service},
-			ResolveFeeds: swarm.NewBeeFeedResolver(cfg.BeeAPIURL.String(), beeHTTPClient),
-			Docs:         swarm.NewBeeDocumentStore(cfg.BeeAPIURL.String(), beeHTTPClient),
-			// The bounded /bytes reader for the artifact-proven blob
-			// transition: the signer INDEPENDENTLY re-reads the operated
-			// manifest body (bounded, data-free) through the SAME object
-			// store the reconciler/publisher write with. It is always wired
-			// in Bee mode; Commit fails closed when absent.
-			Bytes: objectStore,
+		var signer *controlplane.FeedSigner
+		if chunk != nil {
+			signer = chunk.signer
+		} else {
+			beeHTTPClient := buildDependencyHTTPClient()
+			signer = &controlplane.FeedSigner{
+				Store:        store,
+				Feeds:        controlplane.BeeRegistryFeedUpdater{BaseURL: cfg.BeeAPIURL.String(), HTTPClient: beeHTTPClient, Keys: service},
+				ResolveFeeds: swarm.NewBeeFeedResolver(cfg.BeeAPIURL.String(), beeHTTPClient),
+				Docs:         swarm.NewBeeDocumentStore(cfg.BeeAPIURL.String(), beeHTTPClient),
+				// The bounded /bytes reader for the artifact-proven blob
+				// transition: the signer INDEPENDENTLY re-reads the operated
+				// manifest body (bounded, data-free) through the SAME object
+				// store the reconciler/publisher write with. It is always wired
+				// in Bee mode; Commit fails closed when absent.
+				Bytes: objectStore,
+			}
 		}
 		internal, err := controlplane.NewInternalFeedServer(signer, &controlplane.PublicationBinder{Store: store}, internalSecret, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		// The stamp endpoint is wired inside the existing internal-server block,
-		// which today requires the Bee API URL; decoupling the stamper from Bee
-		// belongs to a later task. There is exactly ONE stamper.Service per
-		// database: a second would have its own mutexes and clock and could
-		// break timestamp ordering. The SAME gate instance is installed on the
-		// store and given to the stamper, so control-plane write transactions
-		// and stamp reservations serialise on one non-reentrant lock. It is
-		// created here, before any listener or reconciler starts.
-		gate := &sync.Mutex{}
-		store.WriteGate = gate
-		internal.Stamps = stamper.NewService(store.DB, stamper.Options{
-			Keys:      &controlplane.FeedKeySource{Service: service},
-			WriteGate: gate,
-		})
+		// The stamp endpoint is served on the same internal listener. There is
+		// exactly ONE stamper.Service per database: a second would have its own
+		// mutexes and clock and could break timestamp ordering. Chunk mode has
+		// already created the stamper and its gate (before the Publisher) and
+		// reuses them here; Bee mode creates them now. Either way the SAME gate
+		// instance is installed on the store and given to the stamper, so
+		// control-plane write transactions and stamp reservations serialise on
+		// one non-reentrant lock.
+		var gate sync.Locker
+		var stampSvc *stamper.Service
+		if chunk != nil {
+			gate = chunk.gate
+			stampSvc = chunk.stamps
+		} else {
+			g := &sync.Mutex{}
+			store.WriteGate = g
+			gate = g
+			stampSvc = stamper.NewService(store.DB, stamper.Options{
+				Keys:      &controlplane.FeedKeySource{Service: service},
+				WriteGate: g,
+			})
+		}
+		internal.Stamps = stampSvc
 		comps.stampGate = gate
 
 		for i := range internalSecret {

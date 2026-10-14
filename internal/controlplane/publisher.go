@@ -147,7 +147,7 @@ func (p Publisher) PublishRawAuthPolicy(ctx context.Context, registry Registry, 
 	if err != nil {
 		return "", fmt.Errorf("marshal auth policy document: %w", err)
 	}
-	ref, err := p.Documents.Put(ctx, data, registry.DefaultStampBatchID)
+	ref, err := putDocument(ctx, p.Documents, registry, data)
 	if err != nil {
 		return "", fmt.Errorf("upload auth policy document: %w", err)
 	}
@@ -163,7 +163,7 @@ func (p Publisher) PublishRawStampPolicy(ctx context.Context, registry Registry,
 	if err != nil {
 		return "", fmt.Errorf("marshal stamp policy document: %w", err)
 	}
-	ref, err := p.Documents.Put(ctx, data, registry.DefaultStampBatchID)
+	ref, err := putDocument(ctx, p.Documents, registry, data)
 	if err != nil {
 		return "", fmt.Errorf("upload stamp policy document: %w", err)
 	}
@@ -194,7 +194,7 @@ func (p Publisher) publishAuthPolicy(ctx context.Context, registry Registry, mem
 	if err != nil {
 		return "", fmt.Errorf("marshal auth policy document: %w", err)
 	}
-	ref, err := p.Documents.Put(ctx, data, registry.DefaultStampBatchID)
+	ref, err := putDocument(ctx, p.Documents, registry, data)
 	if err != nil {
 		return "", fmt.Errorf("upload auth policy document: %w", err)
 	}
@@ -218,7 +218,7 @@ func (p Publisher) publishStampPolicy(ctx context.Context, registry Registry, me
 	if err != nil {
 		return "", fmt.Errorf("marshal stamp policy document: %w", err)
 	}
-	ref, err := p.Documents.Put(ctx, data, registry.DefaultStampBatchID)
+	ref, err := putDocument(ctx, p.Documents, registry, data)
 	if err != nil {
 		return "", fmt.Errorf("upload stamp policy document: %w", err)
 	}

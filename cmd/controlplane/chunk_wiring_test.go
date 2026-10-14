@@ -1,0 +1,100 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/uncloud-registry/registry/internal/config"
+	"github.com/uncloud-registry/registry/internal/controlplane"
+	"github.com/uncloud-registry/registry/internal/publish"
+)
+
+// TestPrepareWiresChunkBackend proves chunk mode assembles the chunk-network
+// backend from CHUNKSTORE_GATEWAYS: the Publisher writes through a
+// ChunkObjectStore, feeds go through the BootstrapFeedUpdater, exactly ONE
+// stamper.Service is shared by the feed updater and the internal stamps route,
+// the signer writes through the raw (non-bootstrap) updater, and the stamps
+// route exists without a Bee URL. Gateways are only dialled on use, so the
+// httptest server is never actually called during assembly.
+func TestPrepareWiresChunkBackend(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unused", http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
+	cfg.ChunkGateways = srv.URL
+	cfg.InternalAddr = "127.0.0.1:8089"
+	cfg.InternalSecretFile = "/run/secrets/internal"
+
+	var opened *controlplane.Store
+	deps := defaultDeps()
+	deps.loadMasterKey = fakeMasterKey(t)
+	deps.loadInternalSecret = func(string) ([]byte, error) {
+		return []byte("K7#q2!vL9@dR4$wX8%zP1&nM6^tY3*eB"), nil
+	}
+	deps.openStore = func(string) (*controlplane.Store, error) {
+		store, err := controlplane.OpenSQLite(filepath.Join(t.TempDir(), "cp.sqlite"))
+		if err != nil {
+			return nil, err
+		}
+		opened = store
+		return store, nil
+	}
+	t.Cleanup(func() {
+		if opened != nil && opened.DB != nil {
+			_ = opened.DB.Close()
+		}
+	})
+
+	comps, err := prepareControlPlane(cfg, deps)
+	if err != nil {
+		t.Fatalf("prepare chunk mode: %v", err)
+	}
+	if comps.chunk == nil {
+		t.Fatal("chunk components must be wired when CHUNKSTORE_GATEWAYS is set")
+	}
+	if comps.internalHandler == nil {
+		t.Fatal("the internal signer must be wired in chunk mode without a Bee URL")
+	}
+	if opened == nil || opened.WriteGate == nil {
+		t.Fatal("the store's WriteGate must be installed in chunk mode")
+	}
+	if comps.stampGate == nil || opened.WriteGate != comps.stampGate || comps.chunk.gate != comps.stampGate {
+		t.Fatal("exactly one shared WriteGate must be installed on the store and recorded")
+	}
+	if _, ok := comps.chunk.publisher.Documents.(*controlplane.ChunkObjectStore); !ok {
+		t.Fatalf("Publisher.Documents = %T, want *controlplane.ChunkObjectStore", comps.chunk.publisher.Documents)
+	}
+	if _, ok := comps.chunk.publisher.Feeds.(*controlplane.BootstrapFeedUpdater); !ok {
+		t.Fatalf("Publisher.Feeds = %T, want *controlplane.BootstrapFeedUpdater", comps.chunk.publisher.Feeds)
+	}
+	if comps.chunk.publisher.FeedsReader != controlplane.FeedResolver(comps.chunk.updater.Reader) {
+		t.Fatal("Publisher.FeedsReader must be the shared FeedReader")
+	}
+	// Exactly one stamper.Service: the feed updater and the internal stamps
+	// route must share the SAME instance built for this database.
+	if comps.chunk.updater.Stamps != comps.chunk.stamps {
+		t.Fatal("the feed updater must use the one shared stamper.Service")
+	}
+	if comps.chunk.signer.Feeds != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
+		t.Fatal("the signer must use the raw ChunkRegistryFeedUpdater, not the bootstrap wrapper")
+	}
+	ifs, ok := comps.internalHandler.(*controlplane.InternalFeedServer)
+	if !ok {
+		t.Fatalf("internal handler is %T, want *controlplane.InternalFeedServer", comps.internalHandler)
+	}
+	if ifs.Stamps != comps.chunk.stamps {
+		t.Fatal("the internal stamps route must reuse the one shared stamper.Service")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, publish.InternalStampsPath, strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	comps.internalHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing credential on stamps route: got %d want 401 (route must be wired)", rec.Code)
+	}
+}

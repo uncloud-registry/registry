@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/chunkstore"
 )
 
 // Mode selects explicit development or production behaviour. It must be
@@ -59,8 +61,13 @@ type ControlPlaneConfig struct {
 	RegistryKeyID      string
 	MasterKeyFile      string
 	BeeAPIURL          *url.URL // nil when not configured
-	TrustedProxyCIDRs  []netip.Prefix
-	TLSTermination     string
+	// ChunkGateways holds the RAW trimmed value of CHUNKSTORE_GATEWAYS: a
+	// comma-separated list of chunk-network gateway base URLs. Empty selects
+	// the legacy Bee backend (or none). It is validated with
+	// chunkstore.ParseGateways during Validate.
+	ChunkGateways     string
+	TrustedProxyCIDRs []netip.Prefix
+	TLSTermination    string
 	// TLSCertFile/TLSKeyFile name the X.509 certificate and private key used
 	// to serve TLS directly. Both are required whenever TLSTermination is
 	// "direct"; trusted-proxy termination does not need them.
@@ -145,6 +152,7 @@ func Load() (*ControlPlaneConfig, error) {
 		RegistryEd25519Key:  trimmedEnv(envRegistryKey),
 		RegistryKeyID:       envOr(envRegistryKeyID, defaultRegistryKeyID),
 		MasterKeyFile:       trimmedEnv(envMasterKeyFile),
+		ChunkGateways:       trimmedEnv(chunkstore.EnvGateways),
 		InternalAddr:        trimmedEnv(envInternalAddr),
 		InternalSecretFile:  trimmedEnv(envInternalSecretFile),
 		InternalTLSCertFile: envOr(envInternalTLSCert, ""),
@@ -264,6 +272,9 @@ func (c *ControlPlaneConfig) Validate() error {
 		return err
 	}
 	if err := c.validateMasterKey(); err != nil {
+		return err
+	}
+	if err := c.validateChunkstore(); err != nil {
 		return err
 	}
 	if err := c.validateInternalFeed(); err != nil {
@@ -606,16 +617,35 @@ func (c *ControlPlaneConfig) validateMasterKey() error {
 	return nil
 }
 
+// validateChunkstore validates the CHUNKSTORE_GATEWAYS selection: it is
+// mutually exclusive with the legacy Bee backend, and when set the raw value
+// must parse as a gateway list. Errors are data-free: chunkstore.ParseGateways
+// names only positions and never echoes a URL, so no gateway value can reach a
+// log line.
+func (c *ControlPlaneConfig) validateChunkstore() error {
+	if c.ChunkGateways == "" {
+		return nil
+	}
+	if c.BeeAPIURL != nil {
+		return fmt.Errorf("%s and %s are mutually exclusive; configure exactly one chunk-network backend", chunkstore.EnvGateways, envBeeAPIURL)
+	}
+	if _, err := chunkstore.ParseGateways(c.ChunkGateways); err != nil {
+		return fmt.Errorf("%s is invalid: %w", chunkstore.EnvGateways, err)
+	}
+	return nil
+}
+
 // validateInternalFeed enforces the fail-closed internal feed-signing
 // listener contract as a CONFIG-LOAD/TIME prerequisite, decided before any key
 // material is loaded or the database is opened:
 //
 //   - the internal address and internal secret file must either both be
 //     configured or both be absent (no listening without the credential);
-//   - the internal listener exists ONLY to serve control-plane Bee feed
-//     signing, so it must be configured EXACTLY when Bee is enabled — a Bee
-//     deployment without the internal pair, or an internal pair without Bee,
-//     fails startup here, never discovered after the DB opens;
+//   - the internal listener exists ONLY to serve control-plane feed signing, so
+//     it must be configured EXACTLY when a feed signing backend is enabled — a
+//     Bee or chunk-gateway deployment without the internal pair, or an internal
+//     pair with no backend, fails startup here, never discovered after the DB
+//     opens;
 //   - a NON-loopback internal bind requires a paired internal TLS certificate/
 //     key (plaintext internal wiring is allowed only on loopback); loopback
 //     may use TLS optionally, and a partial TLS cert/key pair is rejected.
@@ -626,10 +656,14 @@ func (c *ControlPlaneConfig) validateInternalFeed() error {
 		return fmt.Errorf("CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE must be configured together")
 	}
 	beeEnabled := c.BeeAPIURL != nil
-	if beeEnabled != hasAddr {
-		// Bee feed signing is served ONLY through the internal signer; the
+	chunkEnabled := c.ChunkGateways != ""
+	if (beeEnabled || chunkEnabled) != hasAddr {
+		// Feed signing is served ONLY through the internal signer; the
 		// internal listener serves ONLY feed signing.
-		return fmt.Errorf("CONTROLPLANE_BEE_API_URL requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane Bee feed signing)")
+		if beeEnabled {
+			return fmt.Errorf("CONTROLPLANE_BEE_API_URL requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane Bee feed signing)")
+		}
+		return fmt.Errorf("%s requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane chunk-network feed signing)", chunkstore.EnvGateways)
 	}
 	if !hasAddr {
 		return nil
