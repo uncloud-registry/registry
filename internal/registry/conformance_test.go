@@ -108,6 +108,8 @@ var conformanceMatrix = []conformanceCase{
 	// --- unknown path ---
 	{name: "unknown path", method: http.MethodGet, path: "/v2/not/a/route",
 		wantStatus: http.StatusNotFound, wantCode: ErrorCodeNameUnknown},
+	{name: "tags suffix outside v2 prefix", method: http.MethodPost, path: "/foo/tags/list",
+		wantStatus: http.StatusNotFound, wantCode: ErrorCodeNameUnknown},
 
 	// --- catalog (supported: GET only) ---
 	{name: "catalog anonymous empty", method: http.MethodGet, path: "/v2/_catalog",

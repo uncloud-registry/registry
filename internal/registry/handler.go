@@ -1374,7 +1374,10 @@ func writePublishedSuccess(w http.ResponseWriter, repo string, tag string, diges
 }
 
 func parsePath(path string) (repo string, resource string, reference string, ok bool) {
-	trimmed := strings.TrimPrefix(path, "/v2/")
+	trimmed, matched := strings.CutPrefix(path, "/v2/")
+	if !matched {
+		return "", "", "", false
+	}
 
 	// Tags listing: the route suffix is exactly /tags/list. Splitting on the
 	// TAIL (not the first /tags/) keeps repository names containing slashes —
