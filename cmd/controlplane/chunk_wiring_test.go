@@ -83,6 +83,26 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	if comps.chunk.signer.Feeds != controlplane.RegistryFeedUpdater(comps.chunk.updater) {
 		t.Fatal("the signer must use the raw ChunkRegistryFeedUpdater, not the bootstrap wrapper")
 	}
+	// Exactly one snapshot sink, reusing the exact existing objects: the
+	// Publisher's registry-scoped object store, the shared bootstrap updater,
+	// and the shared FeedReader.
+	if comps.chunk.snapshot == nil {
+		t.Fatal("chunk mode must build one ChunkSnapshotSink")
+	}
+	snapObjs, ok := comps.chunk.snapshot.Objects.(*controlplane.ChunkObjectStore)
+	if !ok {
+		t.Fatalf("snapshot sink Objects = %T, want *controlplane.ChunkObjectStore", comps.chunk.snapshot.Objects)
+	}
+	docsObj, ok := comps.chunk.publisher.Documents.(*controlplane.ChunkObjectStore)
+	if !ok || snapObjs != docsObj {
+		t.Fatal("the snapshot sink must reuse the Publisher's registry-scoped object store")
+	}
+	if comps.chunk.snapshot.Feeds != comps.chunk.publisher.Feeds {
+		t.Fatal("the snapshot sink must reuse the shared bootstrap feed updater")
+	}
+	if comps.chunk.snapshot.Resolve != controlplane.FeedResolver(comps.chunk.updater.Reader) {
+		t.Fatal("the snapshot sink must resolve through the shared FeedReader")
+	}
 	// Exactly one RepoIndexWriter is built, installed on the signer, and its
 	// index feed is created on first use through the bootstrap wrapper around
 	// the SAME raw updater the signer uses.

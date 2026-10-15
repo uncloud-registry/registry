@@ -33,6 +33,13 @@ func RepoIndexFeedRef(owner string) string {
 	return TopicFeedRef(owner, repoIndexTopicPrefix)
 }
 
+// SnapshotFeedRef is the deterministic snapshot feed for one stamp batch. The
+// logical topic is exactly "registry::<64 lowercase batch hex>::snapshot", so
+// the feed is fixed per (owner, batch) and independent of any caller.
+func SnapshotFeedRef(owner string, batchID [32]byte) string {
+	return TopicFeedRef(owner, "registry::"+hex.EncodeToString(batchID[:])+"::snapshot")
+}
+
 func TopicFeedRef(owner string, logicalTopic string) string {
 	return fmt.Sprintf("feed://%s/%s", normalizeOwner(owner), topicHex(logicalTopic))
 }

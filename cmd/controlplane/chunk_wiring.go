@@ -24,6 +24,7 @@ type chunkComponents struct {
 	signer    *controlplane.FeedSigner
 	updater   *controlplane.ChunkRegistryFeedUpdater
 	repoIndex *controlplane.RepoIndexWriter
+	snapshot  *controlplane.ChunkSnapshotSink
 }
 
 // wireChunkBackend builds the chunk-network backend from CHUNKSTORE_GATEWAYS:
@@ -99,6 +100,16 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 		Bytes:        objects,
 		RepoIndex:    repoIndex,
 	}
+	// ONE snapshot sink reusing the exact components above: the registry-scoped
+	// object store, the shared bootstrap feed updater (so first publication and
+	// hidden-head retries get the same create/advance guarantees), and the
+	// shared FeedReader. The Snapshotter itself is wired in 3.9b.
+	snapshot := &controlplane.ChunkSnapshotSink{
+		Store:   store,
+		Objects: objects,
+		Feeds:   boot,
+		Resolve: reader,
+	}
 	return &chunkComponents{
 		gateways:  gateways,
 		stamps:    stampSvc,
@@ -107,5 +118,6 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 		signer:    signer,
 		updater:   updater,
 		repoIndex: repoIndex,
+		snapshot:  snapshot,
 	}, nil
 }
