@@ -77,16 +77,14 @@ func main() {
 	if comps.stamperRuntime != nil {
 		gate = comps.stamperRuntime
 	}
-	if err := startAfterReadiness(ctx, gate, startBackground); err != nil {
-		log.Fatal(err)
-	}
-
-	// The public router is served through the bounded server lifecycle
+	// Validate every fallible server option before readiness or either
+	// background worker can perform a side effect. The public router is served
+	// through the bounded server lifecycle
 	// (Task 22): configured read-header/read/write/idle timeouts applied to
 	// the http.Server, graceful drain on context cancellation, forced close
 	// after the shutdown deadline. Direct TLS termination uses the already
 	// parsed certificate — never plaintext, never a deferred file read.
-	publicCfg, err := controlPlaneServerConfig(cfg.ListenAddr)
+	publicCfg, err := startAfterConfigValidation(ctx, cfg.ListenAddr, gate, startBackground)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -186,6 +184,19 @@ func startAfterReadiness(ctx context.Context, gate readinessGate, startBackgroun
 		startBackground()
 	}
 	return nil
+}
+
+// startAfterConfigValidation validates the remaining fallible server
+// configuration before stamper readiness or background workers can run.
+func startAfterConfigValidation(ctx context.Context, addr string, gate readinessGate, startBackground func()) (server.Config, error) {
+	cfg, err := controlPlaneServerConfig(addr)
+	if err != nil {
+		return server.Config{}, err
+	}
+	if err := startAfterReadiness(ctx, gate, startBackground); err != nil {
+		return server.Config{}, err
+	}
+	return cfg, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -90,6 +90,29 @@ func TestStartAfterReadinessNilGateStartsBackground(t *testing.T) {
 	}
 }
 
+// TestStartAfterConfigValidationRejectsBeforeReadiness proves a malformed
+// server timeout causes no stamper readiness or background side effect.
+func TestStartAfterConfigValidationRejectsBeforeReadiness(t *testing.T) {
+	t.Setenv(envControlPlaneReadTimeout, "not-a-duration")
+	gate := &fakeGate{started: make(chan struct{})}
+	var backgroundRan int32
+
+	_, err := startAfterConfigValidation(context.Background(), "127.0.0.1:0", gate, func() {
+		atomic.StoreInt32(&backgroundRan, 1)
+	})
+	if err == nil {
+		t.Fatal("expected invalid server configuration")
+	}
+	select {
+	case <-gate.started:
+		t.Fatal("readiness started before server configuration was valid")
+	default:
+	}
+	if atomic.LoadInt32(&backgroundRan) != 0 {
+		t.Fatal("background started despite invalid server configuration")
+	}
+}
+
 // TestPrepareNoBackendHasNoStamperLifecycle proves a control plane with neither
 // Bee nor chunk backend builds no stamper Service, runtime, or gate.
 func TestPrepareNoBackendHasNoStamperLifecycle(t *testing.T) {
