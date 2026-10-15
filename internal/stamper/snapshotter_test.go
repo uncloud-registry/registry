@@ -797,7 +797,25 @@ func TestSnapshottersOnOneServiceDoNotFork(t *testing.T) {
 	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
 }
 
-func TestSnapshotterLostCASRepairsHead(t *testing.T) {
+// signalSink wraps a countingSink and runs afterPublish after each successful
+// PublishHead returns, so a test can observe that a publish completed.
+type signalSink struct {
+	*countingSink
+	afterPublish func()
+}
+
+func (s *signalSink) PublishHead(ctx context.Context, batchID [32]byte, ref swarm.Address) error {
+	err := s.countingSink.PublishHead(ctx, batchID, ref)
+	if s.afterPublish != nil {
+		s.afterPublish()
+	}
+	return err
+}
+
+// TestSnapshotterLostCASFailsClosed replaces the old unsafe-repair test: a lost
+// cursor compare-and-swap no longer republishes the database ref, so the winner's
+// database ref is left alone and the head is whatever this call last published.
+func TestSnapshotterLostCASFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	db, dsn := newIssuerTestDBAt(t)
 	batchID := i32(1002)
@@ -823,11 +841,90 @@ func TestSnapshotterLostCASRepairsHead(t *testing.T) {
 		t.Fatalf("A: %v, want ErrSnapshotConflict", err)
 	}
 	seq, ref := snapState(t, db, batchID)
-	head, _, _ := sink.ReadHead(ctx, batchID)
-	if seq != 3 || !head.Equal(swarm.NewAddress(ref)) {
-		t.Fatalf("head %x does not match the database ref %x (seq %d)", head.Bytes(), ref, seq)
+	if seq != 3 || len(ref) != 32 {
+		t.Fatalf("winner's cursor = seq %d ref %x, want seq 3", seq, ref)
 	}
-	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+	// Fail closed: no blind repair, so the head stays A's own last publish and is
+	// not rewritten to the winner's database ref.
+	head, _, _ := sink.ReadHead(ctx, batchID)
+	want := swarm.NewAddress(sha256Sum(mustEncode(t, Segment{
+		BatchID:  batchID,
+		FirstSeq: 1,
+		Root:     &BatchParams{Depth: 20, BucketDepth: 16, Immutable: true},
+		Entries:  dbAddrs(t, db, batchID)[:2],
+	})))
+	if !head.Equal(want) {
+		t.Fatalf("head = %s, want A's own last publish %s (no repair)", head, want)
+	}
+	if head.Equal(swarm.NewAddress(ref)) {
+		t.Fatal("head was repaired to the winner's database ref")
+	}
+}
+
+// TestSnapshotterLostCASLeavesNewerHeadUntouched is the race-seam test: the
+// remote head changes again after the cursor CAS is lost. The snapshotter must
+// fail closed, publish nothing, and leave the newer head in place.
+func TestSnapshotterLostCASLeavesNewerHeadUntouched(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(1007)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+
+	raw := &MemorySink{}
+	count := &countingSink{MemorySink: raw}
+	published := make(chan struct{})
+	var once sync.Once
+	sink := &signalSink{countingSink: count, afterPublish: func() { once.Do(func() { close(published) }) }}
+
+	// Hold the write gate so the snapshot blocks between its publish and its
+	// compare-and-swap, giving the test a seam to change the remote head.
+	var gate sync.Mutex
+	gate.Lock()
+	svc := NewService(db, Options{WriteGate: &gate})
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+
+	type result struct {
+		res SnapshotResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := sn.SnapshotBatch(ctx, batchID, true)
+		done <- result{res, err}
+	}()
+
+	select {
+	case <-published:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot never published its segment")
+	}
+
+	// Another writer advances the cursor and publishes a newer head while the
+	// snapshot is still blocked on the gate.
+	newer := testSwarmAddr(0xF1)
+	if _, err := db.Exec(`update stamp_batches set snapshot_seq = 2, snapshot_ref = ? where batch_id = ?`,
+		newer.Bytes(), batchID[:]); err != nil {
+		t.Fatalf("advance cursor: %v", err)
+	}
+	if err := raw.PublishHead(ctx, batchID, newer); err != nil {
+		t.Fatalf("publish newer head: %v", err)
+	}
+	pubs, puts := atomic.LoadInt32(&count.publishes), atomic.LoadInt32(&count.puts)
+	gate.Unlock()
+
+	got := <-done
+	if !errors.Is(got.err, ErrSnapshotConflict) {
+		t.Fatalf("err = %v, want ErrSnapshotConflict", got.err)
+	}
+	if atomic.LoadInt32(&count.publishes) != pubs || atomic.LoadInt32(&count.puts) != puts {
+		t.Fatalf("lost CAS wrote: puts %d->%d publishes %d->%d",
+			puts, atomic.LoadInt32(&count.puts), pubs, atomic.LoadInt32(&count.publishes))
+	}
+	head, _, _ := raw.ReadHead(ctx, batchID)
+	if !head.Equal(newer) {
+		t.Fatalf("newer head was overwritten: %s", head)
+	}
 }
 
 func TestSnapshotterUpdateTakesWriteGate(t *testing.T) {

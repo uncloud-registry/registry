@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -24,8 +25,9 @@ var (
 	ErrSnapshotState = errors.New("stamper: snapshot state invariant violated")
 	// ErrSnapshotHeadConflict means the authenticated remote head does not
 	// reconcile with the local cursor: it is neither absent, nor the local
-	// snapshot_ref, nor behind it, nor exactly one deterministic
-	// publish-before-CAS child of it. Nothing was written or published.
+	// snapshot_ref, nor exactly one deterministic publish-before-CAS child of
+	// it, nor the authenticated direct predecessor of a committed local restore
+	// marker. Nothing was written or published.
 	ErrSnapshotHeadConflict = errors.New("stamper: snapshot head does not match the local cursor")
 )
 
@@ -63,9 +65,9 @@ type SnapshotResult struct {
 // snapshotBatch is the in-memory, per-batch snapshot state held on the Service.
 // Its mutex serialises snapshotting for that batch so two callers on one Service
 // never fork the chain. Snapshotting assumes ONE writer process per batch (the
-// control plane is a single instance); a second process is detected by the
-// compare-and-swap, which protects the database but not the published head, so
-// a lost swap re-publishes the database's ref (best effort).
+// control plane is a single instance); a lost compare-and-swap means that
+// assumption was violated, so the call fails closed with ErrSnapshotConflict and
+// never republishes a head.
 type snapshotBatch struct {
 	mu           sync.Mutex
 	touched      bool
@@ -164,9 +166,12 @@ func (s *Snapshotter) acquire(batchID [32]byte) *snapshotBatch {
 // the local cursor before writing: the already-published deterministic child is
 // recognized (Previous/root, FirstSeq, parameters and entries match the local
 // pending log) and the database cursor is CAS-advanced to it WITHOUT
-// republishing, then any remaining tail is written. A divergent or unrecognized
-// head is refused with ErrSnapshotHeadConflict before any write, so older local
-// state can never overwrite a newer remote head.
+// republishing, then any remaining tail is written. An older head is healed only
+// when the committed local snapshot_ref proves it is the direct predecessor of a
+// restore marker (the one legitimate local-ahead window). Any other divergent,
+// malformed or merely sequence-similar head is refused with
+// ErrSnapshotHeadConflict before any write, so older local state can never
+// overwrite a newer remote head.
 func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force bool) (SnapshotResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SnapshotResult{}, err
@@ -211,9 +216,10 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 
 	if pending == 0 {
 		// Nothing to write. The head was reconciled above: it is absent, equal
-		// to the local cursor, or behind it. Publishing the committed ref heals
-		// a head that lagged a restore or compaction; a newer or unrecognized
-		// head was refused before this point, so it can never be overwritten.
+		// to the local cursor, or the authenticated predecessor of a committed
+		// restore marker. Publishing the committed ref heals only that restore
+		// window; any other head, including a newer one, was refused before this
+		// point and can never be overwritten.
 		if snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef) {
 			if err := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(snapRef[:])); err != nil {
 				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
@@ -292,9 +298,10 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 			g.Unlock()
 		}
 		if updateErr != nil {
-			if errors.Is(updateErr, ErrSnapshotConflict) {
-				updateErr = s.repairHead(ctx, batchID, updateErr)
-			}
+			// Under the single-writer-per-DB invariant a lost compare-and-swap
+			// means another writer advanced the cursor. Fail closed with the
+			// conflict and leave the observed head untouched: republishing the
+			// database ref could overwrite an unrecognized newer head.
 			return result, updateErr
 		}
 
@@ -323,20 +330,25 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 //
 //   - no remote head: bootstrap or heal is safe;
 //   - the head equals the local snapshot_ref: consistent;
-//   - the head is at or behind the local cursor (its last reserved sequence is
-//     at or below snapshot_seq): the database is ahead, so healing forward or
-//     writing a child of the local ref can never hide a newer head;
 //   - exactly one deterministic publish-before-CAS child: Previous/root,
 //     FirstSeq, batch parameters and entry sequence match the local pending
 //     reservation log. The database cursor is CAS-advanced to that already
 //     published ref/seq WITHOUT republishing, and the caller continues any
-//     remaining tail.
+//     remaining tail;
+//   - a head at or behind the local cursor only when the committed local
+//     snapshot_ref is a valid restore marker for this batch whose direct
+//     predecessor is that head. RestoreBatch commits the marker before it
+//     publishes the head, so this is the one legitimate local-ahead window: the
+//     marker reference authenticates the ancestry and healing can never hide a
+//     newer head.
 //
-// Anything else (an unrelated, malformed, multi-step-newer or content-mismatched
-// head) returns ErrSnapshotHeadConflict before any PutSegment or PublishHead, so
-// an unrecognized newer head is never overwritten. Verifying the child uses
-// ReadSegment + DecodeSegment and the local rows only: no network write is made
-// merely to derive a reference.
+// Anything else (an unrelated, malformed, multi-step-newer, content-mismatched
+// or merely sequence-similar head) returns ErrSnapshotHeadConflict before any
+// PutSegment or PublishHead, so an unrecognized head is never overwritten. The
+// head's claimed sequence span is validated with checked arithmetic before it is
+// classified. Verifying the child and the marker uses ReadSegment +
+// DecodeSegment and the local rows only: no network write is made merely to
+// derive a reference.
 func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batchID [32]byte, batch Batch, snapSeq uint64, snapRef *[32]byte, pending uint64) (uint64, *[32]byte, uint64, error) {
 	head, ok, err := s.sink.ReadHead(ctx, batchID)
 	if err != nil {
@@ -358,18 +370,16 @@ func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batc
 	if err != nil {
 		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: remote head is malformed: %w", ErrSnapshotHeadConflict)
 	}
-
-	// The head segment's last reserved sequence. An empty segment (a restore
-	// marker) owns none and sits at FirstSeq-1.
-	remoteLast := seg.FirstSeq + uint64(len(seg.Entries)) - 1
-	if len(seg.Entries) == 0 {
-		remoteLast = seg.FirstSeq - 1
-	}
-	if snapRef != nil && remoteLast <= snapSeq {
-		return snapSeq, snapRef, pending, nil
+	// Validate the head's claimed sequence span before any classification. A
+	// hostile FirstSeq or entry count must not wrap the comparison below.
+	remoteLast, err := segmentLastSeq(seg)
+	if err != nil {
+		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: remote head sequence: %w: %w", ErrSnapshotHeadConflict, err)
 	}
 
-	if pending > 0 && !seg.Restore && seg.Advance == 0 && seg.FirstSeq == snapSeq+1 {
+	// Exactly one deterministic publish-before-CAS child is the only head ahead
+	// of the local cursor that may be adopted.
+	if remoteLast > snapSeq && pending > 0 && !seg.Restore && seg.Advance == 0 && seg.FirstSeq == snapSeq+1 {
 		max := uint64(s.opts.MaxSegmentEntries)
 		l := uint64(len(seg.Entries))
 		if l >= 1 && l <= max && l <= pending {
@@ -397,7 +407,61 @@ func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batc
 			}
 		}
 	}
+
+	// Local-ahead heal window: only a committed restore marker authenticates an
+	// older head as its direct predecessor. Sequence alone never authorises a
+	// heal. Every other at-or-behind head is unrelated and must fail closed.
+	if remoteLast <= snapSeq && snapRef != nil && s.restoreMarkerPredecessor(ctx, batchID, *snapRef, head, snapSeq) {
+		return snapSeq, snapRef, pending, nil
+	}
 	return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: %w", ErrSnapshotHeadConflict)
+}
+
+// segmentLastSeq returns the last reservation sequence a segment covers, with
+// checked arithmetic so a hostile FirstSeq or entry count cannot underflow or
+// overflow uint64. A restore marker (no entries) sits at FirstSeq-1. A zero
+// FirstSeq would underflow on that subtraction, so it is rejected; DecodeSegment
+// already refuses it, and the check keeps the guard local to the arithmetic.
+func segmentLastSeq(seg Segment) (uint64, error) {
+	if seg.FirstSeq == 0 {
+		return 0, badSegment("first seq is zero")
+	}
+	if len(seg.Entries) == 0 {
+		return seg.FirstSeq - 1, nil
+	}
+	n := uint64(len(seg.Entries))
+	if seg.FirstSeq > math.MaxUint64-(n-1) {
+		return 0, badSegment("first seq %d with %d entries overflows the sequence span", seg.FirstSeq, n)
+	}
+	return seg.FirstSeq + n - 1, nil
+}
+
+// restoreMarkerPredecessor reports whether the batch's committed local
+// snapshot_ref is a valid restore marker for this batch whose direct predecessor
+// is head. The marker's reference authenticates the ancestry; its sequence and
+// advance shape are checked against the local snapshot_seq with checked
+// arithmetic. Only this exact relationship authorises healing an older head.
+func (s *Snapshotter) restoreMarkerPredecessor(ctx context.Context, batchID [32]byte, snapRef [32]byte, head swarm.Address, snapSeq uint64) bool {
+	data, err := s.sink.ReadSegment(ctx, swarm.NewAddress(snapRef[:]))
+	if err != nil {
+		return false
+	}
+	marker, err := DecodeSegment(data, batchID)
+	if err != nil {
+		return false
+	}
+	if !marker.Restore || marker.Root != nil || len(marker.Entries) != 0 {
+		return false
+	}
+	var hp [32]byte
+	copy(hp[:], head.Bytes())
+	if marker.Previous != hp {
+		return false
+	}
+	if snapSeq == math.MaxUint64 || marker.FirstSeq != snapSeq+1 {
+		return false
+	}
+	return true
 }
 
 // entriesMatch reports whether two entry slices are element-wise equal.
@@ -444,21 +508,6 @@ func (s *Snapshotter) advanceCursor(ctx context.Context, batchID [32]byte, oldSe
 		g.Unlock()
 	}
 	return updateErr
-}
-
-// repairHead runs after a lost compare-and-swap: this call already published its
-// segment, so the head may now disagree with the database. The database is the
-// authority; re-publish its ref so the head matches it. Best effort: a failure
-// is joined to the conflict and the next run's conflict path retries.
-func (s *Snapshotter) repairHead(ctx context.Context, batchID [32]byte, conflict error) error {
-	_, _, ref, err := s.loadBatch(ctx, batchID)
-	if err != nil || ref == nil {
-		return errors.Join(conflict, err)
-	}
-	if perr := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(ref[:])); perr != nil {
-		return errors.Join(conflict, fmt.Errorf("stamper: snapshot: repair head: %w", perr))
-	}
-	return conflict
 }
 
 // loadBatch reads the batch parameters and the snapshot cursor. A missing row

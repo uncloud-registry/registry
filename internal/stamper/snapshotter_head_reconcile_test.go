@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -285,5 +287,173 @@ func TestReconcileMalformedHeadFailsClosed(t *testing.T) {
 	}
 	if seq, _ := snapState(t, db, batchID); seq != seq0 {
 		t.Fatalf("DB moved on refusal: seq=%d", seq)
+	}
+}
+
+// TestReconcileHostileHeadOverflowFailsClosed proves a remote head whose claimed
+// sequence span overflows uint64 is refused before any classification. FirstSeq
+// MaxUint64 with two entries wraps FirstSeq+len-1 to a tiny number that a
+// sequence-only "at or behind" check would accept and heal over.
+func TestReconcileHostileHeadOverflowFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(6110)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+
+	svc := NewService(db, Options{})
+	sink := &countingSink{MemorySink: &MemorySink{}}
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("initial snapshot: %v", err)
+	}
+	seq0, _ := snapState(t, db, batchID)
+
+	hostile, err := EncodeSegment(Segment{
+		FirstSeq: math.MaxUint64,
+		Previous: prevOf(testSwarmAddr(0xAB)),
+		BatchID:  batchID,
+		Entries:  [][32]byte{addr(9, 1), addr(9, 2)},
+	})
+	if err != nil {
+		t.Fatalf("encode hostile head: %v", err)
+	}
+	ref, err := sink.PutSegment(ctx, batchID, hostile)
+	if err != nil {
+		t.Fatalf("put hostile head: %v", err)
+	}
+	if err := sink.PublishHead(ctx, batchID, ref); err != nil {
+		t.Fatalf("publish hostile head: %v", err)
+	}
+	puts, pubs := sink.puts, sink.publishes
+
+	svc2 := NewService(db, Options{})
+	sn2 := NewSnapshotter(svc2, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn2.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrSnapshotHeadConflict) {
+		t.Fatalf("err = %v, want ErrSnapshotHeadConflict", err)
+	}
+	if sink.puts != puts || sink.publishes != pubs {
+		t.Fatalf("refusal wrote: puts %d->%d publishes %d->%d", puts, sink.puts, pubs, sink.publishes)
+	}
+	if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(ref) {
+		t.Fatal("the hostile head was overwritten")
+	}
+	if seq, _ := snapState(t, db, batchID); seq != seq0 {
+		t.Fatalf("DB moved on refusal: seq=%d", seq)
+	}
+}
+
+// TestReconcileHostileHeadZeroMarkerFailsClosed proves a zero-FirstSeq empty
+// marker is refused before its FirstSeq-1 subtraction can underflow. It is
+// planted as the committed local snapshot_ref with the remote head left on a
+// genuine older segment; the sequence-only check would heal the head away.
+func TestReconcileHostileHeadZeroMarkerFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	db := newIssuerTestDB(t)
+	batchID := i32(6111)
+	insertBatchRow(t, db, batchID, 20, nil)
+	seedItems(t, db, batchID, 2)
+
+	svc := NewService(db, Options{})
+	sink := &countingSink{MemorySink: &MemorySink{}}
+	sn := NewSnapshotter(svc, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("initial snapshot: %v", err)
+	}
+	_, oldRef := snapState(t, db, batchID)
+	oldHead := swarm.NewAddress(oldRef)
+
+	valid, err := EncodeSegment(Segment{
+		FirstSeq: 1,
+		Previous: prevOf(oldHead),
+		Restore:  true,
+		Advance:  1,
+		BatchID:  batchID,
+	})
+	if err != nil {
+		t.Fatalf("encode marker: %v", err)
+	}
+	zero := append([]byte(nil), valid...)
+	putU64(zero, segmentFirstSeqOff, 0) // hostile: zero FirstSeq with no entries
+	markerRef, err := sink.PutSegment(ctx, batchID, zero)
+	if err != nil {
+		t.Fatalf("put hostile marker: %v", err)
+	}
+	if _, err := db.Exec(`update stamp_batches set snapshot_ref = ? where batch_id = ?`, markerRef.Bytes(), batchID[:]); err != nil {
+		t.Fatalf("set local cursor: %v", err)
+	}
+	puts, pubs := sink.puts, sink.publishes
+
+	svc2 := NewService(db, Options{})
+	sn2 := NewSnapshotter(svc2, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn2.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrSnapshotHeadConflict) {
+		t.Fatalf("err = %v, want ErrSnapshotHeadConflict", err)
+	}
+	if sink.puts != puts || sink.publishes != pubs {
+		t.Fatalf("refusal wrote: puts %d->%d publishes %d->%d", puts, sink.puts, pubs, sink.publishes)
+	}
+	if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(oldHead) {
+		t.Fatal("the older head was overwritten")
+	}
+}
+
+// TestSegmentLastSeqRejectsHostileArithmetic pins the checked sequence-span
+// arithmetic directly: a zero FirstSeq cannot underflow and a full-width
+// FirstSeq plus entries cannot overflow.
+func TestSegmentLastSeqRejectsHostileArithmetic(t *testing.T) {
+	if _, err := segmentLastSeq(Segment{FirstSeq: 0}); err == nil {
+		t.Fatal("zero FirstSeq with no entries must be rejected (underflow)")
+	}
+	if _, err := segmentLastSeq(Segment{FirstSeq: math.MaxUint64, Entries: [][32]byte{{1}, {2}}}); err == nil {
+		t.Fatal("MaxUint64 with two entries must be rejected (overflow)")
+	}
+	if got, err := segmentLastSeq(Segment{FirstSeq: math.MaxUint64, Entries: [][32]byte{{1}}}); err != nil || got != math.MaxUint64 {
+		t.Fatalf("single-entry MaxUint64 = (%d, %v), want (MaxUint64, nil)", got, err)
+	}
+	if got, err := segmentLastSeq(Segment{FirstSeq: 5}); err != nil || got != 4 {
+		t.Fatalf("empty marker last = (%d, %v), want (4, nil)", got, err)
+	}
+}
+
+// TestReconcileRestoreMarkerPredecessorHeals is the positive control for the one
+// legitimate local-ahead window: a restore that committed its marker but failed
+// to publish it is healed to the committed marker, because the marker proves the
+// older remote head is its direct predecessor.
+func TestReconcileRestoreMarkerPredecessorHeals(t *testing.T) {
+	ctx := context.Background()
+	batchID := i32(6112)
+	const depth = 20
+	rng := rand.New(rand.NewSource(41))
+	items := buildRestoreItems(rng, 120, 4)
+	sink := snapshotInto(t, batchID, depth, items)
+	origHead, _, _ := sink.ReadHead(ctx, batchID)
+
+	failPublish := true
+	sink.BeforePublish = func(context.Context) error {
+		if failPublish {
+			return errors.New("publish down")
+		}
+		return nil
+	}
+	db, _ := newIssuerTestDBAt(t)
+	insertBatchRow(t, db, batchID, depth, nil)
+	svc := NewService(db, Options{})
+	res, err := svc.RestoreBatch(ctx, sink, batchID, RestoreOptions{})
+	if !errors.Is(err, ErrRestoreHeadStale) {
+		t.Fatalf("want ErrRestoreHeadStale, got %v", err)
+	}
+	if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(origHead) {
+		t.Fatal("head moved despite the failed publish")
+	}
+	failPublish = false
+
+	svc2 := NewService(db, Options{})
+	sn := NewSnapshotter(svc2, sink, SnapshotOptions{Every: 1, Now: time.Now})
+	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
+		t.Fatalf("snapshot with nothing pending: %v", err)
+	}
+	head, _, _ := sink.ReadHead(ctx, batchID)
+	if !head.Equal(swarm.NewAddress(res.Head[:])) {
+		t.Fatalf("head %x was not healed to the marker %x", head.Bytes(), res.Head)
 	}
 }

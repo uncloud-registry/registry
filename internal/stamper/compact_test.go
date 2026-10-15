@@ -407,11 +407,16 @@ func TestCompactBatchCrashes(t *testing.T) {
 		assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
 	})
 
-	// The commit became durable but the call failed before the head moved.
+	// Compaction commits snapshot_ref before it publishes. Head reconciliation
+	// heals an older remote head only when a committed restore marker
+	// authenticates it, so a compaction commit that crashed before the publish
+	// must fail closed: the next snapshot refuses rather than republishing the
+	// compacted ref over the head (which still names the replay-equivalent old
+	// chain).
 	for _, pending := range []bool{false, true} {
-		name := "crash after the commit, nothing pending heals the head"
+		name := "crash after the commit, nothing pending fails closed"
 		if pending {
-			name = "crash after the commit, more reservations chain on the new ref"
+			name = "crash after the commit, more reservations fail closed"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -441,14 +446,19 @@ func TestCompactBatchCrashes(t *testing.T) {
 					t.Fatalf("reserve: %v", err)
 				}
 			}
-			if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
-				t.Fatalf("snapshot: %v", err)
+			puts, pubs := sink.puts, sink.publishes
+			if _, err := sn.SnapshotBatch(ctx, batchID, true); !errors.Is(err, ErrSnapshotHeadConflict) {
+				t.Fatalf("snapshot after a compaction crash = %v, want ErrSnapshotHeadConflict", err)
 			}
-			head, _, _ := sink.ReadHead(ctx, batchID)
-			if !pending && !head.Equal(newRef) {
-				t.Fatalf("head %s was not healed to snapshot_ref %s", head, newRef)
+			if sink.puts != puts || sink.publishes != pubs {
+				t.Fatalf("fail-closed snapshot wrote: puts %d->%d publishes %d->%d", puts, sink.puts, pubs, sink.publishes)
 			}
-			assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))
+			if head, _, _ := sink.ReadHead(ctx, batchID); !head.Equal(oldTop) {
+				t.Fatalf("head %s was overwritten; want the old chain %s", head, oldTop)
+			}
+			if _, ref := snapState(t, db, batchID); !swarm.NewAddress(ref).Equal(newRef) {
+				t.Fatalf("committed cursor moved on refusal: ref=%x", ref)
+			}
 		})
 	}
 }
