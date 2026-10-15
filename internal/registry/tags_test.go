@@ -448,6 +448,47 @@ func TestTagsListResolveFailureClassification(t *testing.T) {
 	}
 }
 
+// TestTagsListEarlyDependenciesFailClosed pins the dependencies used before
+// handleTagsList so nil and typed-nil interfaces cannot panic the request.
+func TestTagsListEarlyDependenciesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		disable func(*Handler)
+	}{
+		{name: "nil registries", disable: func(h *Handler) { h.Resolver.Registries = nil }},
+		{name: "typed nil registries", disable: func(h *Handler) { h.Resolver.Registries = (*failingRegistryResolver)(nil) }},
+		{name: "nil authenticator", disable: func(h *Handler) { h.Authenticator = nil }},
+		{name: "typed nil authenticator", disable: func(h *Handler) { h.Authenticator = (*BearerAuthenticator)(nil) }},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			docs := resolve.NewMemoryDocumentStore()
+			feeds := resolve.NewMemoryFeedStore()
+			seedRegistryDocuments(t, docs, feeds)
+			handler, _ := newTestHandler(t, docs, feeds)
+			h := handler.(*Handler)
+			tc.disable(h)
+
+			req := httptest.NewRequest(http.MethodGet, "http://"+testServiceHost+"/v2/backend/api/tags/list", nil)
+			req.Host = testServiceHost
+			recorder := httptest.NewRecorder()
+			h.ServeHTTP(recorder, req)
+
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status %d, want 503 (body %s)", recorder.Code, recorder.Body.String())
+			}
+			code, message := decodeErrorPayload(t, recorder.Body.Bytes())
+			if code != ErrorCodeDependencyUnavailable || message != messageDependencyUnavailable {
+				t.Fatalf("error = (%q, %q), want (%q, %q)", code, message, ErrorCodeDependencyUnavailable, messageDependencyUnavailable)
+			}
+		})
+	}
+}
+
 // TestListOperationLabels pins the bounded operation vocabulary for the two
 // listing routes: the catalog stays "catalog" and tags/list gets its own
 // bounded label rather than "unknown".

@@ -115,7 +115,7 @@ const (
 	ErrorCodeInternal = "UNKNOWN"
 	// ErrorCodeUnsupported is 405: the operation is not supported — an
 	// unsupported method on a supported route, or a documented deferred
-	// operation (catalog, deletion, or cross-repository blob mounting). The
+	// operation (deletion or cross-repository blob mounting). The
 	// response always carries the Allow contract for the route.
 	ErrorCodeUnsupported = "UNSUPPORTED"
 	// ErrorCodeNameUnknown is 404: the requested path is not a known route or

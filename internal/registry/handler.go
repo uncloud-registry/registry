@@ -441,6 +441,10 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeUnsupported(w, allowTags, messageUnsupportedMethod)
 		return
 	}
+	if resource == "tags" && (isNilInterface(h.Resolver.Registries) || isNilInterface(h.Authenticator)) {
+		h.listDependencyFailure(w, r)
+		return
+	}
 
 	registryIdentity, err := h.Resolver.ResolveRegistry(r.Context(), r.Host)
 	if err != nil {
@@ -1430,7 +1434,7 @@ const (
 	messageUnknownPath           = "unknown path"
 	// Fixed, data-free messages for the 405 UNSUPPORTED surface. The generic
 	// form answers an unsupported method on a supported route; the deferred
-	// forms document the deliberately-unimplemented catalog, deletion, and
+	// forms document the deliberately-unimplemented deletion and
 	// cross-repository mounting operations. None carries request data, so the
 	// deferral can never act as an existence oracle.
 	messageUnsupportedMethod = "the requested method is not supported for this resource"
@@ -1465,7 +1469,7 @@ const headerAPIVersion = "Docker-Distribution-API-Version"
 // this registry does not support: the route's Allow contract naming the
 // supported methods, a JSON Distribution error body, and no other data. It is
 // used for both unsupported methods on supported routes and the documented
-// deferred operations (catalog, delete, mount).
+// deferred operations (delete and mount).
 func writeUnsupported(w http.ResponseWriter, allow, message string) {
 	if allow != "" {
 		w.Header().Set("Allow", allow)
