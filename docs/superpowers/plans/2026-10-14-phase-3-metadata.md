@@ -222,6 +222,30 @@ refuse the batch until it succeeds; `OnError` surfaced; one `Service` per databa
 order test (no traffic before `Prewarm` returns), restore then forced snapshot, refusal while a batch
 is restoring.
 
+**3.9 split (decided after auditing the production seams).** There is no production
+`stamper.SegmentSink` yet, so lifecycle wiring cannot be reviewed honestly in one change:
+- **3.9a**: implement the chunk-backed snapshot sink. Snapshot segments use the owning batch and its
+  registry key; the deterministic `registry::{batch}::snapshot` feed is owned by the same registry.
+  Reuse the durable bootstrap feed updater so first publication and hidden-head retries have the
+  same single-writer/create guarantees as every other control-plane feed. Add bounded segment reads,
+  batch-to-registry lookup, deterministic topic tests, and full `SegmentSink` conformance tests.
+- **3.9b**: production lifecycle. Use `MaxTail = 2048` (the maximum stamp request, giving restore
+  margin `MarginForTail(2048) = 5`), build exactly one sink and `Snapshotter` beside the one
+  `Service`, recover empty batches from an existing head, force `SnapshotBatch` after every restore,
+  prewarm after recovery and before either listener, and run/join one snapshot loop. Startup fails
+  closed on an unresolvable or inconsistent head. Surface loop errors through structured logging and
+  a bounded metric. Enable SQLite WAL so long usage reads do not block stamp commits. Tests pin
+  ordering, no listener before readiness, restore-then-snapshot, failure refusal, one-writer reuse,
+  cancellation, and error telemetry.
+- **3.9c**: close/document the non-code preconditions. Re-verify the registry putter deadline and
+  data-free key/signer errors, migration 19/20 deployment, and the older-backup rule. An arbitrary
+  live SQLite backup is not a supported stamper restore source: recovery starts from an empty local
+  reservation log and the authenticated snapshot feed. Refuse detectable local/remote head drift;
+  never overwrite it. The operator must restore with wall clock at or beyond the last issuer time;
+  startup raises the durable timestamp floor to current time before serving. Rerun the 2.6a pop-os
+  measurement before the first real push; that read-only remote step remains approval-gated and does
+  not block merging the local wiring.
+
 ### 3.10 Integration test (opt-in, needs your approval and sBZZ)
 
 Build-tagged test: push an image through a real gateway with a batch owned by the registry key, pull
