@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -324,6 +326,125 @@ func TestTagsListGetOnlyAllowContract(t *testing.T) {
 		if got := resp.Header.Get("Allow"); got != allowTags {
 			t.Errorf("%s: Allow = %q, want %q", method, got, allowTags)
 		}
+	}
+}
+
+// TestTagsListResolveFailureClassification pins that ONLY a conclusively absent
+// repository feed (errors.Is ErrFeedNotFound) is a fixed 404 NAME_UNKNOWN.
+// Every other ResolveRepoState failure class — feed transport/context errors, a
+// resolved feed whose document is missing or malformed, and a document whose
+// repo disagrees with the request — is the fixed data-free retryable 503
+// DEPENDENCY_UNAVAILABLE, and never leaks a marker, document reference, or
+// repository name.
+func TestTagsListResolveFailureClassification(t *testing.T) {
+	t.Parallel()
+
+	const marker = "tags-resolve-marker-abc123"
+
+	mismatchState := func(t *testing.T, repo string) []byte {
+		t.Helper()
+		body, err := json.Marshal(spec.RepoStateDocument{
+			Version:    1,
+			Repo:       repo,
+			Generation: 1,
+			UpdatedAt:  "2026-04-05T12:00:00Z",
+			Tags:       map[string]string{},
+			Manifests:  map[string]spec.ManifestDescriptor{},
+			Blobs:      map[string]spec.BlobDescriptor{},
+		})
+		if err != nil {
+			t.Fatalf("encode mismatch state: %v", err)
+		}
+		return body
+	}
+
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, h *Handler, docs *resolve.MemoryDocumentStore, feeds *resolve.MemoryFeedStore)
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "conclusively absent feed is 404 NAME_UNKNOWN",
+			setup:      func(*testing.T, *Handler, *resolve.MemoryDocumentStore, *resolve.MemoryFeedStore) {},
+			wantStatus: http.StatusNotFound,
+			wantCode:   ErrorCodeNameUnknown,
+		},
+		{
+			name: "feed transport error is 503",
+			setup: func(_ *testing.T, h *Handler, _ *resolve.MemoryDocumentStore, _ *resolve.MemoryFeedStore) {
+				h.Resolver.Feeds = failingFeedResolver{err: fmt.Errorf("feed transport %s", marker)}
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   ErrorCodeDependencyUnavailable,
+		},
+		{
+			name: "context deadline is 503",
+			setup: func(_ *testing.T, h *Handler, _ *resolve.MemoryDocumentStore, _ *resolve.MemoryFeedStore) {
+				h.Resolver.Feeds = failingFeedResolver{err: context.DeadlineExceeded}
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   ErrorCodeDependencyUnavailable,
+		},
+		{
+			name: "resolved feed with missing document is 503",
+			setup: func(_ *testing.T, _ *Handler, _ *resolve.MemoryDocumentStore, feeds *resolve.MemoryFeedStore) {
+				feeds.Feeds[spec.RepoStateFeedRef("0xaliceowner", "ns/tags")] = "missing-doc-ref-" + marker
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   ErrorCodeDependencyUnavailable,
+		},
+		{
+			name: "malformed state is 503",
+			setup: func(_ *testing.T, _ *Handler, docs *resolve.MemoryDocumentStore, feeds *resolve.MemoryFeedStore) {
+				docs.Documents["bad-state-ref-"+marker] = []byte("not-json-" + marker)
+				feeds.Feeds[spec.RepoStateFeedRef("0xaliceowner", "ns/tags")] = "bad-state-ref-" + marker
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   ErrorCodeDependencyUnavailable,
+		},
+		{
+			name: "repo mismatch is 503",
+			setup: func(t *testing.T, _ *Handler, docs *resolve.MemoryDocumentStore, feeds *resolve.MemoryFeedStore) {
+				docs.Documents["mismatch-ref-"+marker] = mismatchState(t, "ns/other")
+				feeds.Feeds[spec.RepoStateFeedRef("0xaliceowner", "ns/tags")] = "mismatch-ref-" + marker
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   ErrorCodeDependencyUnavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			docs := resolve.NewMemoryDocumentStore()
+			feeds := resolve.NewMemoryFeedStore()
+			seedRegistryDocuments(t, docs, feeds)
+
+			handler, _ := newTestHandler(t, docs, feeds)
+			h := handler.(*Handler)
+			// Isolate ResolveRepoState: policy is not the subject here, so allow
+			// the pull and let every failure originate in the resolver.
+			h.PullAuthorizer = &recordingPullAuthorizer{allowed: true}
+			tc.setup(t, h, docs, feeds)
+
+			server := httptest.NewServer(h)
+			defer server.Close()
+
+			resp, body := tagsGet(t, server, "/v2/ns/tags/tags/list", "")
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status %d, want %d (body %s)", resp.StatusCode, tc.wantStatus, body)
+			}
+			code, _ := decodeErrorPayload(t, body)
+			if code != tc.wantCode {
+				t.Fatalf("code %q, want %q (body %s)", code, tc.wantCode, body)
+			}
+			for _, leaked := range []string{marker, "ns/tags", "ns/other", "bad-state-ref", "mismatch-ref", "missing-doc-ref"} {
+				if strings.Contains(string(body), leaked) {
+					t.Fatalf("resolve failure leaked %q: %s", leaked, body)
+				}
+			}
+		})
 	}
 }
 

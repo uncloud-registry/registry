@@ -93,6 +93,29 @@ func catalogGet(t *testing.T, server *httptest.Server, target, bearer string) (*
 	return resp, body
 }
 
+// catalogGetRaw performs a GET against the catalog path and lets the caller
+// mutate the request headers directly, so tests can genuinely send a present
+// but empty, whitespace-only, or repeated Authorization header — none of which
+// catalogGet (which omits an empty bearer) can express.
+func catalogGetRaw(t *testing.T, server *httptest.Server, target string, mutate func(*http.Request)) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, server.URL+target, nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = testServiceHost
+	if mutate != nil {
+		mutate(req)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp, body
+}
+
 // TestCatalogAnonymousListsAllowedRepositories pins the minimal supported
 // catalog: an anonymous request lists every indexed repository the current pull
 // policy grants anonymous, in a JSON envelope with the JSON charset content
@@ -384,6 +407,76 @@ func TestCatalogMalformedBearerIs401NoScope(t *testing.T) {
 		if strings.Contains(ch, "scope=") {
 			t.Errorf("%q: catalog challenge must not carry a repository scope: %q", header, ch)
 		}
+	}
+}
+
+// TestCatalogPresentAuthorizationNeverAnonymous pins that anonymous access to
+// the catalog is reserved for a TRULY ABSENT Authorization header: a present
+// header — empty, whitespace-only, or repeated — is a presented credential and
+// must fail the fixed scope-free 401 rather than silently becoming anonymous or
+// selecting one of several values. No scope or raw credential may appear in the
+// response.
+func TestCatalogPresentAuthorizationNeverAnonymous(t *testing.T) {
+	t.Parallel()
+
+	docs := resolve.NewMemoryDocumentStore()
+	feeds := resolve.NewMemoryFeedStore()
+	seedRegistryDocuments(t, docs, feeds)
+	seedRepoIndex(t, docs, feeds, "0xaliceowner", testServiceHost, "backend/api")
+
+	handler, issuer := newTestHandler(t, docs, feeds)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	// A structurally valid credential, so a repeated header whose FIRST value
+	// is valid must still fail 401 instead of being authenticated.
+	valid := registryBearer(t, issuer, auth.AnonymousSubject, testServiceHost, "backend/api", []auth.Action{auth.ActionPull}, time.Hour)
+	if !strings.HasPrefix(valid, "Bearer ") {
+		t.Fatalf("expected a Bearer credential, got %q", valid)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*http.Request)
+	}{
+		{name: "present empty", mutate: func(r *http.Request) { r.Header.Add("Authorization", "") }},
+		{name: "present whitespace only", mutate: func(r *http.Request) { r.Header.Add("Authorization", "   ") }},
+		{name: "repeated valid first", mutate: func(r *http.Request) {
+			r.Header.Add("Authorization", valid)
+			r.Header.Add("Authorization", "Bearer secret-two")
+		}},
+		{name: "repeated empty then credential", mutate: func(r *http.Request) {
+			r.Header.Add("Authorization", "")
+			r.Header.Add("Authorization", "Bearer secret-two")
+		}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := catalogGetRaw(t, server, "/v2/_catalog", tc.mutate)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status %d, want 401 (body %s)", resp.StatusCode, body)
+			}
+			code, _ := decodeErrorPayload(t, body)
+			if code != "UNAUTHORIZED" {
+				t.Fatalf("code %q, want UNAUTHORIZED", code)
+			}
+			ch := resp.Header.Get("WWW-Authenticate")
+			if !strings.Contains(ch, "realm=") || !strings.Contains(ch, "service=") {
+				t.Fatalf("challenge %q missing realm/service", ch)
+			}
+			if strings.Contains(ch, "scope=") {
+				t.Fatalf("catalog challenge must not carry a scope: %q", ch)
+			}
+			if strings.Contains(string(body), "repositories") {
+				t.Fatalf("presented credential returned a catalog body: %s", body)
+			}
+			for _, leaked := range []string{valid, "secret-two"} {
+				if leaked != "" && (strings.Contains(string(body), leaked) || strings.Contains(ch, leaked)) {
+					t.Fatalf("credential leaked: body=%q challenge=%q", body, ch)
+				}
+			}
+		})
 	}
 }
 

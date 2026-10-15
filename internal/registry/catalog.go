@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/uncloud-registry/registry/internal/auth"
 	"github.com/uncloud-registry/registry/internal/observability"
@@ -95,15 +94,23 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	h.writeCatalogPage(w, r, allowed, nRaw, nPresent, last)
 }
 
-// catalogPrincipal resolves the caller's principal for the catalog: no
-// Authorization header at all is the anonymous principal; a PRESENTED
-// credential must validate through the identity-only capability, and any
-// failure is a fixed 401 with a realm+service challenge that grants no scope.
+// catalogPrincipal resolves the caller's principal for the catalog. Anonymous
+// access is reserved for a TRULY ABSENT Authorization header: the presence and
+// number of header values are inspected, never their trimmed content, so a
+// present-but-empty or whitespace-only value is still a PRESENTED credential
+// that must validate through the identity-only capability and otherwise fails
+// the fixed scope-free 401. A repeated Authorization header is ambiguous and
+// fails closed the same way rather than selecting one value.
 func (h *Handler) catalogPrincipal(w http.ResponseWriter, r *http.Request, registryIdentity resolve.RegistryIdentity) (auth.Principal, bool) {
-	authorization := r.Header.Get("Authorization")
-	if strings.TrimSpace(authorization) == "" {
+	authorizations := r.Header.Values("Authorization")
+	if len(authorizations) == 0 {
 		return auth.Principal{Subject: auth.AnonymousSubject}, true
 	}
+	if len(authorizations) != 1 {
+		h.writeCatalogUnauthorized(w, registryIdentity)
+		return auth.Principal{}, false
+	}
+	authorization := authorizations[0]
 	if isNilInterface(h.Authenticator) {
 		h.writeCatalogUnauthorized(w, registryIdentity)
 		return auth.Principal{}, false
@@ -224,7 +231,16 @@ func (h *Handler) handleTagsList(w http.ResponseWriter, r *http.Request, registr
 
 	state, err := h.Resolver.ResolveRepoState(r.Context(), registryIdentity, repo)
 	if err != nil {
-		writeError(w, http.StatusNotFound, ErrorCodeNameUnknown, messageRepositoryNotFound)
+		// Only a conclusively absent repository FEED is a fixed 404. Every
+		// other failure — feed transport/context errors, a resolved feed whose
+		// document is missing or malformed, and a document whose repo disagrees
+		// with the request — is an infrastructure failure and must collapse to
+		// the fixed data-free retryable dependency surface, never its raw detail.
+		if errors.Is(err, resolve.ErrFeedNotFound) {
+			writeError(w, http.StatusNotFound, ErrorCodeNameUnknown, messageRepositoryNotFound)
+			return
+		}
+		h.listDependencyFailure(w, r)
 		return
 	}
 
