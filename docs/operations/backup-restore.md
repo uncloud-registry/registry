@@ -209,21 +209,32 @@ non-negotiable rules beyond the generic backup/restore contract above. These
 rules apply to the ChunkStore/gateway backend (the local HTTP stamp service);
 the Bee-only backend signs feeds itself and has no local stamper state.
 
-### Restore source (never an arbitrary live SQLite copy)
+### Restore source and the two recovery cases
 
-- An arbitrary or older **live** SQLite copy is **not a supported stamper
-  restore source**. A point-in-time copy can predate reservations already
-  burned and stamps already issued, so replaying it would re-issue a slot the
-  network already holds. A supported restore is the `backup.sh` archive
-  (`VACUUM INTO`, `verify-backup.sh`-clean) restored to a fresh, drained
-  destination.
-- **Stamper recovery starts from an empty local reservation log plus the
-  authenticated snapshot feed.** On startup, `StamperRuntime.Start` restores
-  each batch from the snapshot segments in the gateway feed, forces a fresh
-  snapshot, raises the clock floor, and prewarms — all before either listener
-  binds. Detecting that the local head and the gateway's authenticated head
-  disagree is a hard failure (`ErrSnapshotHeadConflict`/`ErrRestoreHeadStale`
-  classes), never an overwrite.
+The stamper's durable state is only meaningful together with the authenticated
+remote snapshot head the gateway serves. There are two recovery paths and they
+are **not** interchangeable. An arbitrary or older **live** SQLite copy is a
+supported source in neither case.
+
+1. **Archive restore, in place — supported only when it still reconciles.** A
+   `backup.sh` archive (`VACUUM INTO`, `verify-backup.sh`-clean) restored to a
+   fresh, drained destination is the only supported file-level source. It is
+   usable **only if** its local state (`stamp_items`, `stamp_floors`,
+   `stamp_clock`, `stamp_batches.snapshot_seq`/`snapshot_ref`) still reconciles
+   **exactly** with the authenticated remote head. Startup compares the local
+   head against the gateway's authenticated head before serving and **refuses**
+   on any disagreement (`ErrSnapshotHeadConflict`/`ErrRestoreHeadStale`
+   classes) — it never overwrites. An older archive whose sequence or
+   high-water lag reservations the network has since burned does **not**
+   reconcile and will not start: never restore an older archive expecting it to
+   recover or start.
+
+2. **Empty-log remote rebuild — a separate procedure, not an archive restore.**
+   Rebuilding from the authenticated snapshot feed alone, starting from an
+   **empty** local reservation log, is a distinct recovery path. It is **not**
+   achieved by restoring a full database archive and is **not implemented**
+   here; do not describe an archive restore as this procedure. It is tracked
+   with the deferred reference-stack drill.
 
 ### Never rewrite immutable stamper state
 
@@ -234,24 +245,43 @@ Never `DELETE`, `UPDATE`, `REPLACE`, or copy back any of:
 - `stamp_clock` — the persisted timestamp high-water mark.
 - `stamp_batches.snapshot_seq` / `snapshot_ref` — the durable snapshot cursor.
 
-Schema triggers reject these mutations even from direct SQL
-(`stamp_items_no_update`/`_no_delete`/`_no_replace_*`,
-`stamp_floors_no_update`/`_no_delete`/`_no_replace`/`_epoch_strict`,
-`stamp_clock_no_update`/`_no_delete`/`_no_replace`,
-`stamp_batches_guard_params`/`_snapshot_seq_forward`). To "roll back", do not
-clear rows: restore the whole database from a verified archive and let startup
-recover, or restore the gateway-side feed/snapshot state. `restore.sh` installs
-the archive verbatim and only ever opens the restored databases read-only for
-its readiness checks, so it never destructively clears stamper state.
+Schema triggers enforce part of this even from direct SQL, but only part:
+
+- `stamp_items` and `stamp_floors` are fully immutable
+  (`stamp_items_no_update`/`_no_delete`/`_no_replace_*`,
+  `stamp_floors_no_update`/`_no_delete`/`_no_replace`/`_epoch_strict`).
+- `stamp_clock` may only strictly increase and is never deleted or replaced
+  (`stamp_clock_no_update`/`_no_delete`/`_no_replace`).
+- `stamp_batches` parameters are frozen (`stamp_batches_guard_params`/
+  `_no_replace`) and `expires_at` may only move later or from NULL to a value
+  (`stamp_batches_expires_at_forward`).
+- The snapshot cursor may only move **forward**:
+  `stamp_batches_snapshot_seq_forward` rejects a **decrease** of
+  `snapshot_seq`, but it deliberately **permits** the application's forward
+  update. `snapshot_ref` has no trigger at all. Both fields are written by the
+  application snapshotter; their integrity comes from application
+  reconciliation plus the fail-closed startup head check above, **not** from
+  the database.
+
+The "never modify manually" rule therefore still applies to every field above
+even where a trigger would not stop you. To "roll back", do not clear rows:
+restore the whole database from a verified archive and let startup recover, or
+restore the gateway-side feed/snapshot state. `restore.sh` installs the archive
+verbatim and only ever opens the restored databases read-only for its readiness
+checks, so it never destructively clears stamper state.
 
 ### Wall clock at or beyond the last issuer time
 
-- The restore host's wall clock **must be at or beyond the last issuer time**.
-  Startup persists a current-time `stamp_clock` high-water mark
-  (`Service.RaiseClockFloor`) before prewarm and before any listener serves, so
-  a stamp issued after restart is always newer than any stamp Bee already holds
-  for a slot. A host clock far behind the last issuer time makes the floor
-  raise fail closed rather than issue an older stamp.
+- The restore host's wall clock is an **operator-enforced prerequisite**, not
+  something startup can verify. `Service.RaiseClockFloor` only ever **raises**
+  the durable `stamp_clock` floor to `max(existing high-water, current wall
+  clock)` before prewarm and before any listener serves. It **returns success
+  when the persisted high-water is already ahead** of the host clock, and it
+  cannot tell that a restored database predates timestamps issued after its
+  backup — such a database simply has no record of them. A clock gap across an
+  older restore is therefore **undetectable at startup**; only the operator
+  prevents it. Confirm the host clock is at or beyond the last issuer time
+  before starting a restore.
 
 ### Confirm migrations 19 and 20 before enabling writes
 
@@ -274,12 +304,18 @@ traffic. A startup that cannot migrate exits before serving.
 ### Exactly one process/container per control-plane database
 
 - Exactly **one** process/container may mount or use a control-plane database.
-  `OpenSQLite` takes a nonblocking process-lifetime advisory lock on the
-  stable `<database-file>.lock` sidecar; a second live process fails closed at
+  `OpenSQLite` canonicalizes the database path (percent-decodes `file:` URIs
+  and resolves symlinks) and takes a nonblocking process-lifetime `flock` on
+  the adjacent `<canonical-database-file>.lock` sidecar, **on the same shared
+  database filesystem** — never a process-private temp path, so containers that
+  share the database volume still contend. A second live process fails closed at
   startup with a fixed, data-free error before any migration or stamper work.
-  The lock is released on `Store.Close`. `restore.sh`'s `lsof` guard is a
-  courtesy pre-check; the runtime lock is the enforcement backstop, so a
-  misconfigured second replica cannot corrupt stamper state.
+  A database file with more than one hard link (`nlink != 1`) is refused
+  fail-closed rather than locked, because an adjacent sidecar cannot be shared
+  by hard links that live in different directories. The lock is released on
+  `Store.Close`. `restore.sh`'s `lsof` guard is a courtesy pre-check; the
+  runtime lock is the enforcement backstop, so a misconfigured second replica
+  cannot corrupt stamper state.
 
 ### Predeployment readiness checklist (read-only)
 

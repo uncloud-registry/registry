@@ -1,13 +1,17 @@
+//go:build linux || darwin
+
 package controlplane
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -122,17 +126,17 @@ func TestDBFileLockDistinctFilesIndependent(t *testing.T) {
 }
 
 // TestDBFileLockMemoryExempt proves SQLite memory databases are exempt from the
-// file lock: a memory DSN still opens even while the sidecar lock for the
-// would-be file path is held by another owner.
+// file lock: a memory DSN still opens even while the backing file whose name it
+// borrows is held by another owner.
 func TestDBFileLockMemoryExempt(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "memdb")
-	lockFile, err := os.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := os.OpenFile(base, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		t.Fatalf("create sidecar: %v", err)
+		t.Fatalf("create backing file: %v", err)
 	}
 	defer lockFile.Close()
 	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		t.Fatalf("hold sidecar lock: %v", err)
+		t.Fatalf("hold backing file lock: %v", err)
 	}
 	defer func() { _ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN) }()
 
@@ -189,5 +193,177 @@ func TestDBFileLockErrorIsFixedAndDataFree(t *testing.T) {
 	}
 	if strings.Contains(out, distinctive) {
 		t.Fatalf("the lock error must never contain the database path; output:\n%s", out)
+	}
+}
+
+// TestDBFileLockSymlinkAliasConflicts proves the lock is keyed by stable file
+// identity, not by textual path: a symlink to the owned database names the same
+// inode and must contend at the OS boundary.
+func TestDBFileLockSymlinkAliasConflicts(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.sqlite")
+	link := filepath.Join(dir, "alias.sqlite")
+	store := mustOpenStore(t, target)
+	defer func() { _ = store.Close() }()
+
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	if out := runDBFileLockHelper(t, "open", link); !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("a symlink alias must collide on the same lock; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockHardLinkRefusedFailClosed proves a multi-link database is
+// refused fail-closed and data-free instead of being locked under an adjacent
+// sidecar it cannot share across directories. A hard link introduced after the
+// owner opened the database must make every subsequent open (including the very
+// same path) fail before any migration runs.
+func TestDBFileLockHardLinkRefusedFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.sqlite")
+	link := filepath.Join(dir, "hardlink.sqlite")
+	store := mustOpenStore(t, target)
+	defer func() { _ = store.Close() }()
+
+	if err := os.Link(target, link); err != nil {
+		t.Fatalf("create hard link: %v", err)
+	}
+	if _, err := OpenSQLite(target); err == nil {
+		t.Fatal("a multi-link database must be refused even via its original path")
+	} else if errors.Is(err, ErrControlPlaneDatabaseLocked) {
+		t.Fatalf("multi-link refusal must not masquerade as contention: %v", err)
+	} else if strings.Contains(err.Error(), target) {
+		t.Fatalf("multi-link refusal must be data-free, got %q", err.Error())
+	}
+
+	out := runDBFileLockHelper(t, "open", link)
+	if strings.Contains(out, "RESULT=OPEN") {
+		t.Fatalf("a hard-link alias must never open the database; helper output:\n%s", out)
+	}
+	if strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("a hard-link alias must be refused, not reported as contention; helper output:\n%s", out)
+	}
+	if !strings.Contains(out, "RESULT=ERROR") {
+		t.Fatalf("a hard-link alias must fail closed; helper output:\n%s", out)
+	}
+	if strings.Contains(out, link) {
+		t.Fatalf("the refusal must never contain the database path; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockSidecarAdjacentToDatabase proves the sidecar lives on the shared
+// database filesystem next to the canonical database file, not in a
+// process-private temporary directory (which containers may not share).
+func TestDBFileLockSidecarAdjacentToDatabase(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adjacent.sqlite")
+	store := mustOpenStore(t, path)
+	defer func() { _ = store.Close() }()
+
+	if store.lock == nil {
+		t.Fatal("file-backed store must hold a lock")
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("resolve database path: %v", err)
+	}
+	want := real + ".lock"
+	if store.lock.sidecar != want {
+		t.Fatalf("sidecar must be adjacent to the canonical database: got %q want %q", store.lock.sidecar, want)
+	}
+	if filepath.Dir(store.lock.sidecar) != filepath.Dir(real) {
+		t.Fatalf("sidecar must share the database directory: got %q want dir %q", store.lock.sidecar, filepath.Dir(real))
+	}
+}
+
+// TestDBFileLockPercentEncodedAliasConflicts proves a percent-encoded file: URI
+// that decodes to the owned path is recognised as the same database rather than
+// being treated as a distinct (literal '%'-containing) filename.
+func TestDBFileLockPercentEncodedAliasConflicts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db with space.sqlite")
+	store := mustOpenStore(t, path)
+	defer func() { _ = store.Close() }()
+
+	encoded := "file:" + strings.ReplaceAll(url.PathEscape(path), "%2F", "/")
+	if out := runDBFileLockHelper(t, "open", encoded); !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("a percent-encoded URI alias must collide on the same lock; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockMalformedURIFailsClosedDataFree proves malformed or unsupported
+// file: URI forms fail closed with a fixed, data-free error instead of opening.
+func TestDBFileLockMalformedURIFailsClosedDataFree(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "malformed-canary.sqlite")
+	for _, dsn := range []string{
+		"file:" + path + "?mode=%zz",
+		"file://authority" + path,
+	} {
+		_, err := OpenSQLite(dsn)
+		if err == nil {
+			t.Fatalf("malformed DSN %q must fail closed", dsn)
+		}
+		if strings.Contains(err.Error(), path) {
+			t.Fatalf("DSN error must be data-free, got %q", err.Error())
+		}
+	}
+}
+
+// TestDBFileLockSharedProcessRefcount proves same-process multi-handle
+// compatibility and correct refcounting: two handles share one OS lock, the
+// lock survives closing either handle, and is released only after the last.
+func TestDBFileLockSharedProcessRefcount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "refcount.sqlite")
+	first := mustOpenStore(t, path)
+	second := mustOpenStore(t, path)
+
+	if first.lock == nil || second.lock == nil || first.lock != second.lock {
+		t.Fatal("two in-process handles must share one lock")
+	}
+	if out := runDBFileLockHelper(t, "open", path); !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("shared handles must still hold the lock; helper output:\n%s", out)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+	if out := runDBFileLockHelper(t, "open", path); !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("lock must survive the first close out of two; helper output:\n%s", out)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("close second: %v", err)
+	}
+	if out := runDBFileLockHelper(t, "open", path); !strings.Contains(out, "RESULT=OPEN") {
+		t.Fatalf("lock must release after the last close; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockConcurrentCloseIsSafe proves concurrent Close calls on shared
+// in-process handles neither double-release nor deadlock: the lock ends open
+// for the next process and all Closes return without error.
+func TestDBFileLockConcurrentCloseIsSafe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent-close.sqlite")
+	const handles = 4
+	stores := make([]*Store, handles)
+	for i := range stores {
+		stores[i] = mustOpenStore(t, path)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, handles)
+	for i := range stores {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = stores[i].Close()
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent close %d: %v", i, err)
+		}
+	}
+	if out := runDBFileLockHelper(t, "open", path); !strings.Contains(out, "RESULT=OPEN") {
+		t.Fatalf("lock must be fully released after concurrent closes; helper output:\n%s", out)
 	}
 }

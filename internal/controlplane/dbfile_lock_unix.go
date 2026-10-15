@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux || darwin
 
 package controlplane
 
@@ -29,4 +29,19 @@ func flockAcquire(f *os.File) error {
 // flockRelease drops the advisory lock held on f.
 func flockRelease(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
+}
+
+// requireSingleDBLink fails closed if path has hard links other than the one
+// directory entry we intend to lock. An adjacent sidecar cannot be shared by
+// hard links in different directories, so a multi-link database is refused
+// rather than silently accepted under one of its names.
+func requireSingleDBLink(path string) error {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return errDBFileLockUnavailable
+	}
+	if st.Nlink != 1 {
+		return errDBFileLockUnavailable
+	}
+	return nil
 }
