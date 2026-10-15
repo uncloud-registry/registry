@@ -9,8 +9,9 @@ import (
 
 // ErrUnknownStampBatch is the fixed, data-free class for a stamp batch this
 // control plane does not know: there is no stamp_batches row for it. It never
-// carries a batch id, SQL text, or any other data. A registry whose stamp batch
-// row is missing (an inconsistent database) collapses to the same class.
+// carries a batch id, SQL text, or any other data. A stamp_batches row whose
+// owning registry cannot be read (a missing or broken registry row) is NOT this
+// class: the batch IS known, so that is a lookup failure (errStampBatchLookup).
 var ErrUnknownStampBatch = errors.New("stamp batch is not known")
 
 // errStampBatchLookup is the fixed, data-free class for a stamp batch ownership

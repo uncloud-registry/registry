@@ -331,7 +331,7 @@ func TestChunkSnapshotSinkReadHeadAbsentVsDependency(t *testing.T) {
 
 	absent := *w.sink
 	absent.Resolve = feedResolverFunc(func(context.Context, string) (string, error) {
-		return "", fmt.Errorf("gateway down: %w", resolve.ErrFeedNotFound)
+		return "", fmt.Errorf("resolve feed: %w", resolve.ErrFeedNotFound)
 	})
 	head, ok, err := absent.ReadHead(ctx, w.batchID)
 	if err != nil || ok || !head.Equal(swarm.ZeroAddress) {

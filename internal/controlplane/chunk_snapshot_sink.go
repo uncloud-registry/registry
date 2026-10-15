@@ -24,20 +24,6 @@ type snapshotDocumentStore interface {
 	ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error)
 }
 
-const (
-	// snapshotSegmentHeaderBytes is the stamper root-segment header size.
-	snapshotSegmentHeaderBytes = 89
-	// snapshotCompactMaxEntries is the stamper default compaction segment size
-	// (65,536 entries). The read bound must cover the largest segment a
-	// production compaction can write.
-	snapshotCompactMaxEntries = 65536
-	// defaultSnapshotSegmentBytes is the bound applied when the sink is not
-	// configured with one: header plus the largest compaction segment.
-	defaultSnapshotSegmentBytes = int64(snapshotSegmentHeaderBytes) + int64(snapshotCompactMaxEntries)*segmentEntryBytes
-	// segmentEntryBytes is the size of one address in a segment.
-	segmentEntryBytes = 32
-)
-
 // ChunkSnapshotSink is the production stamper.SegmentSink over the chunk
 // network. It stores segments through the registry-scoped object store (stamped
 // with the batch's owning registry key) and publishes the per-batch head through
@@ -50,8 +36,9 @@ const (
 // owner is that registry's feed-owner address, exactly as every other
 // control-plane feed.
 //
-// All four methods fail closed on a nil or typed-nil dependency, validate
-// before any side effect, and return data-free errors: no batch id, reference,
+// All four methods fail closed on a nil or typed-nil dependency or invalid
+// configuration (a negative MaxSegmentBytes), validate before any side effect,
+// and return data-free errors: no batch id, reference,
 // registry slug, gateway URL, or key material ever crosses this boundary. The
 // classes callers act on (context cancellation/deadline, a missing segment,
 // feed outcomes) are preserved through errors.Is.
@@ -67,7 +54,8 @@ type ChunkSnapshotSink struct {
 	// Resolve reads the deterministic snapshot feed head back.
 	Resolve FeedResolver
 	// MaxSegmentBytes bounds a segment upload and a segment read. Zero selects
-	// defaultSnapshotSegmentBytes.
+	// stamper.DefaultMaxSegmentBytes. A negative value is invalid configuration
+	// and fails closed (it never selects the default).
 	MaxSegmentBytes int64
 }
 
@@ -84,33 +72,45 @@ var errSnapshotSinkNotConfigured = errors.New("chunk snapshot sink is not config
 // is not a conclusive absence or a context outcome.
 var errSnapshotRead = errors.New("chunk snapshot sink: read segment failed")
 
-// errSnapshotBadRef is the fixed, data-free class for a malformed, zero, or
-// non-32-byte reference.
+// errSnapshotBadRef is the fixed, data-free class for a malformed,
+// non-canonical, zero, or non-32-byte reference.
 var errSnapshotBadRef = errors.New("chunk snapshot sink: invalid reference")
 
-// configured reports whether every dependency the sink needs is present. A nil
-// or typed-nil dependency fails closed (no panic).
+// errSnapshotSinkBadBound is the fixed, data-free class for invalid
+// configuration: a negative MaxSegmentBytes. Only zero selects the default.
+var errSnapshotSinkBadBound = errors.New("chunk snapshot sink: invalid segment bound")
+
+// configured reports whether every dependency the sink needs is present and its
+// configuration is valid. A nil or typed-nil dependency fails closed (no
+// panic); a negative MaxSegmentBytes is invalid and also fails closed.
 func (s *ChunkSnapshotSink) configured() error {
 	if s == nil || s.Store == nil || s.Store.DB == nil ||
 		isNilDependency(s.Objects) || isNilDependency(s.Feeds) || isNilDependency(s.Resolve) {
 		return errSnapshotSinkNotConfigured
 	}
+	if s.MaxSegmentBytes < 0 {
+		return errSnapshotSinkBadBound
+	}
 	return nil
 }
 
-// maxSegmentBytes is the effective per-segment bound.
+// maxSegmentBytes is the effective per-segment bound. Zero selects the default;
+// configured() has already rejected a negative bound.
 func (s *ChunkSnapshotSink) maxSegmentBytes() int64 {
 	if s.MaxSegmentBytes > 0 {
 		return s.MaxSegmentBytes
 	}
-	return defaultSnapshotSegmentBytes
+	return stamper.DefaultMaxSegmentBytes
 }
 
-// PutSegment decodes and validates the segment for batchID before any write,
-// resolves the batch's owning registry from the durable table, uploads the
-// segment through PutForRegistry with that registry's key, and returns the
-// strict 32-byte Swarm reference. A malformed, oversized, mismatched, unknown,
-// or foreign segment has ZERO side effects.
+// PutSegment enforces the effective byte cap BEFORE DecodeSegment, then decodes
+// and validates the segment for batchID before any write, resolves the batch's
+// owning registry from the durable table, uploads the segment through
+// PutForRegistry with that registry's key, and returns the strict 32-byte Swarm
+// reference. The cap runs first because DecodeSegment allocates from the
+// declared entry count: a hostile oversized buffer is refused without decoding
+// or allocating. A malformed, oversized, mismatched, unknown, or foreign
+// segment has ZERO side effects.
 func (s *ChunkSnapshotSink) PutSegment(ctx context.Context, batchID [32]byte, data []byte) (swarm.Address, error) {
 	if err := s.configured(); err != nil {
 		return swarm.ZeroAddress, err
@@ -118,15 +118,15 @@ func (s *ChunkSnapshotSink) PutSegment(ctx context.Context, batchID [32]byte, da
 	if err := ctx.Err(); err != nil {
 		return swarm.ZeroAddress, err
 	}
+	if int64(len(data)) > s.maxSegmentBytes() {
+		return swarm.ZeroAddress, fmt.Errorf("%w: segment is %d bytes", stamper.ErrBadSegment, len(data))
+	}
 	seg, err := stamper.DecodeSegment(data, batchID)
 	if err != nil {
 		return swarm.ZeroAddress, err
 	}
 	if seg.BatchID != batchID {
 		return swarm.ZeroAddress, fmt.Errorf("%w: embedded batch id mismatch", stamper.ErrBadSegment)
-	}
-	if int64(len(data)) > s.maxSegmentBytes() {
-		return swarm.ZeroAddress, fmt.Errorf("%w: segment is %d bytes", stamper.ErrBadSegment, len(data))
 	}
 	reg, err := s.Store.FindRegistryByStampBatch(ctx, batchID)
 	if err != nil {
@@ -187,7 +187,7 @@ func (s *ChunkSnapshotSink) ReadHead(ctx context.Context, batchID [32]byte) (swa
 	feed := spec.SnapshotFeedRef(reg.FeedOwnerAddress, batchID)
 	ref, err := s.Resolve.ResolveFeed(ctx, feed)
 	if err != nil {
-		if errors.Is(err, resolve.ErrFeedNotFound) {
+		if isConclusiveFeedAbsence(err) {
 			return swarm.ZeroAddress, false, nil
 		}
 		return swarm.ZeroAddress, false, snapshotDataFree("resolve head", err)
@@ -221,13 +221,22 @@ func (s *ChunkSnapshotSink) ReadSegment(ctx context.Context, ref swarm.Address) 
 	return data, nil
 }
 
-// parseSnapshotRef decodes a canonical 64-hex reference to its 32 bytes.
+// parseSnapshotRef decodes a canonical reference to its 32 bytes. Only exactly
+// 64 LOWERCASE hex is accepted (the canonical form the object store and the
+// feed reader emit); an all-zero reference is never a valid segment or head.
 func parseSnapshotRef(ref string) (swarm.Address, error) {
-	if len(ref) != 64 || !isHexString(ref) {
-		return swarm.ZeroAddress, errSnapshotBadRef
-	}
 	raw, err := hex.DecodeString(ref)
 	if err != nil || len(raw) != 32 {
+		return swarm.ZeroAddress, errSnapshotBadRef
+	}
+	// hex.DecodeString accepts mixed case; re-encoding and requiring an exact
+	// match enforces the single canonical lowercase spelling.
+	if hex.EncodeToString(raw) != ref {
+		return swarm.ZeroAddress, errSnapshotBadRef
+	}
+	var addr [32]byte
+	copy(addr[:], raw)
+	if addr == ([32]byte{}) {
 		return swarm.ZeroAddress, errSnapshotBadRef
 	}
 	return swarm.NewAddress(raw), nil
@@ -260,6 +269,32 @@ func snapshotReadError(err error) error {
 	default:
 		return errSnapshotRead
 	}
+}
+
+// isConclusiveFeedAbsence reports whether err is a CONCLUSIVE feed-not-found
+// with no stronger context or dependency class alongside it. A feed resolver
+// wraps resolve.ErrFeedNotFound for a definitively absent feed; only that
+// class, alone, means "absent". A concurrent cancellation/deadline or any
+// dependency sentinel makes the outcome ambiguous, so it must surface as an
+// error rather than masquerade as an absent head.
+func isConclusiveFeedAbsence(err error) bool {
+	if !errors.Is(err, resolve.ErrFeedNotFound) {
+		return false
+	}
+	for _, stronger := range []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		docstore.ErrOutcomeUnknown,
+		docstore.ErrFeedConflict,
+		registryswarm.ErrFeedAlreadyExists,
+		resolve.ErrDocumentNotFound,
+		resolve.ErrUploaderPreSideEffect,
+	} {
+		if errors.Is(err, stronger) {
+			return false
+		}
+	}
+	return true
 }
 
 // snapshotSinkError carries a FIXED message plus the sentinel that classifies

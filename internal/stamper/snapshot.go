@@ -79,7 +79,20 @@ const (
 	// defaultMaxSegments bounds a chain walk when the caller passes a
 	// non-positive limit.
 	defaultMaxSegments = 4096
+
+	// DefaultCompactSegmentEntries is the production default entry count a
+	// compaction segment merges and the entry count of the LARGEST segment the
+	// snapshotter writes. NewSnapshotter fills
+	// SnapshotOptions.CompactSegmentEntries from this one constant.
+	DefaultCompactSegmentEntries = 65536
 )
+
+// DefaultMaxSegmentBytes is the largest encoded snapshot segment the production
+// default writer can emit: one root header plus the default compact entry count
+// at the fixed entry size. It is DERIVED from the segment layout constants, so
+// a consumer's read bound can never drift from the wire format. It is exported
+// (int64) for the bounded segment readers.
+const DefaultMaxSegmentBytes = int64(segmentHeaderRoot) + int64(DefaultCompactSegmentEntries)*int64(segmentEntrySize)
 
 // badSegment builds an ErrBadSegment-wrapping error without ever including
 // segment bytes.
@@ -88,8 +101,10 @@ func badSegment(format string, args ...any) error {
 }
 
 // validateSegment enforces the layout rules shared by the encoder and decoder.
-// count is the declared/actual entry count; s.Entries is not consulted.
-func validateSegment(s Segment, count int) error {
+// count is the declared/actual entry count; s.Entries is not consulted. It is
+// uint64 so a hostile 32-bit declared count never narrows or wraps before the
+// checks below.
+func validateSegment(s Segment, count uint64) error {
 	if s.FirstSeq == 0 {
 		return badSegment("first seq is zero")
 	}
@@ -128,7 +143,7 @@ func validateSegment(s Segment, count int) error {
 // integers big-endian. It validates the same rules the decoder enforces.
 func EncodeSegment(s Segment) ([]byte, error) {
 	count := len(s.Entries)
-	if err := validateSegment(s, count); err != nil {
+	if err := validateSegment(s, uint64(count)); err != nil {
 		return nil, err
 	}
 	root := s.Root != nil
@@ -224,7 +239,7 @@ func DecodeSegment(data []byte, batchID [32]byte) (Segment, error) {
 	if s.BatchID != batchID {
 		return Segment{}, badSegment("batch id mismatch")
 	}
-	if err := validateSegment(s, int(count)); err != nil {
+	if err := validateSegment(s, uint64(count)); err != nil {
 		return Segment{}, err
 	}
 
