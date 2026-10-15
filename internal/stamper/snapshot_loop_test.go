@@ -354,6 +354,109 @@ func TestSnapshotRunCompacts(t *testing.T) {
 	}
 }
 
+// TestSnapshotRunSuppressesLoopContextCancellation proves a normal shutdown does
+// not report an error through OnError: cancellation returned by the lister or by
+// an in-flight SnapshotBatch after the loop context ended is not a failure,
+// while an independent cancellation-like dependency error is still reported
+// while the loop context is live.
+func TestSnapshotRunSuppressesLoopContextCancellation(t *testing.T) {
+	t.Run("lister cancellation", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		svc := NewService(db, Options{})
+		var calls int32
+		sn := NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{
+			Every:   1,
+			OnError: func([32]byte, error) { atomic.AddInt32(&calls, 1) },
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan struct{})
+		var once sync.Once
+		done := make(chan error, 1)
+		go func() {
+			done <- sn.Run(ctx, func(c context.Context) ([][32]byte, error) {
+				once.Do(func() { close(entered) })
+				<-c.Done()
+				return nil, c.Err()
+			}, 5*time.Millisecond)
+		}()
+		<-entered
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if got := atomic.LoadInt32(&calls); got != 0 {
+			t.Fatalf("OnError called %d times during a clean shutdown, want 0", got)
+		}
+	})
+
+	t.Run("in-flight snapshot cancellation", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		batchID := i32(9401)
+		insertBatchRow(t, db, batchID, 20, nil)
+		seedItems(t, db, batchID, 2)
+		svc := NewService(db, Options{})
+		sink := &blockingSink{
+			MemorySink: &MemorySink{},
+			entered:    make(chan struct{}),
+			release:    make(chan struct{}),
+		}
+		var calls int32
+		sn := NewSnapshotter(svc, sink, SnapshotOptions{
+			Every:   1,
+			OnError: func([32]byte, error) { atomic.AddInt32(&calls, 1) },
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- sn.Run(ctx, func(context.Context) ([][32]byte, error) {
+				return [][32]byte{batchID}, nil
+			}, 5*time.Millisecond)
+		}()
+		select {
+		case <-sink.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("snapshot PutSegment was never entered")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if got := atomic.LoadInt32(&calls); got != 0 {
+			t.Fatalf("OnError called %d times for an in-flight cancel, want 0", got)
+		}
+	})
+
+	t.Run("independent dependency cancellation is reported", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		svc := NewService(db, Options{})
+		var calls int32
+		sn := NewSnapshotter(svc, &MemorySink{}, SnapshotOptions{
+			Every:   1,
+			OnError: func([32]byte, error) { atomic.AddInt32(&calls, 1) },
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- sn.Run(ctx, func(context.Context) ([][32]byte, error) {
+				return nil, errors.Join(errors.New("dependency down"), context.Canceled)
+			}, 5*time.Millisecond)
+		}()
+		end := time.Now().Add(3 * time.Second)
+		for atomic.LoadInt32(&calls) == 0 && time.Now().Before(end) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if atomic.LoadInt32(&calls) == 0 {
+			cancel()
+			<-done
+			t.Fatal("an independent cancellation-like dependency error was suppressed while the loop context was live")
+		}
+		cancel()
+		<-done
+	})
+}
+
 // An idle snapshotted batch costs one head read, not one per tick.
 func TestIdleBatchReadsHeadOnce(t *testing.T) {
 	ctx := context.Background()

@@ -22,6 +22,11 @@ var (
 	// ErrSnapshotState means a stored invariant does not hold (for example
 	// snapshot_ref set while snapshot_seq is zero).
 	ErrSnapshotState = errors.New("stamper: snapshot state invariant violated")
+	// ErrSnapshotHeadConflict means the authenticated remote head does not
+	// reconcile with the local cursor: it is neither absent, nor the local
+	// snapshot_ref, nor behind it, nor exactly one deterministic
+	// publish-before-CAS child of it. Nothing was written or published.
+	ErrSnapshotHeadConflict = errors.New("stamper: snapshot head does not match the local cursor")
 )
 
 // SnapshotOptions tunes a Snapshotter. Zero values take the documented default.
@@ -155,12 +160,13 @@ func (s *Snapshotter) acquire(batchID [32]byte) *snapshotBatch {
 //
 // Ordering invariant: put segment, then publish head, then advance the
 // database. A crash between the publish and the database update leaves the head
-// ahead of snapshot_seq; the next run re-reads the same entries and writes a
-// segment whose Previous is the OLD database ref, then publishes it. Any
-// segment not on that chain is unreachable from the head. With a
-// content-addressed sink the repaired segment is byte-identical to the one
-// already published, so the head reference itself is unchanged and the database
-// simply catches up.
+// ahead of snapshot_seq. The next run reconciles the authenticated head against
+// the local cursor before writing: the already-published deterministic child is
+// recognized (Previous/root, FirstSeq, parameters and entries match the local
+// pending log) and the database cursor is CAS-advanced to it WITHOUT
+// republishing, then any remaining tail is written. A divergent or unrecognized
+// head is refused with ErrSnapshotHeadConflict before any write, so older local
+// state can never overwrite a newer remote head.
 func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force bool) (SnapshotResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SnapshotResult{}, err
@@ -188,22 +194,29 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		sb.lastSnapshot = now
 	}
 	due := force || pending >= s.opts.Every || (pending > 0 && now.Sub(sb.lastSnapshot) >= s.opts.Interval)
+
+	// Before publishing or healing, reconcile the authenticated remote head
+	// with the local cursor. The head is only read when this call would act (a
+	// pending write or a heal), so an idle, already-snapshotted batch still
+	// costs at most one head read (the verified cache).
+	needHeal := pending == 0 && snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef)
+	needWrite := pending > 0 && due
+	if needHeal || needWrite {
+		var err error
+		snapSeq, snapRef, pending, err = s.reconcileHead(ctx, sb, batchID, batch, snapSeq, snapRef, pending)
+		if err != nil {
+			return SnapshotResult{}, err
+		}
+	}
+
 	if pending == 0 {
-		// Nothing to write, but the head may lag the database: a restore that
-		// committed and then failed to publish its marker leaves snapshot_ref
-		// on a segment the head cannot reach. Publishing snapshot_ref is
-		// safe under the single-writer assumption: re-publishing the same ref is a
-		// no-op, and nothing else advances the head. With two writers a stale
-		// snapshot_ref could overwrite a newer head, which that assumption rules out.
+		// Nothing to write. The head was reconciled above: it is absent, equal
+		// to the local cursor, or behind it. Publishing the committed ref heals
+		// a head that lagged a restore or compaction; a newer or unrecognized
+		// head was refused before this point, so it can never be overwritten.
 		if snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef) {
-			head, ok, err := s.sink.ReadHead(ctx, batchID)
-			if err != nil {
-				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: read head: %w", err)
-			}
-			if !ok || !head.Equal(swarm.NewAddress(snapRef[:])) {
-				if err := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(snapRef[:])); err != nil {
-					return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
-				}
+			if err := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(snapRef[:])); err != nil {
+				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
 			}
 			sb.verified, sb.verifiedRef = true, *snapRef
 		}
@@ -295,8 +308,142 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		result.SnapshotSeq = newSeq
 		remaining -= segLen
 	}
+	// The head is now our own last published segment and the database points at
+	// it, so an idle follow-up call can skip the head read until the ref moves.
+	if curRef != nil {
+		sb.verified, sb.verifiedRef = true, *curRef
+	}
 	sb.lastSnapshot = s.opts.Now()
 	return result, nil
+}
+
+// reconcileHead reads the authenticated remote head and reconciles it with the
+// local cursor before any publish or heal. It returns the (possibly advanced)
+// cursor and pending count. It accepts:
+//
+//   - no remote head: bootstrap or heal is safe;
+//   - the head equals the local snapshot_ref: consistent;
+//   - the head is at or behind the local cursor (its last reserved sequence is
+//     at or below snapshot_seq): the database is ahead, so healing forward or
+//     writing a child of the local ref can never hide a newer head;
+//   - exactly one deterministic publish-before-CAS child: Previous/root,
+//     FirstSeq, batch parameters and entry sequence match the local pending
+//     reservation log. The database cursor is CAS-advanced to that already
+//     published ref/seq WITHOUT republishing, and the caller continues any
+//     remaining tail.
+//
+// Anything else (an unrelated, malformed, multi-step-newer or content-mismatched
+// head) returns ErrSnapshotHeadConflict before any PutSegment or PublishHead, so
+// an unrecognized newer head is never overwritten. Verifying the child uses
+// ReadSegment + DecodeSegment and the local rows only: no network write is made
+// merely to derive a reference.
+func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batchID [32]byte, batch Batch, snapSeq uint64, snapRef *[32]byte, pending uint64) (uint64, *[32]byte, uint64, error) {
+	head, ok, err := s.sink.ReadHead(ctx, batchID)
+	if err != nil {
+		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: read head: %w", err)
+	}
+	if !ok {
+		return snapSeq, snapRef, pending, nil
+	}
+	if snapRef != nil && head.Equal(swarm.NewAddress(snapRef[:])) {
+		sb.verified, sb.verifiedRef = true, *snapRef
+		return snapSeq, snapRef, pending, nil
+	}
+
+	data, err := s.sink.ReadSegment(ctx, head)
+	if err != nil {
+		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: read remote head segment: %w", ErrSnapshotHeadConflict)
+	}
+	seg, err := DecodeSegment(data, batchID)
+	if err != nil {
+		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: remote head is malformed: %w", ErrSnapshotHeadConflict)
+	}
+
+	// The head segment's last reserved sequence. An empty segment (a restore
+	// marker) owns none and sits at FirstSeq-1.
+	remoteLast := seg.FirstSeq + uint64(len(seg.Entries)) - 1
+	if len(seg.Entries) == 0 {
+		remoteLast = seg.FirstSeq - 1
+	}
+	if snapRef != nil && remoteLast <= snapSeq {
+		return snapSeq, snapRef, pending, nil
+	}
+
+	if pending > 0 && !seg.Restore && seg.Advance == 0 && seg.FirstSeq == snapSeq+1 {
+		max := uint64(s.opts.MaxSegmentEntries)
+		l := uint64(len(seg.Entries))
+		if l >= 1 && l <= max && l <= pending {
+			shapeOK := false
+			if snapRef == nil {
+				shapeOK = seg.Root != nil && seg.Root.Depth == batch.Depth &&
+					seg.Root.BucketDepth == batch.BucketDepth && seg.Root.Immutable == batch.Immutable
+			} else {
+				shapeOK = seg.Root == nil && seg.Previous == *snapRef
+			}
+			if shapeOK {
+				entries, rerr := s.readEntries(ctx, batchID, snapSeq, int(l))
+				if rerr != nil {
+					return snapSeq, snapRef, pending, rerr
+				}
+				if uint64(len(entries)) == l && entriesMatch(entries, seg.Entries) {
+					if err := s.advanceCursor(ctx, batchID, snapSeq, snapRef, snapSeq+l, head); err != nil {
+						return snapSeq, snapRef, pending, err
+					}
+					var ref [32]byte
+					copy(ref[:], head.Bytes())
+					sb.verified, sb.verifiedRef = true, ref
+					return snapSeq + l, &ref, pending - l, nil
+				}
+			}
+		}
+	}
+	return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: %w", ErrSnapshotHeadConflict)
+}
+
+// entriesMatch reports whether two entry slices are element-wise equal.
+func entriesMatch(a, b [][32]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// advanceCursor CAS-advances the batch cursor from (oldSeq, oldRef) to
+// (newSeq, newRef) without republishing. A lost compare-and-swap returns
+// ErrSnapshotConflict and leaves the winner's state intact.
+func (s *Snapshotter) advanceCursor(ctx context.Context, batchID [32]byte, oldSeq uint64, oldRef *[32]byte, newSeq uint64, newRef swarm.Address) error {
+	var oldRefArg any
+	if oldRef != nil {
+		oldRefArg = oldRef[:]
+	}
+	if g := s.svc.writeGate; g != nil {
+		g.Lock()
+	}
+	updateErr := s.svc.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
+		res, err := c.ExecContext(ctx,
+			`update stamp_batches set snapshot_seq = ?, snapshot_ref = ? where batch_id = ? and snapshot_seq = ? and snapshot_ref is ?`,
+			int64(newSeq), newRef.Bytes(), batchID[:], int64(oldSeq), oldRefArg)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n != 1 {
+			return nil, ErrSnapshotConflict
+		}
+		return nil, nil
+	})
+	if g := s.svc.writeGate; g != nil {
+		g.Unlock()
+	}
+	return updateErr
 }
 
 // repairHead runs after a lost compare-and-swap: this call already published its

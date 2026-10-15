@@ -10,8 +10,9 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
-// A crash after publish, then more reservations: the repair writes a new
-// segment on the OLD database ref and the head moves past the orphan.
+// A crash after publish, then more reservations: the recovery adopts the
+// already-published deterministic child (CAS-advancing to it without
+// republishing) and chains the later reservations on it, so nothing is lost.
 func TestSnapshotterCrashThenMoreReservations(t *testing.T) {
 	ctx := context.Background()
 	db := newIssuerTestDB(t)
@@ -47,10 +48,10 @@ func TestSnapshotterCrashThenMoreReservations(t *testing.T) {
 	}
 	head, _, _ := sink.ReadHead(ctx, batchID)
 	if head.Equal(orphan) {
-		t.Fatal("head did not move past the orphan")
+		t.Fatal("head did not advance past the adopted child")
 	}
 	segs := chainSegments(t, ctx, sink, batchID)
-	if len(segs) != 2 || segs[1].Previous != prevOf(swarm.NewAddress(oldRef)) {
+	if len(segs) != 3 || segs[1].Previous != prevOf(swarm.NewAddress(oldRef)) {
 		t.Fatalf("chain not rooted on the old ref: %d segments", len(segs))
 	}
 	assertAddrsEqual(t, chainEntries(t, ctx, sink, batchID), dbAddrs(t, db, batchID))

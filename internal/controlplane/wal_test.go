@@ -78,6 +78,107 @@ func TestWithForeignKeysForcesWAL(t *testing.T) {
 	}
 }
 
+// TestWithForeignKeysRecognizesEncodedPragmas proves the normalizer decodes the
+// DSN the way the modernc driver does, so a URL-encoded busy_timeout (encoded
+// parentheses or encoded equals) is recognized and preserved, an encoded
+// conflicting foreign_keys/journal_mode is normalized away, and unrelated
+// parameters keep their spelling.
+func TestWithForeignKeysRecognizesEncodedPragmas(t *testing.T) {
+	cases := []struct {
+		name         string
+		in           string
+		wantContains []string
+		wantOmit     []string
+	}{
+		{
+			name:         "encoded parentheses busy_timeout preserved",
+			in:           "file:x.db?_pragma=busy_timeout%287000%29",
+			wantContains: []string{"busy_timeout%287000%29", "_pragma=foreign_keys(1)", "_pragma=journal_mode(WAL)"},
+			wantOmit:     []string{"busy_timeout(5000)"},
+		},
+		{
+			name:         "encoded equals busy_timeout preserved",
+			in:           "file:x.db?_pragma=busy_timeout%3D7000",
+			wantContains: []string{"busy_timeout%3D7000"},
+			wantOmit:     []string{"busy_timeout(5000)"},
+		},
+		{
+			name:         "encoded conflicting pragmas normalized away",
+			in:           "file:x.db?_pragma=foreign_keys%280%29&_pragma=journal_mode%28DELETE%29",
+			wantContains: []string{"_pragma=foreign_keys(1)", "_pragma=journal_mode(WAL)"},
+			wantOmit:     []string{"foreign_keys%280%29", "journal_mode%28DELETE%29"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withForeignKeys(tc.in)
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Fatalf("withForeignKeys(%q) = %q; want it to contain %q", tc.in, got, want)
+				}
+			}
+			for _, omit := range tc.wantOmit {
+				if strings.Contains(got, omit) {
+					t.Fatalf("withForeignKeys(%q) = %q; expected to not contain %q", tc.in, got, omit)
+				}
+			}
+			if n := strings.Count(got, "journal_mode"); n != 1 {
+				t.Fatalf("withForeignKeys(%q) = %q; want exactly one journal_mode pragma, got %d", tc.in, got, n)
+			}
+			if n := strings.Count(got, "foreign_keys"); n != 1 {
+				t.Fatalf("withForeignKeys(%q) = %q; want exactly one foreign_keys pragma, got %d", tc.in, got, n)
+			}
+		})
+	}
+}
+
+// TestFileBackedDBEncodedBusyTimeout proves modernc decodes the encoded pragma
+// forms the normalizer now recognizes: an encoded busy_timeout survives and the
+// connection reports it, while WAL and foreign keys are still enforced.
+func TestFileBackedDBEncodedBusyTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		param string
+	}{
+		{"encoded parentheses", "busy_timeout%287000%29"},
+		{"encoded equals", "busy_timeout%3D7000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wal_encoded.db")
+			param := tc.param
+			dsn := withForeignKeys("file:" + path + "?_pragma=" + param)
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+
+			ctx := context.Background()
+			var busy int
+			if err := db.QueryRowContext(ctx, `pragma busy_timeout`).Scan(&busy); err != nil {
+				t.Fatalf("busy_timeout: %v", err)
+			}
+			if busy != 7000 {
+				t.Fatalf("busy_timeout = %d, want 7000 (encoded form must be preserved, not replaced with 5000)", busy)
+			}
+			var mode string
+			if err := db.QueryRowContext(ctx, `pragma journal_mode`).Scan(&mode); err != nil {
+				t.Fatalf("journal_mode: %v", err)
+			}
+			if mode != "wal" {
+				t.Fatalf("journal_mode = %q, want wal", mode)
+			}
+			var fk int
+			if err := db.QueryRowContext(ctx, `pragma foreign_keys`).Scan(&fk); err != nil {
+				t.Fatalf("foreign_keys: %v", err)
+			}
+			if fk != 1 {
+				t.Fatalf("foreign_keys = %d, want 1", fk)
+			}
+		})
+	}
+}
+
 // TestFileBackedDBIsWALOnIndependentPooledConnections holds several pooled
 // connections at once on a FILE-backed database opened through withForeignKeys
 // and proves every one reports WAL, foreign keys are on, and a caller-supplied

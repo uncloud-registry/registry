@@ -509,9 +509,13 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// metric). Bee-only and no-backend modes have no local stamper and so no
 	// runtime.
 	if chunk != nil {
-		chunk.runtime = controlplane.NewStamperRuntime(chunk.stamps, chunk.snapshot, store, chunk.maxTail, stamper.SnapshotOptions{
+		rt, err := controlplane.NewStamperRuntime(chunk.stamps, chunk.snapshot, store, chunk.maxTail, stamper.SnapshotOptions{
 			OnError: controlplane.SnapshotLoopOnError(logger, metrics),
 		})
+		if err != nil {
+			return nil, fmt.Errorf("build stamper runtime: %w", err)
+		}
+		chunk.runtime = rt
 	}
 
 	if err := metrics.RegisterOutbox(service); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -622,10 +623,12 @@ func CurrentSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 // and their existing query parameters are preserved.
 //
 // A busy_timeout is also guaranteed: an EXPLICIT `_pragma=busy_timeout(...)`
-// in the caller's DSN is preserved verbatim, but when none is present an
-// effective `_pragma=busy_timeout(5000)` is appended. Concurrent writes (e.g.
-// the guarded invite-acceptance transition) then wait up to 5s for the write
-// lock instead of failing immediately with SQLITE_BUSY.
+// in the caller's DSN is preserved verbatim, in any URL-encoded spelling the
+// driver decodes (`_pragma=busy_timeout%287000%29`, `_pragma=busy_timeout%3D7000`),
+// but when none is present an effective `_pragma=busy_timeout(5000)` is
+// appended. Concurrent writes (e.g. the guarded invite-acceptance transition)
+// then wait up to 5s for the write lock instead of failing immediately with
+// SQLITE_BUSY.
 //
 // WAL is enabled deliberately on every production connection: a long Usage
 // read must not block a stamp commit. Any caller `_pragma=journal_mode(...)`
@@ -679,57 +682,69 @@ func withForeignKeys(dsn string) string {
 	return base + "?" + strings.Join(kept, "&")
 }
 
+// pragmaNameFromParam reports whether param is a `_pragma=` DSN option and, if
+// so, returns the decoded pragma NAME it would run. Both the key and the value
+// are decoded with net/url semantics, matching how the modernc driver parses the
+// DSN (url.ParseQuery) before it runs `pragma <value>`; a raw, still-encoded
+// parameter is never inspected byte-for-byte. This is what makes an encoded
+// value such as `_pragma=busy_timeout%287000%29` (which the driver decodes and
+// applies) recognizable. A parameter whose `=` separator is itself encoded is
+// not a key/value pair to the driver and is not recognized here either.
+func pragmaNameFromParam(param string) (string, bool) {
+	eq := strings.Index(param, "=")
+	if eq < 0 {
+		return "", false
+	}
+	key, err := url.QueryUnescape(param[:eq])
+	if err != nil || key != "_pragma" {
+		return "", false
+	}
+	val, err := url.QueryUnescape(param[eq+1:])
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(pragmaName(val)), true
+}
+
+// pragmaName returns the pragma name at the start of a decoded `_pragma` value,
+// ending at the first `(`, `=`, or whitespace. Both `busy_timeout(7000)` and
+// `busy_timeout=7000` (SQLite's `PRAGMA name = value`) yield "busy_timeout".
+func pragmaName(v string) string {
+	if i := strings.IndexAny(v, "(= \t"); i >= 0 {
+		return v[:i]
+	}
+	return v
+}
+
 // isBusyTimeoutPragmaParam reports whether a single query parameter is a
-// `_pragma=busy_timeout(...)` DSN option.
+// `_pragma=busy_timeout(...)` DSN option, in any URL-encoded spelling the driver
+// decodes. The caller preserves the parameter verbatim, so an encoded
+// busy_timeout survives with its value intact.
 func isBusyTimeoutPragmaParam(param string) bool {
-	const prefix = "_pragma="
-	if !strings.HasPrefix(param, prefix) {
-		return false
-	}
-	val := param[len(prefix):]
-	name := val
-	if i := strings.Index(val, "("); i >= 0 {
-		name = val[:i]
-	}
-	return strings.EqualFold(strings.TrimSpace(name), "busy_timeout")
+	name, ok := pragmaNameFromParam(param)
+	return ok && strings.EqualFold(name, "busy_timeout")
 }
 
 // isForeignKeyPragmaParam reports whether a single query parameter is a
 // `_pragma=foreign_keys(...)` DSN option whose value must be normalized away in
-// favor of the effective on-state. It matches the pragma NAME (up to the first
-// '(' or end), so `_pragma=foreign_keys(0)`, `_pragma=foreign_keys(1)` and
-// `_pragma=foreign_keys` are all recognized while unrelated pragmas (e.g.
-// `_pragma=busy_timeout(10000)`) are left untouched.
+// favor of the effective on-state. It matches the decoded pragma NAME, so
+// `_pragma=foreign_keys(0)`, `_pragma=foreign_keys(1)`,
+// `_pragma=foreign_keys%280%29` and `_pragma=foreign_keys` are all recognized
+// while unrelated pragmas (e.g. `_pragma=busy_timeout(10000)`) are left alone.
 func isForeignKeyPragmaParam(param string) bool {
-	const prefix = "_pragma="
-	if !strings.HasPrefix(param, prefix) {
-		return false
-	}
-	val := param[len(prefix):]
-	name := val
-	if i := strings.Index(val, "("); i >= 0 {
-		name = val[:i]
-	}
-	return strings.EqualFold(strings.TrimSpace(name), "foreign_keys")
+	name, ok := pragmaNameFromParam(param)
+	return ok && strings.EqualFold(name, "foreign_keys")
 }
 
 // isJournalModePragmaParam reports whether a single query parameter is a
 // `_pragma=journal_mode(...)` DSN option whose value must be normalized away in
-// favor of the effective WAL. It matches the pragma NAME (up to the first '('
-// or end), so `_pragma=journal_mode(DELETE)`, `_pragma=journal_mode(memory)` and
-// `_pragma=journal_mode` are all recognized while unrelated pragmas (e.g.
-// `_pragma=busy_timeout(10000)`) are left untouched.
+// favor of the effective WAL. It matches the decoded pragma NAME, so
+// `_pragma=journal_mode(DELETE)`, `_pragma=journal_mode%28memory%29` and
+// `_pragma=journal_mode` are all recognized while unrelated pragmas are left
+// alone.
 func isJournalModePragmaParam(param string) bool {
-	const prefix = "_pragma="
-	if !strings.HasPrefix(param, prefix) {
-		return false
-	}
-	val := param[len(prefix):]
-	name := val
-	if i := strings.Index(val, "("); i >= 0 {
-		name = val[:i]
-	}
-	return strings.EqualFold(strings.TrimSpace(name), "journal_mode")
+	name, ok := pragmaNameFromParam(param)
+	return ok && strings.EqualFold(name, "journal_mode")
 }
 
 // Table names and the canonical constrained schema (migration version 1).

@@ -45,10 +45,6 @@ var (
 	// errStamperRuntimeNotConfigured is the fail-closed class for a runtime
 	// missing any dependency.
 	errStamperRuntimeNotConfigured = errors.New("stamper runtime is not configured")
-	// errStamperRuntimeStateConflict is the fail-closed class for a detectable
-	// local/remote inconsistency that the snapshotter's crash semantics cannot
-	// reconcile, so the runtime refuses rather than overwriting the head.
-	errStamperRuntimeStateConflict = errors.New("stamper runtime: batch has no snapshot cursor but a head exists")
 )
 
 // StamperRuntime coordinates the one production stamper Service: it recovers
@@ -76,8 +72,16 @@ type StamperRuntime struct {
 
 // NewStamperRuntime builds the one runtime for a Service and sink. It builds
 // exactly one Snapshotter (which adopts the sink as the Service's head reader,
-// guarding Reserve) and returns it.
-func NewStamperRuntime(svc *stamper.Service, sink stamper.SegmentSink, states StamperBatchStateReader, maxTail uint64, opts stamper.SnapshotOptions) *StamperRuntime {
+// guarding Reserve) and returns it. A nil Service (checked directly, before any
+// dereference in NewSnapshotter) or a nil/typed-nil sink or state reader is a
+// configuration error returned data-free, never a panic.
+func NewStamperRuntime(svc *stamper.Service, sink stamper.SegmentSink, states StamperBatchStateReader, maxTail uint64, opts stamper.SnapshotOptions) (*StamperRuntime, error) {
+	if svc == nil {
+		return nil, errStamperRuntimeNotConfigured
+	}
+	if isNilDependency(sink) || isNilDependency(states) {
+		return nil, errStamperRuntimeNotConfigured
+	}
 	return &StamperRuntime{
 		Recoverer:       svc,
 		Snapshotter:     stamper.NewSnapshotter(svc, sink, opts),
@@ -85,11 +89,12 @@ func NewStamperRuntime(svc *stamper.Service, sink stamper.SegmentSink, states St
 		States:          states,
 		MaxTail:         maxTail,
 		SnapshotOptions: opts,
-	}
+	}, nil
 }
 
 func (r *StamperRuntime) configured() bool {
-	return r != nil && r.Recoverer != nil && r.Snapshotter != nil && r.Sink != nil && r.States != nil
+	return r != nil && !isNilDependency(r.Recoverer) && !isNilDependency(r.Snapshotter) &&
+		!isNilDependency(r.Sink) && !isNilDependency(r.States)
 }
 
 // Start performs synchronous readiness: restore/force-snapshot each batch, seed
@@ -147,9 +152,11 @@ func (r *StamperRuntime) recover(ctx context.Context) error {
 //     (including after ErrRestoreHeadStale) so a stale head heals and the
 //     restored tail is durable;
 //   - pristine with no head: a new batch, nothing to do;
-//   - non-pristine: a forced snapshot makes the pending tail durable, refusing
-//     first if the local cursor is unborn while a remote head exists, a pairing
-//     the snapshotter cannot reconcile without overwriting the head.
+//   - non-pristine: a forced snapshot makes the pending tail durable. The
+//     snapshotter itself validates the remote head, so the valid unborn-cursor
+//     publish-before-CAS crash (head present, cursor still zero) is recovered by
+//     CAS-advancing the cursor; an unrelated newer head fails closed there with
+//     ErrSnapshotHeadConflict rather than being overwritten.
 func (r *StamperRuntime) recoverOne(ctx context.Context, st StampBatchState, margin uint16) error {
 	if st.Pristine() {
 		_, ok, err := r.Sink.ReadHead(ctx, st.ID)
@@ -168,15 +175,6 @@ func (r *StamperRuntime) recoverOne(ctx context.Context, st StampBatchState, mar
 		return nil
 	}
 
-	if st.SnapshotSeq == 0 && !st.HasSnapshotRef {
-		_, ok, err := r.Sink.ReadHead(ctx, st.ID)
-		if err != nil {
-			return runtimeDataFree("read head", err)
-		}
-		if ok {
-			return errStamperRuntimeStateConflict
-		}
-	}
 	if _, err := r.Snapshotter.SnapshotBatch(ctx, st.ID, true); err != nil {
 		return runtimeDataFree("forced snapshot", err)
 	}
@@ -203,8 +201,8 @@ func runtimeDataFree(op string, err error) error {
 		kind = context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
 		kind = context.DeadlineExceeded
-	case errors.Is(err, errStamperRuntimeStateConflict):
-		kind = errStamperRuntimeStateConflict
+	case errors.Is(err, stamper.ErrSnapshotHeadConflict):
+		kind = stamper.ErrSnapshotHeadConflict
 	case errors.Is(err, stamper.ErrRestoreHeadStale):
 		kind = stamper.ErrRestoreHeadStale
 	case errors.Is(err, stamper.ErrRestore):

@@ -325,26 +325,40 @@ func TestRuntimeNonPristineForcedBeforePrewarm(t *testing.T) {
 	}
 }
 
-// TestRuntimeUnbornCursorWithHeadFailsClosed proves a detectable local/remote
-// conflict (local items but an unborn snapshot cursor, remote head present) is
-// refused rather than overwritten.
-func TestRuntimeUnbornCursorWithHeadFailsClosed(t *testing.T) {
-	var order []string
-	rec := &fakeRecoverer{}
-	snap := &fakeSnapshotter{}
+// TestRuntimeDelegatesHeadReconciliationToSnapshotter proves the runtime no
+// longer pre-rejects a non-pristine batch with an unborn cursor and a remote
+// head (the normal first-snapshot publish-before-CAS crash): it delegates to the
+// Snapshotter's remote-head reconciliation, whose valid crash case recovers and
+// whose unrelated-head refusal surfaces fail-closed and data-free.
+func TestRuntimeDelegatesHeadReconciliationToSnapshotter(t *testing.T) {
 	id := batchID(0x07)
-	rt := newTestRuntime(&order, []StampBatchState{{ID: id, ItemCount: 5}}, rec, snap, newSinkWithHead())
 
-	err := rt.Start(context.Background())
-	if err == nil {
-		t.Fatal("Start must fail closed on an unborn local cursor with a remote head")
-	}
-	if !errors.Is(err, errStamperRuntimeStateConflict) {
-		t.Fatalf("err = %v, want errStamperRuntimeStateConflict", err)
-	}
-	if snap.forceCount() != 0 {
-		t.Fatal("must not force a snapshot over a conflicting head")
-	}
+	t.Run("valid crash is delegated, not pre-rejected", func(t *testing.T) {
+		var order []string
+		rec := &fakeRecoverer{}
+		snap := &fakeSnapshotter{}
+		rt := newTestRuntime(&order, []StampBatchState{{ID: id, ItemCount: 5}}, rec, snap, newSinkWithHead())
+		if err := rt.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if snap.forceCount() != 1 {
+			t.Fatalf("forced snapshots = %d, want 1 (runtime must delegate, not pre-reject)", snap.forceCount())
+		}
+	})
+
+	t.Run("snapshotter head conflict fails closed and data-free", func(t *testing.T) {
+		var order []string
+		rec := &fakeRecoverer{}
+		snap := &fakeSnapshotter{forceErr: stamper.ErrSnapshotHeadConflict}
+		rt := newTestRuntime(&order, []StampBatchState{{ID: id, ItemCount: 5}}, rec, snap, newSinkWithHead())
+		err := rt.Start(context.Background())
+		if !errors.Is(err, stamper.ErrSnapshotHeadConflict) {
+			t.Fatalf("err = %v, want stamper.ErrSnapshotHeadConflict", err)
+		}
+		if rec.prewarms != 0 {
+			t.Fatal("prewarm must not run after a head conflict")
+		}
+	})
 }
 
 // TestRuntimeListFailureAborts proves a batch-listing failure aborts startup.
@@ -467,7 +481,10 @@ func TestNewStamperRuntimeBuildsOneSnapshotter(t *testing.T) {
 		MaxTail:   uint64(stamper.MaxItemsPerRequest),
 	})
 	sink := &fakeSink{}
-	rt := NewStamperRuntime(svc, sink, store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	rt, err := NewStamperRuntime(svc, sink, store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("NewStamperRuntime: %v", err)
+	}
 	if rt.Snapshotter == nil {
 		t.Fatal("NewStamperRuntime must build one Snapshotter")
 	}
@@ -476,6 +493,56 @@ func TestNewStamperRuntimeBuildsOneSnapshotter(t *testing.T) {
 	}
 	if rt.States != StamperBatchStateReader(store) {
 		t.Fatal("runtime states must be the store")
+	}
+}
+
+// TestNewStamperRuntimeRejectsNilDependencies proves the constructor fails
+// closed, data-free, on a nil concrete Service (before NewSnapshotter would
+// dereference it) and on nil/typed-nil sink or state readers, instead of
+// building a runtime that panics when started.
+func TestNewStamperRuntimeRejectsNilDependencies(t *testing.T) {
+	store := newFileBackedProvisioningStore(t)
+	svc := stamper.NewService(store.DB, stamper.Options{
+		WriteGate: &sync.Mutex{},
+		MaxTail:   uint64(stamper.MaxItemsPerRequest),
+	})
+	sink := &fakeSink{}
+
+	assertRejected := func(name string, rt *StamperRuntime, err error) {
+		t.Helper()
+		if rt != nil || !errors.Is(err, errStamperRuntimeNotConfigured) {
+			t.Fatalf("%s: rt=%v err=%v, want nil runtime and both errStamperRuntimeNotConfigured", name, rt, err)
+		}
+		if errors.Is(err, errStamperRuntimeNotConfigured) && err.Error() != errStamperRuntimeNotConfigured.Error() {
+			t.Fatalf("%s: constructor error must be data-free, got %q", name, err.Error())
+		}
+	}
+	rt, err := NewStamperRuntime(nil, sink, store, 0, stamper.SnapshotOptions{})
+	assertRejected("nil service", rt, err)
+	var nilSink *fakeSink
+	rt, err = NewStamperRuntime(svc, nilSink, store, 0, stamper.SnapshotOptions{})
+	assertRejected("typed-nil sink", rt, err)
+	var nilStates *fakeStates
+	rt, err = NewStamperRuntime(svc, sink, nilStates, 0, stamper.SnapshotOptions{})
+	assertRejected("typed-nil states", rt, err)
+}
+
+// TestRuntimeTypedNilDependencyFailsClosed proves a runtime assembled by hand
+// with a typed-nil interface dependency is refused by Start and Run rather than
+// panicking when the dependency is invoked.
+func TestRuntimeTypedNilDependencyFailsClosed(t *testing.T) {
+	var nilRecoverer *fakeRecoverer
+	rt := &StamperRuntime{
+		Recoverer:   nilRecoverer,
+		Snapshotter: &fakeSnapshotter{},
+		Sink:        &fakeSink{},
+		States:      &fakeStates{},
+	}
+	if err := rt.Start(context.Background()); !errors.Is(err, errStamperRuntimeNotConfigured) {
+		t.Fatalf("Start err = %v, want errStamperRuntimeNotConfigured", err)
+	}
+	if err := rt.Run(context.Background()); !errors.Is(err, errStamperRuntimeNotConfigured) {
+		t.Fatalf("Run err = %v, want errStamperRuntimeNotConfigured", err)
 	}
 }
 
@@ -524,7 +591,10 @@ func TestRuntimeRealRestoreThenForcedSnapshot(t *testing.T) {
 		WriteGate: w.gate,
 		MaxTail:   uint64(stamper.MaxItemsPerRequest),
 	})
-	rt := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	rt, err := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("NewStamperRuntime: %v", err)
+	}
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -590,7 +660,10 @@ func TestRuntimeRealStaleHeadHealed(t *testing.T) {
 		WriteGate: w.gate,
 		MaxTail:   uint64(stamper.MaxItemsPerRequest),
 	})
-	rt := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	rt, err := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("NewStamperRuntime: %v", err)
+	}
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start with stale head: %v", err)
 	}
@@ -633,7 +706,10 @@ func TestRuntimeRealNonemptyTailForcedBeforePrewarm(t *testing.T) {
 		WriteGate: w.gate,
 		MaxTail:   uint64(stamper.MaxItemsPerRequest),
 	})
-	rt := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	rt, err := NewStamperRuntime(svc, sink, w.store, uint64(stamper.MaxItemsPerRequest), stamper.SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("NewStamperRuntime: %v", err)
+	}
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

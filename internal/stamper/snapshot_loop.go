@@ -2,6 +2,7 @@ package stamper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -40,7 +41,7 @@ func (s *Snapshotter) Run(ctx context.Context, batches func(context.Context) ([]
 		ids, err := s.listBatches(ctx, batches)
 		if err != nil {
 			lastErr[[32]byte{}] = err
-			s.reportError([32]byte{}, err)
+			s.reportError(ctx, [32]byte{}, err)
 			continue
 		}
 		for _, id := range ids {
@@ -49,7 +50,7 @@ func (s *Snapshotter) Run(ctx context.Context, batches func(context.Context) ([]
 			}
 			if err := s.snapshotOne(ctx, id); err != nil {
 				lastErr[id] = err
-				s.reportError(id, err)
+				s.reportError(ctx, id, err)
 			}
 		}
 		if s.opts.CompactEvery > 0 && tick%uint64(s.opts.CompactEvery) == 0 {
@@ -59,7 +60,7 @@ func (s *Snapshotter) Run(ctx context.Context, batches func(context.Context) ([]
 				}
 				if err := s.compactOne(ctx, id); err != nil {
 					lastErr[id] = err
-					s.reportError(id, err)
+					s.reportError(ctx, id, err)
 				}
 			}
 		}
@@ -101,8 +102,18 @@ func (s *Snapshotter) compactOne(ctx context.Context, id [32]byte) (err error) {
 
 // reportError invokes the optional OnError callback, swallowing a panic from the
 // callback so a bad reporter cannot kill the loop.
-func (s *Snapshotter) reportError(id [32]byte, err error) {
+//
+// A cancellation or deadline that the loop context caused is not a failure:
+// during a normal shutdown the lister or SnapshotBatch returns ctx.Err() before
+// the loop observes ctx.Done(), and reporting it would log and increment the
+// error metric on every clean stop. Such an error is suppressed only while the
+// loop context is done; an independent cancellation-like error returned by a
+// dependency while the loop context is still live is reported as before.
+func (s *Snapshotter) reportError(ctx context.Context, id [32]byte, err error) {
 	if s.opts.OnError == nil {
+		return
+	}
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return
 	}
 	defer func() { _ = recover() }()

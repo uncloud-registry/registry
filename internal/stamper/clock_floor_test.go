@@ -2,7 +2,9 @@ package stamper
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -105,6 +107,77 @@ func TestRaiseClockFloorCancelledPreservesContext(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("cancelled raise persisted %d rows, want 0", n)
 	}
+}
+
+// TestRaiseClockFloorRejectsUnstampableClock pins the startup range guard: a
+// clock that cannot seed a valid successor (at or before the Unix epoch, a
+// wrapped negative UnixNano, or exactly math.MaxInt64) and an already-persisted
+// impossible mark at math.MaxInt64 must all fail closed with errTimestampRange
+// so readiness is never reported, and none of them may write the mark.
+func TestRaiseClockFloorRejectsUnstampableClock(t *testing.T) {
+	ctx := context.Background()
+
+	clockRows := func(t *testing.T, db *sql.DB) (int, int64) {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`select count(*) from stamp_clock`).Scan(&n); err != nil {
+			t.Fatalf("count stamp_clock: %v", err)
+		}
+		var hw int64
+		if err := db.QueryRow(`select coalesce(max(high_water), 0) from stamp_clock`).Scan(&hw); err != nil {
+			t.Fatalf("max high_water: %v", err)
+		}
+		return n, hw
+	}
+
+	t.Run("epoch clock", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		svc := NewService(db, Options{Now: func() time.Time { return time.Unix(0, 0) }})
+		if err := svc.RaiseClockFloor(ctx); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("err = %v, want errTimestampRange", err)
+		}
+		if n, _ := clockRows(t, db); n != 0 {
+			t.Fatalf("rejected raise persisted %d rows, want 0", n)
+		}
+	})
+
+	t.Run("negative clock", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		svc := NewService(db, Options{Now: func() time.Time { return time.Unix(-1, 0) }})
+		if err := svc.RaiseClockFloor(ctx); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("err = %v, want errTimestampRange", err)
+		}
+		if n, _ := clockRows(t, db); n != 0 {
+			t.Fatalf("rejected raise persisted %d rows, want 0", n)
+		}
+	})
+
+	t.Run("maxint now", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		svc := NewService(db, Options{Now: func() time.Time { return time.Unix(0, math.MaxInt64) }})
+		if err := svc.RaiseClockFloor(ctx); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("err = %v, want errTimestampRange", err)
+		}
+		if n, _ := clockRows(t, db); n != 0 {
+			t.Fatalf("rejected raise persisted %d rows, want 0", n)
+		}
+	})
+
+	t.Run("stored maxint mark", func(t *testing.T) {
+		db := newIssuerTestDB(t)
+		if _, err := db.Exec(`insert into stamp_clock (id, high_water) values (1, ?)`, int64(math.MaxInt64)); err != nil {
+			t.Fatalf("seed mark: %v", err)
+		}
+		base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+		svc := NewService(db, Options{Now: func() time.Time { return base }})
+		if err := svc.RaiseClockFloor(ctx); !errors.Is(err, errTimestampRange) {
+			t.Fatalf("err = %v, want errTimestampRange", err)
+		}
+		n, hw := clockRows(t, db)
+		if n != 1 || hw != math.MaxInt64 {
+			t.Fatalf("impossible stored mark changed: rows=%d high_water=%d", n, hw)
+		}
+	})
 }
 
 // TestRaiseClockFloorSerialisesOnWriteGate proves the write takes the shared

@@ -113,6 +113,14 @@ func (s *Service) loadClock(ctx context.Context) error {
 // nothing is written. tsMu is taken under the WriteGate, matching reserveCore's
 // lock order, so the raise serialises with reservation timestamps. A
 // cancellation is returned before any write.
+//
+// A clock that cannot seed a valid successor fails closed with errTimestampRange
+// before any write: now below 1 (at or before the Unix epoch, or a wrapped
+// negative UnixNano), now exactly math.MaxInt64 (lastTS+1 would wrap), or a
+// stored/in-memory mark already at math.MaxInt64. Readiness must not report a
+// floor from which the first StampMany could not produce a timestamp, so the
+// impossible stored mark is rejected here even though it would otherwise be
+// treated as "already at or above now".
 func (s *Service) RaiseClockFloor(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -127,6 +135,9 @@ func (s *Service) RaiseClockFloor(ctx context.Context) error {
 		return err
 	}
 	now := s.now().UnixNano()
+	if now < 1 || now == math.MaxInt64 || s.lastTS == math.MaxInt64 {
+		return errTimestampRange
+	}
 	if now <= s.lastTS {
 		return nil
 	}
