@@ -105,6 +105,10 @@ const (
 	MetricOutboxOldestAge      = "uncloud_outbox_oldest_job_age_seconds"
 	MetricCleanupPasses        = "uncloud_cleanup_passes_total"
 	MetricCleanupItems         = "uncloud_cleanup_items_total"
+	// MetricSnapshotLoopErrors counts stamper snapshot-loop failures (a batch
+	// snapshot or a batch listing). It is deliberately NO-LABEL so a batch id,
+	// reference, or registry can never reach a metric series.
+	MetricSnapshotLoopErrors = "uncloud_snapshot_loop_errors_total"
 )
 
 // Instrumentation is ONE self-contained set of instruments owning its own
@@ -137,6 +141,9 @@ type Instrumentation struct {
 	CleanupPasses *prometheus.CounterVec
 	// CleanupItems counts per-item cleanup outcomes by (result).
 	CleanupItems *prometheus.CounterVec
+	// SnapshotLoopErrors counts stamper snapshot-loop failures. It is a plain
+	// no-label counter: the failure set is exactly one bounded series.
+	SnapshotLoopErrors prometheus.Counter
 
 	staging *refreshGaugePair
 	outbox  *refreshGaugePair
@@ -180,6 +187,10 @@ func New() *Instrumentation {
 			Name: MetricCleanupItems,
 			Help: "Staging cleanup item outcomes by fixed class (examined|expired|removed|unpinned|failed).",
 		}, []string{LabelResult}),
+		SnapshotLoopErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: MetricSnapshotLoopErrors,
+			Help: "Stamper snapshot-loop failures (batch snapshot or batch listing).",
+		}),
 	}
 	in.Registry.MustRegister(
 		in.RequestsTotal,
@@ -190,6 +201,7 @@ func New() *Instrumentation {
 		in.PublicationRetries,
 		in.CleanupPasses,
 		in.CleanupItems,
+		in.SnapshotLoopErrors,
 	)
 	return in
 }
@@ -255,6 +267,16 @@ func (in *Instrumentation) ObserveCleanupResult(examined, expired, removed, unpi
 			in.CleanupItems.WithLabelValues(pair.class).Add(float64(pair.n))
 		}
 	}
+}
+
+// ObserveSnapshotLoopError records one stamper snapshot-loop failure. It is
+// no-label by construction, so it is safe for a per-batch failure: no batch id,
+// reference, or registry ever becomes a label value.
+func (in *Instrumentation) ObserveSnapshotLoopError() {
+	if in == nil {
+		return
+	}
+	in.SnapshotLoopErrors.Inc()
 }
 
 // ObservePublicationConflict records an authoritative commit conflict for the

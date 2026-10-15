@@ -25,6 +25,12 @@ type chunkComponents struct {
 	updater   *controlplane.ChunkRegistryFeedUpdater
 	repoIndex *controlplane.RepoIndexWriter
 	snapshot  *controlplane.ChunkSnapshotSink
+	// maxTail is the unsnapshotted-tail bound the Service was built with; the
+	// runtime derives the restore margin from it with MarginForTail.
+	maxTail uint64
+	// runtime owns the one Snapshotter and the startup recovery / snapshot
+	// loop. It is non-nil exactly in chunk mode.
+	runtime *controlplane.StamperRuntime
 }
 
 // wireChunkBackend builds the chunk-network backend from CHUNKSTORE_GATEWAYS:
@@ -45,12 +51,16 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 	gateways := chunkstore.NewGateways(gws, chunkstore.DefaultConfig())
 
 	// ONE WriteGate + ONE stamper.Service per database, created before the
-	// Publisher/reconciler and reused by the internal stamps route.
+	// Publisher/reconciler and reused by the internal stamps route. MaxTail is
+	// the maximum stamp request (2048), so the restore margin is exactly
+	// MarginForTail(2048) = 5 and the snapshotter's due count clamps to half.
 	gate := &sync.Mutex{}
 	store.WriteGate = gate
+	maxTail := uint64(stamper.MaxItemsPerRequest)
 	stampSvc := stamper.NewService(store.DB, stamper.Options{
 		Keys:      &controlplane.FeedKeySource{Service: service},
 		WriteGate: gate,
+		MaxTail:   maxTail,
 	})
 
 	// ONE shared feed reader and feed updater: the per-feed writer mutex lives
@@ -119,5 +129,6 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 		updater:   updater,
 		repoIndex: repoIndex,
 		snapshot:  snapshot,
+		maxTail:   maxTail,
 	}, nil
 }

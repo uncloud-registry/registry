@@ -104,6 +104,39 @@ func (s *Service) loadClock(ctx context.Context) error {
 	return nil
 }
 
+// RaiseClockFloor seeds the persisted timestamp high-water mark from the stored
+// value and raises it to at least the current wall clock. It is the startup
+// counterpart of nextTS: called once before listeners accept traffic, it closes
+// the ordinary restart or backwards-clock window in which the process could
+// otherwise issue a stamp at or below one a peer already holds. The mark is
+// never lowered: when the stored or in-memory mark is already at or above now,
+// nothing is written. tsMu is taken under the WriteGate, matching reserveCore's
+// lock order, so the raise serialises with reservation timestamps. A
+// cancellation is returned before any write.
+func (s *Service) RaiseClockFloor(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.writeGate != nil {
+		s.writeGate.Lock()
+		defer s.writeGate.Unlock()
+	}
+	s.tsMu.Lock()
+	defer s.tsMu.Unlock()
+	if err := s.loadClock(ctx); err != nil {
+		return err
+	}
+	now := s.now().UnixNano()
+	if now <= s.lastTS {
+		return nil
+	}
+	if err := s.persistClock(ctx, now); err != nil {
+		return err
+	}
+	s.lastTS = now
+	return nil
+}
+
 // timestampBytes renders a UnixNano timestamp as the 8-byte big-endian form the
 // stamp digest and the serialised stamp use.
 func timestampBytes(ts int64) []byte {

@@ -21,11 +21,11 @@ import (
 	"github.com/uncloud-registry/registry/internal/publish"
 )
 
-// TestPrepareWiresStampsRouteAndSharedGate proves the production wiring: the
-// internal handler answers POST /internal/v1/stamps with 401 (not 404) for a
-// missing credential, the store's WriteGate is non-nil, and it is the SAME
-// instance recorded on comps (the one handed to the stamper service).
-func TestPrepareWiresStampsRouteAndSharedGate(t *testing.T) {
+// TestPrepareBeeModeDoesNotInstallStampsRoute proves the legacy Bee backend
+// signs feeds itself and does NOT build the local guarded stamper: no runtime,
+// no shared gate, and the internal stamps route is absent (a generic 404), so
+// no second unguarded Service can exist.
+func TestPrepareBeeModeDoesNotInstallStampsRoute(t *testing.T) {
 	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
 	beeURL, err := url.Parse("https://bee.example.test")
 	if err != nil {
@@ -60,39 +60,39 @@ func TestPrepareWiresStampsRouteAndSharedGate(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	if comps.internalHandler == nil {
-		t.Fatal("internal handler must be wired in Bee mode")
+		t.Fatal("internal handler must be wired in Bee mode for feed signing")
 	}
-	if opened == nil || opened.WriteGate == nil {
-		t.Fatal("store WriteGate must be non-nil")
+	if comps.stamperRuntime != nil {
+		t.Fatal("Bee mode must not build a stamper runtime")
 	}
-	if comps.stampGate == nil {
-		t.Fatal("comps must record the shared stamp gate")
+	if comps.stampGate != nil {
+		t.Fatal("Bee mode must not create a stamper write gate")
 	}
-	if opened.WriteGate != comps.stampGate {
-		t.Fatal("store WriteGate and the recorded stamp gate must be the SAME instance")
+	if opened != nil && opened.WriteGate != nil {
+		t.Fatal("Bee mode must not install a WriteGate on the store")
 	}
 	ifs, ok := comps.internalHandler.(*controlplane.InternalFeedServer)
 	if !ok {
 		t.Fatalf("internal handler is %T, want *controlplane.InternalFeedServer", comps.internalHandler)
 	}
-	if ifs.Stamps == nil {
-		t.Fatal("the stamper service must be assigned to the internal server")
+	if ifs.Stamps != nil {
+		t.Fatal("Bee mode must not install the local stamps route")
 	}
 
 	req := httptest.NewRequest(http.MethodPost, publish.InternalStampsPath, strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 	comps.internalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("missing credential on stamps route: got %d want 401 (route must be wired)", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("stamps route in Bee mode: got %d want 404 (route must not exist)", rec.Code)
 	}
 }
 
-// TestPreparedStamperWaitsOnTheStoreWriteGate proves the production assembly
-// gives the stamper the SAME gate as the store: a valid stamps request is built
-// exactly as the running process would serve it, and with store.WriteGate held
-// it must stay blocked, then complete with 200 once the gate is released. A
-// stamper wired with its own mutex fails the blocked assertion.
-func TestPreparedStamperWaitsOnTheStoreWriteGate(t *testing.T) {
+// TestChunkStamperWaitsOnTheStoreWriteGate proves chunk-mode assembly gives the
+// single guarded stamper the SAME gate as the store: a valid stamps request is
+// built exactly as the running process would serve it, and with
+// store.WriteGate held it must stay blocked, then complete with 200 once the
+// gate is released.
+func TestChunkStamperWaitsOnTheStoreWriteGate(t *testing.T) {
 	const internalSecret = "K7#q2!vL9@dR4$wX8%zP1&nM6^tY3*eB"
 	// The registry's feed key is encrypted under the SAME cipher the master-key
 	// loader hands the assembled Service, the only way SignerFor can succeed.
@@ -101,12 +101,13 @@ func TestPreparedStamperWaitsOnTheStoreWriteGate(t *testing.T) {
 		t.Fatalf("cipher: %v", err)
 	}
 
+	gws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unused", http.StatusBadGateway)
+	}))
+	defer gws.Close()
+
 	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
-	beeURL, err := url.Parse("https://bee.example.test")
-	if err != nil {
-		t.Fatalf("parse bee url: %v", err)
-	}
-	cfg.BeeAPIURL = beeURL
+	cfg.ChunkGateways = gws.URL
 	cfg.InternalAddr = "127.0.0.1:8089"
 	cfg.InternalSecretFile = "/run/secrets/internal"
 
@@ -133,7 +134,10 @@ func TestPreparedStamperWaitsOnTheStoreWriteGate(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	if opened == nil || opened.WriteGate == nil {
-		t.Fatal("store WriteGate must be non-nil")
+		t.Fatal("store WriteGate must be non-nil in chunk mode")
+	}
+	if comps.stamperRuntime == nil {
+		t.Fatal("chunk mode must build the stamper runtime")
 	}
 
 	// A ready registry with an encrypted feed key, then a stamp_batches row it
@@ -164,19 +168,20 @@ func TestPreparedStamperWaitsOnTheStoreWriteGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	stored, err := opened.FindRegistryByID(ctx, reg.ID)
-	if err != nil {
-		t.Fatalf("re-read registry: %v", err)
-	}
-	if stored.ProvisioningState != controlplane.ProvisioningStateReady {
-		t.Fatalf("registry state = %q, want ready", stored.ProvisioningState)
-	}
 	var batchID [32]byte
 	batchID[0] = 0x77
 	if _, err := opened.DB.Exec(`insert into stamp_batches
 		(batch_id, registry_id, depth, bucket_depth, immutable, expires_at, created_at)
 		values (?, ?, 20, 16, 1, null, '2026-01-01T00:00:00Z')`, batchID[:], reg.ID); err != nil {
 		t.Fatalf("insert batch: %v", err)
+	}
+	// One resident item skips the empty-batch restore guard (which would hit the
+	// unused gateway), so the request reaches the shared write gate.
+	var residentAddr [32]byte
+	residentAddr[0] = 0x01
+	if _, err := opened.DB.Exec(`insert into stamp_items (batch_id, seq, id_addr, addr, bucket, idx)
+		values (?, 1, ?, ?, 0, 0)`, batchID[:], residentAddr[:], residentAddr[:]); err != nil {
+		t.Fatalf("insert resident item: %v", err)
 	}
 	var itemAddr [32]byte
 	itemAddr[0] = 0x11

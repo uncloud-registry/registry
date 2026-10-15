@@ -626,6 +626,13 @@ func CurrentSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 // effective `_pragma=busy_timeout(5000)` is appended. Concurrent writes (e.g.
 // the guarded invite-acceptance transition) then wait up to 5s for the write
 // lock instead of failing immediately with SQLITE_BUSY.
+//
+// WAL is enabled deliberately on every production connection: a long Usage
+// read must not block a stamp commit. Any caller `_pragma=journal_mode(...)`
+// is dropped and an effective `_pragma=journal_mode(WAL)` is appended, so a
+// caller cannot silently select a rollback journal. An in-memory database
+// accepts the pragma and reports the engine's "memory" result; that is the
+// engine's answer, not a caller override.
 func withForeignKeys(dsn string) string {
 	// Split off any query string (first '?').
 	base, query := dsn, ""
@@ -644,6 +651,10 @@ func withForeignKeys(dsn string) string {
 			if isForeignKeyPragmaParam(param) {
 				continue
 			}
+			// Drop any journal_mode pragma; we always re-add the effective WAL.
+			if isJournalModePragmaParam(param) {
+				continue
+			}
 			if isBusyTimeoutPragmaParam(param) {
 				hasBusyTimeout = true
 			}
@@ -659,6 +670,11 @@ func withForeignKeys(dsn string) string {
 	if !hasBusyTimeout {
 		kept = append(kept, "_pragma=busy_timeout(5000)")
 	}
+	// Enable WAL deliberately for every production connection: a long Usage
+	// read must not block a stamp commit. Any caller journal_mode pragma was
+	// dropped above and this effective WAL is appended last. An in-memory
+	// database accepts the pragma and reports the engine's "memory" result.
+	kept = append(kept, "_pragma=journal_mode(WAL)")
 
 	return base + "?" + strings.Join(kept, "&")
 }
@@ -695,6 +711,25 @@ func isForeignKeyPragmaParam(param string) bool {
 		name = val[:i]
 	}
 	return strings.EqualFold(strings.TrimSpace(name), "foreign_keys")
+}
+
+// isJournalModePragmaParam reports whether a single query parameter is a
+// `_pragma=journal_mode(...)` DSN option whose value must be normalized away in
+// favor of the effective WAL. It matches the pragma NAME (up to the first '('
+// or end), so `_pragma=journal_mode(DELETE)`, `_pragma=journal_mode(memory)` and
+// `_pragma=journal_mode` are all recognized while unrelated pragmas (e.g.
+// `_pragma=busy_timeout(10000)`) are left untouched.
+func isJournalModePragmaParam(param string) bool {
+	const prefix = "_pragma="
+	if !strings.HasPrefix(param, prefix) {
+		return false
+	}
+	val := param[len(prefix):]
+	name := val
+	if i := strings.Index(val, "("); i >= 0 {
+		name = val[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(name), "journal_mode")
 }
 
 // Table names and the canonical constrained schema (migration version 1).

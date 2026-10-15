@@ -45,18 +45,40 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Run the provisioning outbox reconciler for the process lifetime. It is
-	// joined before exit so no worker goroutine leaks and its DB transactions
-	// finish before the process dies.
+	// Synchronous stamper readiness runs BEFORE the reconciler, the internal
+	// listener and the public listener. A readiness failure exits here, before
+	// any listener binds or any background traffic starts. The reconciler and
+	// the snapshot loop are started only after readiness returns, and both are
+	// joined at shutdown so no goroutine outlives main.
 	var wg sync.WaitGroup
-	if comps.reconciler != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := comps.reconciler.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("control plane reconciler: %v", err)
-			}
-		}()
+	startBackground := func() {
+		if comps.reconciler != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := comps.reconciler.Run(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("control plane reconciler: %v", err)
+				}
+			}()
+		}
+		if comps.stamperRuntime != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// A normal cancellation is shutdown, not a failure: it is
+				// neither logged nor counted.
+				if err := comps.stamperRuntime.Run(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("control plane snapshot loop: %v", err)
+				}
+			}()
+		}
+	}
+	var gate readinessGate
+	if comps.stamperRuntime != nil {
+		gate = comps.stamperRuntime
+	}
+	if err := startAfterReadiness(ctx, gate, startBackground); err != nil {
+		log.Fatal(err)
 	}
 
 	// The public router is served through the bounded server lifecycle
@@ -132,14 +154,38 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Graceful join: stop the reconciler loop and wait for it to exit, and
-	// wait for the internal feed-signing listener to finish its own drain so
-	// no server socket or worker outlives main.
+	// Graceful join: stop the reconciler and the snapshot loop and wait for
+	// both to exit, and wait for the internal feed-signing listener to finish
+	// its own drain so no server socket or worker outlives main.
 	stop()
 	wg.Wait()
 	if internalDone != nil {
 		<-internalDone
 	}
+}
+
+// readinessGate is the synchronous startup contract main depends on: Start
+// runs to completion (success or failure) before any listener or background
+// loop starts. *controlplane.StamperRuntime satisfies it.
+type readinessGate interface {
+	Start(ctx context.Context) error
+}
+
+// startAfterReadiness runs the synchronous readiness gate to completion and
+// only then invokes startBackground, so a listener or background loop the
+// caller starts after this returns can never run before readiness. A nil gate
+// (Bee-only or no-backend mode) skips straight to startBackground. A readiness
+// failure returns immediately and startBackground never runs.
+func startAfterReadiness(ctx context.Context, gate readinessGate, startBackground func()) error {
+	if gate != nil {
+		if err := gate.Start(ctx); err != nil {
+			return err
+		}
+	}
+	if startBackground != nil {
+		startBackground()
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -294,9 +340,14 @@ type controlPlaneComponents struct {
 	internalTLS *tls.Certificate
 	// stampGate is the SINGLE shared write gate created for this store (the
 	// same instance installed on store.WriteGate and handed to the stamper
-	// service); it is nil when no internal server / stamper is wired. Kept for
-	// tests to assert the wiring; production code does not read it after setup.
+	// service); it is nil when no chunk backend / guarded stamper is wired.
+	// Kept for tests to assert the wiring; production code does not read it
+	// after setup.
 	stampGate sync.Locker
+	// stamperRuntime is the chunk-mode synchronous readiness and snapshot-loop
+	// coordinator. It is nil in Bee-only and no-backend modes, which never use
+	// the local HTTP stamp service.
+	stamperRuntime *controlplane.StamperRuntime
 	// chunk is non-nil exactly when CHUNKSTORE_GATEWAYS selects the chunk
 	// backend. It carries the assembled components so tests can prove the
 	// single-stamper and single-feed-updater invariants; production code does
@@ -446,18 +497,36 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// gauges source is the Service's own OutboxStats) and the JSON request
 	// logger, wired onto the public router. The internal feed-signing
 	// listener intentionally gets NO request telemetry: it is a
-	// machine-to-machine side channel and stays as thin as it is today.
+	// machine-to-machine side channel and stays as thin as it is today. The
+	// same logger and instrumentation feed the snapshot loop's fixed error
+	// reporter, so a stamp failure is observable without a request.
 	metrics := observability.New()
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	// Chunk mode builds exactly ONE Snapshotter over the one Service and sink.
+	// The runtime owns synchronous readiness and the one snapshot loop; its
+	// OnError reporter is never nil and is data-free (fixed log + no-label
+	// metric). Bee-only and no-backend modes have no local stamper and so no
+	// runtime.
+	if chunk != nil {
+		chunk.runtime = controlplane.NewStamperRuntime(chunk.stamps, chunk.snapshot, store, chunk.maxTail, stamper.SnapshotOptions{
+			OnError: controlplane.SnapshotLoopOnError(logger, metrics),
+		})
+	}
+
 	if err := metrics.RegisterOutbox(service); err != nil {
 		return nil, fmt.Errorf("register outbox metrics source: %w", err)
 	}
 	handler := controlplane.NewHTTPServerWithConfig(service, auth.SubjectResolver{Tokens: tokens}, cfg)
 	if hs, ok := handler.(*controlplane.HTTPServer); ok {
 		hs.Metrics = metrics
-		hs.Logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		hs.Logger = logger
 	}
 
 	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert, chunk: chunk}
+	if chunk != nil {
+		comps.stamperRuntime = chunk.runtime
+	}
 	// Wire the provisioning reconciler against the validated, already-open
 	// store and the configured Bee object store / feed updater / feed
 	// resolver. Construction fails closed: a Publisher missing read-back
@@ -511,30 +580,15 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 			return nil, err
 		}
 
-		// The stamp endpoint is served on the same internal listener. There is
-		// exactly ONE stamper.Service per database: a second would have its own
-		// mutexes and clock and could break timestamp ordering. Chunk mode has
-		// already created the stamper and its gate (before the Publisher) and
-		// reuses them here; Bee mode creates them now. Either way the SAME gate
-		// instance is installed on the store and given to the stamper, so
-		// control-plane write transactions and stamp reservations serialise on
-		// one non-reentrant lock.
-		var gate sync.Locker
-		var stampSvc *stamper.Service
+		// The internal stamps route is installed ONLY when the guarded chunk
+		// stamper exists. The legacy Bee backend signs feeds itself and does
+		// not use the local HTTP stamp service, so it must not create an
+		// unguarded Service (no MaxTail, no Snapshotter/Heads). There is
+		// exactly ONE stamper.Service per database, and it is the chunk one.
 		if chunk != nil {
-			gate = chunk.gate
-			stampSvc = chunk.stamps
-		} else {
-			g := &sync.Mutex{}
-			store.WriteGate = g
-			gate = g
-			stampSvc = stamper.NewService(store.DB, stamper.Options{
-				Keys:      &controlplane.FeedKeySource{Service: service},
-				WriteGate: g,
-			})
+			internal.Stamps = chunk.stamps
+			comps.stampGate = chunk.gate
 		}
-		internal.Stamps = stampSvc
-		comps.stampGate = gate
 
 		for i := range internalSecret {
 			internalSecret[i] = 0

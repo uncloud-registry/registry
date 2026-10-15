@@ -441,3 +441,32 @@ func TestReadinessProbeTimeoutBoundsEachProbe(t *testing.T) {
 		t.Fatalf("unexpected readiness result: %+v", res)
 	}
 }
+
+// TestSnapshotLoopErrorsCounterIsNoLabelAndNilSafe proves the dedicated
+// snapshot-loop error counter is registered exactly once, carries no labels,
+// increments, and is nil-safe.
+func TestSnapshotLoopErrorsCounterIsNoLabelAndNilSafe(t *testing.T) {
+	// Nil receiver must never panic.
+	var nilIn *Instrumentation
+	nilIn.ObserveSnapshotLoopError()
+
+	in := New()
+	mf := gatherFamily(t, in.Registry, MetricSnapshotLoopErrors)
+	if got := len(mf.GetMetric()); got != 1 {
+		t.Fatalf("snapshot_loop_errors metric count = %d, want exactly 1 no-label series", got)
+	}
+	total, labels := counterValue(t, mf)
+	if total != 0 {
+		t.Fatalf("snapshot_loop_errors = %v, want 0 before any observation", total)
+	}
+	if len(labels) != 0 {
+		t.Fatalf("snapshot_loop_errors must be no-label, got labels %v", labels)
+	}
+
+	in.ObserveSnapshotLoopError()
+	in.ObserveSnapshotLoopError()
+	total, _ = counterValue(t, gatherFamily(t, in.Registry, MetricSnapshotLoopErrors))
+	if total != 2 {
+		t.Fatalf("snapshot_loop_errors = %v, want 2", total)
+	}
+}

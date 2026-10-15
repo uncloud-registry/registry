@@ -10,6 +10,7 @@ import (
 	"github.com/uncloud-registry/registry/internal/config"
 	"github.com/uncloud-registry/registry/internal/controlplane"
 	"github.com/uncloud-registry/registry/internal/publish"
+	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
 // TestPrepareWiresChunkBackend proves chunk mode assembles the chunk-network
@@ -154,5 +155,36 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	comps.internalHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing credential on stamps route: got %d want 401 (route must be wired)", rec.Code)
+	}
+
+	// MaxTail is exactly the maximum stamp request and the runtime derives the
+	// restore margin from it, never a hardcoded 3.
+	if comps.chunk.maxTail != uint64(stamper.MaxItemsPerRequest) {
+		t.Fatalf("chunk maxTail = %d, want %d", comps.chunk.maxTail, stamper.MaxItemsPerRequest)
+	}
+	if got := stamper.MarginForTail(comps.chunk.maxTail); got != 5 {
+		t.Fatalf("MarginForTail(%d) = %d, want 5", comps.chunk.maxTail, got)
+	}
+	// Exactly one runtime / Snapshotter over the same Service, sink and lister.
+	if comps.chunk.runtime == nil {
+		t.Fatal("chunk mode must build the stamper runtime")
+	}
+	if comps.stamperRuntime != comps.chunk.runtime {
+		t.Fatal("comps must record the chunk runtime")
+	}
+	if comps.chunk.runtime.Snapshotter == nil {
+		t.Fatal("runtime must own exactly one Snapshotter")
+	}
+	if comps.chunk.runtime.Sink != stamper.SegmentSink(comps.chunk.snapshot) {
+		t.Fatal("runtime sink must be the one ChunkSnapshotSink")
+	}
+	if comps.chunk.runtime.States != controlplane.StamperBatchStateReader(opened) {
+		t.Fatal("runtime lister must be the store")
+	}
+	if comps.chunk.runtime.MaxTail != comps.chunk.maxTail {
+		t.Fatal("runtime MaxTail must equal the Service's MaxTail")
+	}
+	if comps.chunk.runtime.SnapshotOptions.OnError == nil {
+		t.Fatal("the snapshot loop OnError reporter must be non-nil")
 	}
 }
