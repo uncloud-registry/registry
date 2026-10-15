@@ -227,6 +227,33 @@ func TestRuntimeOrderRestoreSnapshotPrewarm(t *testing.T) {
 	}
 }
 
+// TestRuntimeClockFloorBeforePrewarm pins wiring precondition 8 / Task 3.9c
+// item 3: the durable timestamp floor is raised to current time BEFORE prewarm
+// (and therefore before any listener), so a backwards wall clock cannot issue a
+// stamp older than one already persisted. It also stays after the
+// restore/forced-snapshot recovery.
+func TestRuntimeClockFloorBeforePrewarm(t *testing.T) {
+	var order []string
+	rec := &fakeRecoverer{}
+	snap := &fakeSnapshotter{}
+	id := batchID(0x0A)
+	rt := newTestRuntime(&order, []StampBatchState{{ID: id}}, rec, snap, newSinkWithHead())
+
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pos := map[string]int{}
+	for i, s := range order {
+		pos[s] = i
+	}
+	if _, ok := pos["clock"]; !ok {
+		t.Fatalf("order missing the clock floor: %v", order)
+	}
+	if !(pos["snapshot"] < pos["clock"] && pos["clock"] < pos["prewarm"]) {
+		t.Fatalf("order must be snapshot < clock floor < prewarm: %v", order)
+	}
+}
+
 // TestRuntimeStaleRestoreHeadStillForcesSnapshot proves an ErrRestoreHeadStale
 // result is not fatal: the forced snapshot still runs and Start succeeds.
 func TestRuntimeStaleRestoreHeadStillForcesSnapshot(t *testing.T) {

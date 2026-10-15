@@ -246,6 +246,31 @@ is restoring.
   measurement before the first real push; that read-only remote step remains approval-gated and does
   not block merging the local wiring.
 
+  **Status (verified locally).**
+  - [x] Single-writer invariant enforced: `OpenSQLite` takes a nonblocking process-lifetime advisory
+    lock on a stable `<db>.lock` sidecar and fails closed, data-free, before migrations or stamper
+    work; released on `Store.Close` and on every constructor failure; memory databases exempt.
+    Tests: `TestDBFileLock*` (subprocess contention/release, distinct files, memory exemption,
+    constructor-failure cleanup, fixed/data-free error) and
+    `TestPrepareFailureReleasesDatabaseLock` (assembly cleanup). `Store.Close` releases the lock.
+  - [x] Registry chunk putter/stamp-client whole-upload deadline, incl. hanging stamp server and
+    hanging gateway: `TestChunkWriteStampHangDeadline`, `TestChunkWriteGatewayHangDeadline`,
+    `TestChunkWriteStampFailureClassification` (permanent/retryable, no retry storm, no side effect).
+  - [x] Key/signer and startup/runtime errors fixed and data-free: `TestRuntimeStartupErrorsAreDataFree`,
+    `TestChunkFeedUpdaterErrorsAreDataFree`, `TestChunkSnapshotSinkErrorsAreDataFree`,
+    `TestParseRegistrySeedHexRejectsBadInputWithoutLeaking`, `TestChunkWriteStampFailureClassification`.
+  - [x] Migrations 19/20 present after an old database and triggers work: `TestMigration19AppliesOnTopOf18`,
+    `TestMigration20AppliesOnTopOf19`, `TestFloorsTriggers`, `TestClockSchemaTriggers`.
+  - [x] Startup raises the durable timestamp floor to current time before prewarm/listeners:
+    `TestRuntimeClockFloorBeforePrewarm` (snapshot < clock floor < prewarm), `TestRaiseClockFloor*`.
+  - [x] Detectable local/remote snapshot-head drift refused, never overwritten:
+    `TestSnapshotterHeadReconcile*`, `TestRuntimeDelegatesHeadReconciliationToSnapshotter`.
+  - [x] `docs/operations/backup-restore.md` documents the supported restore source, the immutable
+    stamper state that must never be cleared/copied back, the wall-clock rule, migrations 19/20,
+    the one-process/container rule, and a read-only predeployment checklist.
+  - [ ] **Pending (explicit):** rerun the Phase 2.6a measurement on pop-os before the first real
+    push. Read-only, approval-gated, not required to merge the local wiring.
+
 ### 3.10 Integration test (opt-in, needs your approval and sBZZ)
 
 Build-tagged test: push an image through a real gateway with a batch owned by the registry key, pull

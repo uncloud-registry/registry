@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sqlite "modernc.org/sqlite"
@@ -55,6 +56,14 @@ type Store struct {
 	// revocation timestamp decision (nowUTC). Production code never sets it,
 	// so time.Now().UTC() applies everywhere.
 	now func() time.Time
+	// lock is the owning process's single-writer advisory lock over the
+	// file-backed database. It is nil for SQLite memory databases and for
+	// Stores assembled directly in tests; otherwise it is held from OpenSQLite
+	// until Close, and released exactly once.
+	lock *dbFileLock
+	// closed guards Close so the lock reference is released exactly once even
+	// under concurrent or repeated Close calls.
+	closed atomic.Bool
 }
 
 // nowUTC returns the store's effective current UTC time: the injected test
@@ -356,16 +365,45 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 }
 
 func OpenSQLite(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", withForeignKeys(path))
+	// The single-writer backstop is taken BEFORE the database can be used for
+	// migrations or stamper work: a second live process fails closed here, and
+	// the lock is released on every later constructor failure.
+	lock, err := acquireDBFileLock(path)
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{DB: db}
+	db, err := sql.Open("sqlite", withForeignKeys(path))
+	if err != nil {
+		lock.release()
+		return nil, err
+	}
+	store := &Store{DB: db, lock: lock}
 	if err := ApplyMigrations(context.Background(), db); err != nil {
 		db.Close()
+		lock.release()
 		return nil, err
 	}
 	return store, nil
+}
+
+// Close closes the underlying database and releases this process's
+// single-writer advisory lock, if any. It is idempotent: a second call is a
+// no-op and never drops another live owner's reference. Close is the only
+// supported way to release a file-backed lock; closing DB directly leaves the
+// process-lifetime lock held until the process exits.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	var err error
+	if s.DB != nil {
+		err = s.DB.Close()
+	}
+	s.lock.release()
+	return err
 }
 
 func (s *Store) CreateUser(ctx context.Context, email string, passwordHash string) (User, error) {

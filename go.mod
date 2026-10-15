@@ -92,6 +92,6 @@ require (
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/holiman/uint256 v1.3.2 // indirect
 	golang.org/x/crypto v0.54.0
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.47.0
 	modernc.org/sqlite v1.23.0
 )

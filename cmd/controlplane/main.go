@@ -445,6 +445,16 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	if err != nil {
 		return nil, err
 	}
+	// The opened store owns this process's database lock and is the only
+	// persistent side effect of assembly. It MUST be closed on every later
+	// failure so the process-lifetime lock is released; on success the store is
+	// kept open for the process lifetime and this deferred close is disarmed.
+	releaseStore := true
+	defer func() {
+		if releaseStore {
+			_ = store.Close()
+		}
+	}()
 
 	service := &controlplane.Service{
 		Store:          store,
@@ -612,6 +622,9 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		comps.internalAddr = cfg.InternalAddr
 		comps.internalTLS = internalTLS
 	}
+	// Assembly succeeded: keep the store (and its database lock) open for the
+	// process lifetime.
+	releaseStore = false
 	return comps, nil
 }
 

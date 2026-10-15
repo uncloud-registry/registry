@@ -111,8 +111,10 @@ Checks, in order (exit nonzero on any gap, all gaps reported):
 3. SHA-256 re-hash of every file (tamper detection).
 4. Control-plane DB `PRAGMA integrity_check == ok`.
 5. Staging DB `PRAGMA integrity_check == ok`.
-6. Schema versions: `schema_migrations` (Max 17) and `staging_schema`
-   (Max 11) inside the archive match the manifest record.
+6. Schema versions: `schema_migrations` (control plane) and `staging_schema`
+   (staging) inside the archive match the manifest record. The scripts read the
+   recorded maximum dynamically, so a newer schema (for example migrations 19
+   and 20 for the stamper) verifies without a script change.
 7. Secret-identifier accounting: every required secret is either in the
    archive or explicitly excluded (values never read) — plus optional live
    `--secrets-dir` presence/mode confirmation.
@@ -196,3 +198,113 @@ The end-to-end stack drill is scheduled with the Phase 4 / real-Bee gate.
 - Consent ladder: `backup.sh` never overwrites an existing label without
   `--force`; `restore.sh` never touches a non-empty destination without
   `--yes`.
+
+## Production stamper restore and predeployment rules
+
+The control-plane database now carries the stamper's durable state
+(`stamp_items`, `stamp_floors`, `stamp_clock`, and `stamp_batches.snapshot_seq`
+/ `snapshot_ref`). That state encodes the burn rule: a postage slot is never
+re-issued and an issued timestamp is never reused. Restore therefore has
+non-negotiable rules beyond the generic backup/restore contract above. These
+rules apply to the ChunkStore/gateway backend (the local HTTP stamp service);
+the Bee-only backend signs feeds itself and has no local stamper state.
+
+### Restore source (never an arbitrary live SQLite copy)
+
+- An arbitrary or older **live** SQLite copy is **not a supported stamper
+  restore source**. A point-in-time copy can predate reservations already
+  burned and stamps already issued, so replaying it would re-issue a slot the
+  network already holds. A supported restore is the `backup.sh` archive
+  (`VACUUM INTO`, `verify-backup.sh`-clean) restored to a fresh, drained
+  destination.
+- **Stamper recovery starts from an empty local reservation log plus the
+  authenticated snapshot feed.** On startup, `StamperRuntime.Start` restores
+  each batch from the snapshot segments in the gateway feed, forces a fresh
+  snapshot, raises the clock floor, and prewarms — all before either listener
+  binds. Detecting that the local head and the gateway's authenticated head
+  disagree is a hard failure (`ErrSnapshotHeadConflict`/`ErrRestoreHeadStale`
+  classes), never an overwrite.
+
+### Never rewrite immutable stamper state
+
+Never `DELETE`, `UPDATE`, `REPLACE`, or copy back any of:
+
+- `stamp_items` — the reservation log; each row is a burned slot.
+- `stamp_floors` — the append-only per-batch floor epochs.
+- `stamp_clock` — the persisted timestamp high-water mark.
+- `stamp_batches.snapshot_seq` / `snapshot_ref` — the durable snapshot cursor.
+
+Schema triggers reject these mutations even from direct SQL
+(`stamp_items_no_update`/`_no_delete`/`_no_replace_*`,
+`stamp_floors_no_update`/`_no_delete`/`_no_replace`/`_epoch_strict`,
+`stamp_clock_no_update`/`_no_delete`/`_no_replace`,
+`stamp_batches_guard_params`/`_snapshot_seq_forward`). To "roll back", do not
+clear rows: restore the whole database from a verified archive and let startup
+recover, or restore the gateway-side feed/snapshot state. `restore.sh` installs
+the archive verbatim and only ever opens the restored databases read-only for
+its readiness checks, so it never destructively clears stamper state.
+
+### Wall clock at or beyond the last issuer time
+
+- The restore host's wall clock **must be at or beyond the last issuer time**.
+  Startup persists a current-time `stamp_clock` high-water mark
+  (`Service.RaiseClockFloor`) before prewarm and before any listener serves, so
+  a stamp issued after restart is always newer than any stamp Bee already holds
+  for a slot. A host clock far behind the last issuer time makes the floor
+  raise fail closed rather than issue an older stamp.
+
+### Confirm migrations 19 and 20 before enabling writes
+
+Before enabling push/write traffic on a restored or upgraded database, confirm
+the stamper schema is migrated:
+
+```bash
+sqlite3 /srv/uncloud-registry-restored/controlplane.db \
+  "select max(version) from schema_migrations;"                 # expect >= 20
+sqlite3 /srv/uncloud-registry-restored/controlplane.db \
+  "select name from sqlite_master where type='table' and name in ('stamp_floors','stamp_clock');"
+sqlite3 /srv/uncloud-registry-restored/controlplane.db \
+  "select name from sqlite_master where type='trigger' and name like 'stamp_%';"
+```
+
+Migrations 19 (`stamp_floors`) and 20 (`stamp_clock`) are applied
+automatically by the control plane at startup; these reads confirm them before
+traffic. A startup that cannot migrate exits before serving.
+
+### Exactly one process/container per control-plane database
+
+- Exactly **one** process/container may mount or use a control-plane database.
+  `OpenSQLite` takes a nonblocking process-lifetime advisory lock on the
+  stable `<database-file>.lock` sidecar; a second live process fails closed at
+  startup with a fixed, data-free error before any migration or stamper work.
+  The lock is released on `Store.Close`. `restore.sh`'s `lsof` guard is a
+  courtesy pre-check; the runtime lock is the enforcement backstop, so a
+  misconfigured second replica cannot corrupt stamper state.
+
+### Predeployment readiness checklist (read-only)
+
+Run all of these against the restored tree **before** starting traffic:
+
+```bash
+# 1. archive is clean and its recorded schema matches the files
+bash scripts/operations/verify-backup.sh --backup-dir <backup>
+
+# 2. schema, integrity, and foreign keys on the restored database
+sqlite3 /srv/uncloud-registry-restored/controlplane.db "pragma integrity_check;"
+sqlite3 /srv/uncloud-registry-restored/controlplane.db "pragma foreign_key_check;"
+sqlite3 /srv/uncloud-registry-restored/controlplane.db \
+  "select max(version) from schema_migrations;"                 # expect >= 20
+
+# 3. after `docker compose up -d`, both services report ready
+curl -fsS http://127.0.0.1:<controlplane-port>/readyz
+curl -fsS http://127.0.0.1:<registry-port>/readyz
+```
+
+Startup itself refuses detectable local/remote head drift, so a stale or
+foreign snapshot head stops the process instead of being overwritten.
+
+### Before the first real push (Phase 2.6a, approval-gated)
+
+Before the first real push path ships, rerun the Phase 2.6a measurement on
+pop-os. That step is **read-only** but is separately approval-gated and must
+not be run as part of a routine deploy.
