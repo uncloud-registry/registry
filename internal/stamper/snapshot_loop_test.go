@@ -470,6 +470,11 @@ func TestIdleBatchReadsHeadOnce(t *testing.T) {
 	if _, err := sn.SnapshotBatch(ctx, batchID, true); err != nil {
 		t.Fatal(err)
 	}
+	// The initial write reads the head once to reconcile and once more to
+	// revalidate it immediately before its first (root, absent-head) publish
+	// (SnapshotBatch's TOCTOU invariant). The idle calls that follow must not
+	// read per tick, so measure only them.
+	sink.reads.Store(0)
 	for i := 0; i < 10; i++ {
 		if _, err := sn.SnapshotBatch(ctx, batchID, false); err != nil {
 			t.Fatal(err)

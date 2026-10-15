@@ -172,6 +172,18 @@ func (s *Snapshotter) acquire(batchID [32]byte) *snapshotBatch {
 // malformed or merely sequence-similar head is refused with
 // ErrSnapshotHeadConflict before any write, so older local state can never
 // overwrite a newer remote head.
+//
+// TOCTOU invariant: production guarantees ONE Snapshotter writer per batch and
+// process (the shared Service snapshotBatch lock), and Task 3.9c enforces one
+// process per database. SegmentSink exposes no atomic compare-and-publish and
+// Bee feeds give no usable CAS transaction with SQLite, so no cross-process
+// atomic guarantee is claimed. Within that enforced single-writer contract every
+// irreversible transition re-reads the authenticated head immediately before it
+// and requires the exact state this call last observed (a segment put is
+// immutable and unreachable, so it is harmless). If the head changed, the call
+// fails closed with ErrSnapshotHeadConflict before that transition. This
+// DETECTS an invariant violation; it is not represented as distributed atomic
+// CAS.
 func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force bool) (SnapshotResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SnapshotResult{}, err
@@ -203,24 +215,33 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 	// Before publishing or healing, reconcile the authenticated remote head
 	// with the local cursor. The head is only read when this call would act (a
 	// pending write or a heal), so an idle, already-snapshotted batch still
-	// costs at most one head read (the verified cache).
+	// costs at most one head read (the verified cache). Reconciliation retains
+	// the exact head it observed (absent or canonical ref) so every irreversible
+	// transition below can revalidate it first.
 	needHeal := pending == 0 && snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef)
 	needWrite := pending > 0 && due
+	var observedHead *[32]byte
 	if needHeal || needWrite {
-		var err error
-		snapSeq, snapRef, pending, err = s.reconcileHead(ctx, sb, batchID, batch, snapSeq, snapRef, pending)
+		st, err := s.reconcileHead(ctx, sb, batchID, batch, snapSeq, snapRef, pending)
 		if err != nil {
 			return SnapshotResult{}, err
 		}
+		snapSeq, snapRef, pending, observedHead = st.seq, st.ref, st.pending, st.observedHead
 	}
 
 	if pending == 0 {
 		// Nothing to write. The head was reconciled above: it is absent, equal
 		// to the local cursor, or the authenticated predecessor of a committed
 		// restore marker. Publishing the committed ref heals only that restore
-		// window; any other head, including a newer one, was refused before this
-		// point and can never be overwritten.
+		// window. Immediately before that irreversible publish, re-read the head
+		// and require the exact state reconciliation observed: if it appeared or
+		// moved since, another writer is active and the heal is refused before
+		// any publish. Any other head, including a newer one, was refused inside
+		// reconcileHead and can never be overwritten.
 		if snapRef != nil && !(sb.verified && sb.verifiedRef == *snapRef) {
+			if err := s.requireHead(ctx, batchID, observedHead); err != nil {
+				return SnapshotResult{}, err
+			}
 			if err := s.sink.PublishHead(ctx, batchID, swarm.NewAddress(snapRef[:])); err != nil {
 				return SnapshotResult{}, fmt.Errorf("stamper: snapshot: heal head: %w", err)
 			}
@@ -235,6 +256,12 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 	var result SnapshotResult
 	curSeq := snapSeq
 	curRef := snapRef
+	// expectedHead is the exact head state this call last observed or published.
+	// Every publish below revalidates it first. It starts as whatever
+	// reconciliation observed (absent, the local cursor, an adopted child, or
+	// the authenticated restore predecessor) and advances to our own published
+	// ref after each successful publish.
+	expectedHead := observedHead
 	remaining := pending
 	for remaining > 0 {
 		if err := ctx.Err(); err != nil {
@@ -266,9 +293,29 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		if err != nil {
 			return result, fmt.Errorf("stamper: snapshot: put segment: %w", err)
 		}
+		// A PutSegment reference is about to become the head, so it must be a
+		// canonical, non-zero 32-byte address: a malformed one could zero-pad
+		// through a fixed-size copy and masquerade as a valid chained ref.
+		refBytes, valid := strictRef(ref)
+		if !valid {
+			return result, fmt.Errorf("stamper: snapshot: put segment returned a non-canonical reference (length %d): %w", len(ref.Bytes()), ErrSnapshotState)
+		}
+
+		// The segment is immutable and unreachable until it is published, so the
+		// put above is harmless. Immediately before the irreversible head
+		// publish, revalidate the exact head state this call observed or last
+		// published. A head that moved since means another writer is active: a
+		// violation of the enforced one-writer-per-batch deployment invariant.
+		// Refuse before overwriting it, and update expectedHead after a
+		// successful publish. See the TOCTOU invariant on SnapshotBatch.
+		if err := s.requireHead(ctx, batchID, expectedHead); err != nil {
+			return result, err
+		}
 		if err := s.sink.PublishHead(ctx, batchID, ref); err != nil {
 			return result, fmt.Errorf("stamper: snapshot: publish head: %w", err)
 		}
+		published := refBytes
+		expectedHead = &published
 
 		newSeq := curSeq + segLen
 		var oldRefArg any
@@ -281,7 +328,7 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 		updateErr := s.svc.writeTx(ctx, func(ctx context.Context, c *sql.Conn) (func(), error) {
 			res, err := c.ExecContext(ctx,
 				`update stamp_batches set snapshot_seq = ?, snapshot_ref = ? where batch_id = ? and snapshot_seq = ? and snapshot_ref is ?`,
-				int64(newSeq), ref.Bytes(), batchID[:], int64(curSeq), oldRefArg)
+				int64(newSeq), refBytes[:], batchID[:], int64(curSeq), oldRefArg)
 			if err != nil {
 				return nil, err
 			}
@@ -298,17 +345,19 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 			g.Unlock()
 		}
 		if updateErr != nil {
-			// Under the single-writer-per-DB invariant a lost compare-and-swap
-			// means another writer advanced the cursor. Fail closed with the
-			// conflict and leave the observed head untouched: republishing the
-			// database ref could overwrite an unrecognized newer head.
+			// Under the enforced one-writer-per-DB invariant a lost
+			// compare-and-swap means another writer advanced the cursor, so the
+			// invariant was violated. Fail closed with the conflict and leave
+			// the observed head untouched: blindly republishing the database ref
+			// could overwrite an unrecognized newer head. The revalidation above
+			// guards remote transitions under that invariant; this is detection,
+			// not distributed atomic CAS.
 			return result, updateErr
 		}
 
 		curSeq = newSeq
-		var nextRef [32]byte
-		copy(nextRef[:], ref.Bytes())
-		curRef = &nextRef
+		next := refBytes
+		curRef = &next
 		result.Segments++
 		result.Entries += segLen
 		result.Head = ref
@@ -324,9 +373,82 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 	return result, nil
 }
 
+// reconcileState is the local snapshot cursor after reconciling the
+// authenticated remote head, plus the exact head state that was observed. The
+// caller revalidates observedHead immediately before any irreversible head
+// publish, so a head that changes after the read but before the transition is
+// detected before it can be overwritten.
+type reconcileState struct {
+	seq     uint64
+	ref     *[32]byte
+	pending uint64
+	// observedHead is the exact canonical head seen (nil when the head was
+	// absent). Every publish along the reconciled cursor must first require the
+	// head is still in this state.
+	observedHead *[32]byte
+}
+
+// strictRef returns the fixed 32-byte form of ref and whether ref is a
+// canonical, non-zero swarm reference. It is the single strictness gate for
+// every authenticated head and every PutSegment reference: a short, long, empty
+// or all-zero value is never a real content address, and copying one into a
+// fixed-size array would zero-pad it and let it masquerade as a valid chained
+// reference.
+func strictRef(ref swarm.Address) ([32]byte, bool) {
+	b := ref.Bytes()
+	if len(b) != swarm.HashSize {
+		return [32]byte{}, false
+	}
+	var r [32]byte
+	copy(r[:], b)
+	return r, r != [32]byte{}
+}
+
+// readHead reads the authenticated remote head and returns it only when it is
+// absent (ok=false) or a canonical, non-zero 32-byte reference. A present but
+// malformed head fails closed with ErrSnapshotHeadConflict, so it can never be
+// copied, compared or used to adopt a stale child.
+func (s *Snapshotter) readHead(ctx context.Context, batchID [32]byte) ([32]byte, bool, error) {
+	head, ok, err := s.sink.ReadHead(ctx, batchID)
+	if err != nil {
+		return [32]byte{}, false, fmt.Errorf("stamper: snapshot: read head: %w", err)
+	}
+	if !ok {
+		return [32]byte{}, false, nil
+	}
+	ref, valid := strictRef(head)
+	if !valid {
+		return [32]byte{}, false, fmt.Errorf("stamper: snapshot: head is not a canonical 32-byte reference (length %d): %w", len(head.Bytes()), ErrSnapshotHeadConflict)
+	}
+	return ref, true, nil
+}
+
+// requireHead re-reads the authenticated head and requires it to equal expected
+// exactly: expected == nil demands the head is still absent, otherwise the head
+// must still be the same canonical reference. This is the TOCTOU guard applied
+// immediately before every irreversible head/state transition. Any change (or a
+// malformed head) fails closed with ErrSnapshotHeadConflict and no transition.
+func (s *Snapshotter) requireHead(ctx context.Context, batchID [32]byte, expected *[32]byte) error {
+	head, ok, err := s.readHead(ctx, batchID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case expected == nil && !ok:
+		return nil
+	case expected == nil:
+		return fmt.Errorf("stamper: snapshot: head appeared before the transition: %w", ErrSnapshotHeadConflict)
+	case !ok:
+		return fmt.Errorf("stamper: snapshot: head disappeared before the transition: %w", ErrSnapshotHeadConflict)
+	case head != *expected:
+		return fmt.Errorf("stamper: snapshot: head changed before the transition: %w", ErrSnapshotHeadConflict)
+	}
+	return nil
+}
+
 // reconcileHead reads the authenticated remote head and reconciles it with the
 // local cursor before any publish or heal. It returns the (possibly advanced)
-// cursor and pending count. It accepts:
+// cursor, the pending count, and the exact head state it observed. It accepts:
 //
 //   - no remote head: bootstrap or heal is safe;
 //   - the head equals the local snapshot_ref: consistent;
@@ -346,35 +468,39 @@ func (s *Snapshotter) SnapshotBatch(ctx context.Context, batchID [32]byte, force
 // or merely sequence-similar head) returns ErrSnapshotHeadConflict before any
 // PutSegment or PublishHead, so an unrecognized head is never overwritten. The
 // head's claimed sequence span is validated with checked arithmetic before it is
-// classified. Verifying the child and the marker uses ReadSegment +
-// DecodeSegment and the local rows only: no network write is made merely to
-// derive a reference.
-func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batchID [32]byte, batch Batch, snapSeq uint64, snapRef *[32]byte, pending uint64) (uint64, *[32]byte, uint64, error) {
-	head, ok, err := s.sink.ReadHead(ctx, batchID)
+// classified. The head reference is validated as a canonical 32-byte value by
+// readHead before any copy or use. Verifying the child and the marker uses
+// ReadSegment + DecodeSegment and the local rows only: no network write is made
+// merely to derive a reference.
+func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batchID [32]byte, batch Batch, snapSeq uint64, snapRef *[32]byte, pending uint64) (reconcileState, error) {
+	noop := reconcileState{seq: snapSeq, ref: snapRef, pending: pending}
+	head, ok, err := s.readHead(ctx, batchID)
 	if err != nil {
-		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: read head: %w", err)
+		return noop, err
 	}
 	if !ok {
-		return snapSeq, snapRef, pending, nil
+		return noop, nil
 	}
-	if snapRef != nil && head.Equal(swarm.NewAddress(snapRef[:])) {
+	observed := &head
+	noop.observedHead = observed
+	if snapRef != nil && head == *snapRef {
 		sb.verified, sb.verifiedRef = true, *snapRef
-		return snapSeq, snapRef, pending, nil
+		return noop, nil
 	}
 
-	data, err := s.sink.ReadSegment(ctx, head)
+	data, err := s.sink.ReadSegment(ctx, swarm.NewAddress(head[:]))
 	if err != nil {
-		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: read remote head segment: %w", ErrSnapshotHeadConflict)
+		return noop, fmt.Errorf("stamper: snapshot: read remote head segment: %w", ErrSnapshotHeadConflict)
 	}
 	seg, err := DecodeSegment(data, batchID)
 	if err != nil {
-		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: remote head is malformed: %w", ErrSnapshotHeadConflict)
+		return noop, fmt.Errorf("stamper: snapshot: remote head is malformed: %w", ErrSnapshotHeadConflict)
 	}
 	// Validate the head's claimed sequence span before any classification. A
 	// hostile FirstSeq or entry count must not wrap the comparison below.
 	remoteLast, err := segmentLastSeq(seg)
 	if err != nil {
-		return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: remote head sequence: %w: %w", ErrSnapshotHeadConflict, err)
+		return noop, fmt.Errorf("stamper: snapshot: remote head sequence: %w: %w", ErrSnapshotHeadConflict, err)
 	}
 
 	// Exactly one deterministic publish-before-CAS child is the only head ahead
@@ -393,16 +519,23 @@ func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batc
 			if shapeOK {
 				entries, rerr := s.readEntries(ctx, batchID, snapSeq, int(l))
 				if rerr != nil {
-					return snapSeq, snapRef, pending, rerr
+					return noop, rerr
 				}
 				if uint64(len(entries)) == l && entriesMatch(entries, seg.Entries) {
-					if err := s.advanceCursor(ctx, batchID, snapSeq, snapRef, snapSeq+l, head); err != nil {
-						return snapSeq, snapRef, pending, err
+					// The validated child must still be the head immediately
+					// before the cursor CAS adopts it. If another writer moved
+					// the head, adopting and caching this now-stale child would
+					// chain onto state that is no longer current, so refuse
+					// before the CAS and without marking the ref verified.
+					if err := s.requireHead(ctx, batchID, observed); err != nil {
+						return noop, err
 					}
-					var ref [32]byte
-					copy(ref[:], head.Bytes())
-					sb.verified, sb.verifiedRef = true, ref
-					return snapSeq + l, &ref, pending - l, nil
+					if err := s.advanceCursor(ctx, batchID, snapSeq, snapRef, snapSeq+l, swarm.NewAddress(head[:])); err != nil {
+						return noop, err
+					}
+					sb.verified, sb.verifiedRef = true, head
+					newSeq := snapSeq + l
+					return reconcileState{seq: newSeq, ref: &head, pending: pending - l, observedHead: observed}, nil
 				}
 			}
 		}
@@ -412,9 +545,9 @@ func (s *Snapshotter) reconcileHead(ctx context.Context, sb *snapshotBatch, batc
 	// older head as its direct predecessor. Sequence alone never authorises a
 	// heal. Every other at-or-behind head is unrelated and must fail closed.
 	if remoteLast <= snapSeq && snapRef != nil && s.restoreMarkerPredecessor(ctx, batchID, *snapRef, head, snapSeq) {
-		return snapSeq, snapRef, pending, nil
+		return noop, nil
 	}
-	return snapSeq, snapRef, pending, fmt.Errorf("stamper: snapshot: %w", ErrSnapshotHeadConflict)
+	return noop, fmt.Errorf("stamper: snapshot: %w", ErrSnapshotHeadConflict)
 }
 
 // segmentLastSeq returns the last reservation sequence a segment covers, with
@@ -440,8 +573,10 @@ func segmentLastSeq(seg Segment) (uint64, error) {
 // snapshot_ref is a valid restore marker for this batch whose direct predecessor
 // is head. The marker's reference authenticates the ancestry; its sequence and
 // advance shape are checked against the local snapshot_seq with checked
-// arithmetic. Only this exact relationship authorises healing an older head.
-func (s *Snapshotter) restoreMarkerPredecessor(ctx context.Context, batchID [32]byte, snapRef [32]byte, head swarm.Address, snapSeq uint64) bool {
+// arithmetic. Only this exact relationship authorises healing an older head. head
+// is already a validated canonical 32-byte reference (see readHead), so the
+// comparison cannot be fooled by a short address zero-padding into previous.
+func (s *Snapshotter) restoreMarkerPredecessor(ctx context.Context, batchID [32]byte, snapRef [32]byte, head [32]byte, snapSeq uint64) bool {
 	data, err := s.sink.ReadSegment(ctx, swarm.NewAddress(snapRef[:]))
 	if err != nil {
 		return false
@@ -453,9 +588,7 @@ func (s *Snapshotter) restoreMarkerPredecessor(ctx context.Context, batchID [32]
 	if !marker.Restore || marker.Root != nil || len(marker.Entries) != 0 {
 		return false
 	}
-	var hp [32]byte
-	copy(hp[:], head.Bytes())
-	if marker.Previous != hp {
+	if marker.Previous != head {
 		return false
 	}
 	if snapSeq == math.MaxUint64 || marker.FirstSeq != snapSeq+1 {
