@@ -76,18 +76,24 @@ func acquireDBFileLock(dsn string) (*dbFileLock, error) {
 		return nil, nil
 	}
 
-	// Ensure the database file exists so it can be canonicalized the way SQLite
-	// would create it. The open creates the file only if absent and never
-	// truncates it.
-	probe, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, errDBFileLockUnavailable
-	}
-	_ = probe.Close()
-
+	// Canonicalize through symlinks so equivalent spellings contend on one
+	// sidecar. If the database does not exist yet, create it the way SQLite
+	// would and then resolve it. An existing database — including a hard-link
+	// alias — is only stat-resolved here, never opened.
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return nil, errDBFileLockUnavailable
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, errDBFileLockUnavailable
+		}
+		f, cerr := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if cerr != nil {
+			return nil, errDBFileLockUnavailable
+		}
+		_ = f.Close()
+		real, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, errDBFileLockUnavailable
+		}
 	}
 	real = filepath.Clean(real)
 
