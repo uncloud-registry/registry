@@ -332,16 +332,15 @@ traffic. A startup that cannot migrate exits before serving.
   takes a nonblocking process-lifetime `flock` on a lock sidecar. The sidecar
   name is derived from the database file's **stable identity** (device:inode)
   and lives in a **shared lock-root directory** — never a process-private temp
-  path, so containers that share the database volume still contend. By default
-  the lock root is the canonical database's own directory, which unifies
-  symlink, percent-encoded, and same-directory hard-link aliases. When the
-  database can be reached through hard-link aliases in **different** directories
-  (for example several containers sharing one volume), set
-  `CONTROLPLANE_DB_LOCK_ROOT` to a writable directory **on the same filesystem
-  that every opener is given identically** (commonly the shared volume's mount
-  point, or a directory on it). Because the sidecar name is identity-based, one
-  shared root makes cross-directory aliases contend; a configured root is never
-  silently downgraded — a missing or invalid root fails startup closed. A
+  path, so containers that share the database volume still contend. Production
+  **requires** `CONTROLPLANE_DB_LOCK_ROOT`; every opener must receive the same
+  writable directory on the database filesystem. The shipped Compose files set
+  it to `/var/lib/uncloud-registry`, the database volume directory. Startup
+  verifies that the root and database share a filesystem and fails closed if
+  the root is absent, invalid, or on another filesystem. Development may omit
+  the variable only for single-directory local use; that fallback places the
+  sidecar beside the canonical database and does not cover cross-directory
+  hard-link aliases. A
   database file with more than one hard link at acquisition (`nlink != 1`) is
   refused fail-closed rather than locked. A second live process fails closed at
   startup with a fixed, data-free error before any migration or stamper work.

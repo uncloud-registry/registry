@@ -53,15 +53,14 @@ type ControlPlaneConfig struct {
 	Mode       Mode
 	ListenAddr string
 	DBPath     string
-	// DBLockRoot optionally names a shared, writable directory on the same
+	// DBLockRoot names a shared, writable directory on the same
 	// filesystem as the database that every process opening the database is
 	// given identically. The single-writer lock sidecar is named from the
 	// database file's stable identity and placed there, so hard-link aliases in
-	// different directories contend. Empty selects the default (the database's
-	// own directory), which unifies same-directory aliases but not
-	// cross-directory hard links; a deployment whose database is reachable under
-	// more than one directory must set it. A value that is not a usable
-	// directory fails startup closed rather than silently downgrading.
+	// different directories contend. Production requires a nonempty value.
+	// Development may leave it empty to select the database's own directory,
+	// which only unifies aliases within that directory. An unusable directory
+	// fails startup closed rather than silently downgrading.
 	DBLockRoot         string
 	SessionSecret      string
 	SessionTTL         time.Duration
