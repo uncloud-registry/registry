@@ -18,6 +18,6 @@ func flockAcquire(*os.File) error { return errDBFileLockUnavailable }
 // flockRelease is a no-op because no lock could have been acquired.
 func flockRelease(*os.File) error { return nil }
 
-// requireSingleDBLink cannot be evaluated where no lock primitive exists; it
+// fileLockIdentity cannot be evaluated where no lock primitive exists; it
 // fails closed so the single-writer backstop never silently no-ops.
-func requireSingleDBLink(string) error { return errDBFileLockUnavailable }
+func fileLockIdentity(string) (string, uint64, error) { return "", 0, errDBFileLockUnavailable }

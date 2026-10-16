@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ErrControlPlaneDatabaseLocked is the fixed, data-free startup error returned
@@ -17,30 +18,42 @@ var ErrControlPlaneDatabaseLocked = errors.New("control plane database is alread
 
 // errDBFileLockUnavailable is the fixed, data-free error for a lock that could
 // not be created or acquired for a reason other than contention (a missing
-// directory, a permission failure, or an unsupported platform). The database
-// path is never included.
+// directory, a permission failure, a multi-link database, or an unsupported
+// platform). The database path is never included.
 var errDBFileLockUnavailable = errors.New("control plane database lock is unavailable")
 
 // errDBFileDSNInvalid is the fixed, data-free error for a database DSN whose
-// `file:` URI path is malformed or uses an unsupported form (for example an
-// authority component, or a percent-escape that does not decode). It never
+// `file:` URI path is malformed or uses an unsupported form (for example a
+// nonempty authority, or a percent-escape that does not decode). It never
 // echoes the DSN.
 var errDBFileDSNInvalid = errors.New("control plane database path is invalid or unsupported")
 
+// afterDatabaseTargetResolved is a TEST-ONLY seam invoked by OpenSQLite after
+// the database target is resolved and before the lock is acquired and the
+// database is opened. It exists so a test can mutate the filesystem (for
+// example swap a symlink) in the window that a split-identity bug would exploit.
+// It is stored atomically so the seam can never be a data race, and production
+// never sets it.
+var afterDatabaseTargetResolved atomic.Pointer[func()]
+
 // dbFileLock is one process-lifetime advisory lock over a file-backed
-// control-plane database. The lock is keyed by the canonical real path of the
-// database file (symlinks resolved), so symlink aliases and percent-encoded URI
-// spellings of one file resolve to one lock. A single process may open the same
-// database more than once (for example two *sql.DB handles in tests); those
-// opens SHARE one lock through dbFileLocks and the OS lock is released only when
-// the last owner closes. A second PROCESS always fails closed.
+// control-plane database. The lock is keyed by the stable identity of the
+// database file itself (device plus inode), and the flock sidecar is named from
+// that identity. The sidecar lives in a shared lock-root directory: by default
+// the canonical database's own directory, or an explicitly configured shared
+// root (see acquireDatabaseLock). Because identity is the inode, symlinks,
+// percent-encoded URI spellings and hard-link aliases in any directory map to
+// one sidecar — provided the sidecar directory is the same for every alias
+// (hence the configurable shared root). A database with more than one name at
+// acquisition is refused outright. A single process may open the same database
+// more than once (for example two *sql.DB handles in tests); those opens SHARE
+// one lock through dbFileLocks and the OS lock is released only when the last
+// owner closes. A second PROCESS always fails closed.
 //
-// The flock is taken on a sidecar adjacent to the canonical database file, on
-// the same (shared) filesystem, rather than on the database file itself: the
-// SQLite engine holds its own POSIX record locks on that file and an flock there
-// can collide with them. A database with more than one hard link is refused
-// instead of locked, because an adjacent sidecar cannot be shared by hard links
-// that live in different directories.
+// The flock is taken on a sidecar rather than on the database file itself: on
+// macOS (and on this repository's tested toolchain) holding an flock on the
+// database file collides with the SQLite engine, which uses flock for its own
+// locking (observed as SQLITE_BUSY).
 type dbFileLock struct {
 	key     string
 	sidecar string
@@ -57,57 +70,109 @@ type dbFileLockEntry struct {
 	refcount int
 }
 
-// acquireDBFileLock takes the owning PROCESS's advisory lock for dsn's
-// database. SQLite memory databases are exempt and return (nil, nil). Within
-// the acquiring process, a repeat acquire for the same canonical file reuses
-// the existing lock and bumps its reference count. A different process holding
-// the lock makes this fail closed with ErrControlPlaneDatabaseLocked.
-//
-// The database path is percent-decoded (for `file:` URIs) and canonicalized
-// through symlinks, so equivalent spellings contend on one adjacent sidecar on
-// the shared database filesystem. A database file with more than one hard link
-// is refused fail-closed and data-free before any migration runs.
-func acquireDBFileLock(dsn string) (*dbFileLock, error) {
-	path, isMemory, err := databaseFilePath(dsn)
+// dsnParts is a parsed SQLite DSN.
+type dsnParts struct {
+	path     string // percent-decoded filesystem path (file-backed DSNs)
+	query    string // raw query string without '?' (file: URIs only)
+	isMemory bool
+}
+
+// resolveDatabaseTarget parses dsn, returns the DSN SQLite must open and the
+// canonical filesystem path whose ownership the caller must acquire. The
+// open DSN names exactly the resolved path, so a symlink swapped after
+// resolution cannot leave the process locking one file and using another.
+func resolveDatabaseTarget(dsn string) (openDSN, lockPath string, isMemory bool, err error) {
+	parts, err := parseDSN(dsn)
 	if err != nil {
-		return nil, err
+		return "", "", false, err
 	}
+	if parts.isMemory {
+		return dsn, "", true, nil
+	}
+	real, err := canonicalDatabasePath(parts.path)
+	if err != nil {
+		return "", "", false, err
+	}
+	return buildOpenDSN(real, parts.query), real, false, nil
+}
+
+// canonicalDatabasePath resolves path through symlinks, creating the file the
+// way SQLite would when it does not exist yet. The returned path is the stable
+// target both for locking and for opening. The file is never truncated.
+func canonicalDatabasePath(path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return filepath.Clean(real), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", errDBFileLockUnavailable
+	}
+	f, cerr := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if cerr != nil {
+		return "", errDBFileLockUnavailable
+	}
+	_ = f.Close()
+	real, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", errDBFileLockUnavailable
+	}
+	return filepath.Clean(real), nil
+}
+
+// buildOpenDSN renders the DSN SQLite opens for a resolved file path, preserving
+// the caller's query parameters. The path is percent-escaped so characters such
+// as spaces, '?' and '#' keep their literal meaning for the URI parser.
+func buildOpenDSN(real, query string) string {
+	uri := "file:" + url.PathEscape(real)
+	if query != "" {
+		uri += "?" + query
+	}
+	return uri
+}
+
+// acquireDatabaseLock takes the owning PROCESS's advisory lock for the resolved
+// database file. Memory databases are exempt. Within the acquiring process, a
+// repeat acquire for the same file identity reuses the existing lock and bumps
+// its reference count. A different process holding the lock makes this fail
+// closed with ErrControlPlaneDatabaseLocked.
+//
+// lockRoot, when non-empty, names the shared lock-root directory: a writable
+// directory on the SAME filesystem as the database that every process using the
+// database is given identically (for example the shared volume's mount point or
+// a dedicated directory on it). Because the sidecar file name is derived solely
+// from the database file's stable identity (device:inode) and the sidecar lives
+// in lockRoot, hard-link aliases in DIFFERENT directories necessarily map to the
+// same sidecar and contend — but only when every opener passes the same
+// lockRoot. When lockRoot is empty the sidecar instead sits beside the canonical
+// database file, which still unifies symlink, percent-encoded and same-directory
+// hard-link aliases but CANNOT unify a hard-link alias in another directory;
+// deployments where the database is reachable under more than one directory must
+// configure a shared lock root. A configured lockRoot is never silently
+// downgraded: if it is missing, is not a directory, or cannot hold the sidecar,
+// the acquire fails closed.
+func acquireDatabaseLock(lockPath, lockRoot string, isMemory bool) (*dbFileLock, error) {
 	if isMemory {
 		return nil, nil
 	}
 
-	// Canonicalize through symlinks so equivalent spellings contend on one
-	// sidecar. If the database does not exist yet, create it the way SQLite
-	// would and then resolve it. An existing database — including a hard-link
-	// alias — is only stat-resolved here, never opened.
-	real, err := filepath.EvalSymlinks(path)
+	identity, nlink, err := fileLockIdentity(lockPath)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, errDBFileLockUnavailable
-		}
-		f, cerr := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-		if cerr != nil {
-			return nil, errDBFileLockUnavailable
-		}
-		_ = f.Close()
-		real, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			return nil, errDBFileLockUnavailable
-		}
+		return nil, errDBFileLockUnavailable
 	}
-	real = filepath.Clean(real)
-
-	// Hard links in different directories cannot share an adjacent sidecar, so
-	// multi-link databases are refused rather than silently locked.
-	if err := requireSingleDBLink(real); err != nil {
+	// More than one name for the file: refuse rather than risk a second process
+	// reaching the same inode under a name this lock cannot correlate.
+	if nlink != 1 {
+		return nil, errDBFileLockUnavailable
+	}
+	lockDir, err := resolveLockDir(lockPath, lockRoot)
+	if err != nil {
 		return nil, err
 	}
-
-	sidecar := real + ".lock"
+	sidecar := filepath.Join(lockDir, dblockSidecarName(identity))
 
 	dbFileLocksMu.Lock()
 	defer dbFileLocksMu.Unlock()
-	if e, ok := dbFileLocks[real]; ok {
+	if e, ok := dbFileLocks[identity]; ok {
 		// Another handle in THIS process already owns the lock: share it.
 		e.refcount++
 		return e.lock, nil
@@ -124,16 +189,46 @@ func acquireDBFileLock(dsn string) (*dbFileLock, error) {
 		}
 		return nil, errDBFileLockUnavailable
 	}
-	// Re-check the link count now that the lock is held: a hard link introduced
-	// during setup must not silently bypass the single-writer decision.
-	if err := requireSingleDBLink(real); err != nil {
+	// Re-check identity and link count now that the lock is held: a rename or a
+	// hard link introduced during acquisition must not silently bypass the
+	// single-writer decision.
+	identity2, nlink2, err := fileLockIdentity(lockPath)
+	if err != nil || nlink2 != 1 || identity2 != identity {
 		_ = flockRelease(f)
 		_ = f.Close()
-		return nil, err
+		return nil, errDBFileLockUnavailable
 	}
-	lock := &dbFileLock{key: real, sidecar: sidecar, file: f}
-	dbFileLocks[real] = &dbFileLockEntry{lock: lock, refcount: 1}
+	lock := &dbFileLock{key: identity, sidecar: sidecar, file: f}
+	dbFileLocks[identity] = &dbFileLockEntry{lock: lock, refcount: 1}
 	return lock, nil
+}
+
+// resolveLockDir chooses the directory that holds the lock sidecar. With a
+// configured lockRoot it canonicalises that directory (so equivalent symlinked
+// spellings of the SAME directory agree) and fails closed if it is absent or not
+// a directory — a configured root is never silently replaced by the
+// alias-relative default. With no lockRoot it returns the canonical database's
+// own directory.
+func resolveLockDir(lockPath, lockRoot string) (string, error) {
+	if lockRoot == "" {
+		return filepath.Dir(lockPath), nil
+	}
+	real, err := filepath.EvalSymlinks(lockRoot)
+	if err != nil {
+		return "", errDBFileLockUnavailable
+	}
+	fi, err := os.Stat(real)
+	if err != nil || !fi.IsDir() {
+		return "", errDBFileLockUnavailable
+	}
+	return real, nil
+}
+
+// dblockSidecarName names the lock sidecar from the database file's stable
+// identity alone (never from the path or basename), so two names for one inode
+// map to the same sidecar within a shared lock directory.
+func dblockSidecarName(identity string) string {
+	return ".uncloud-controlplane-dblock-" + strings.ReplaceAll(identity, ":", "_")
 }
 
 // release drops one reference to the lock. When the last reference goes, the
@@ -159,62 +254,82 @@ func (l *dbFileLock) release() {
 	_ = l.file.Close()
 }
 
-// databaseFilePath derives the on-disk path of a SQLite DSN and reports whether
-// the DSN selects an in-memory database (exempt from the single-writer lock).
-// It accepts the forms the repository uses: a plain path, `file:<path>`,
-// `file:<path>?<query>`, `:memory:`, `file::memory:`, and any `file:` DSN whose
-// query sets `mode=memory`. `file:` URI paths are percent-decoded so an encoded
-// spelling of one file resolves to the same path; malformed or unsupported URI
-// forms fail closed. The caller canonicalizes the result through symlinks.
-// Errors are fixed and data-free.
-func databaseFilePath(dsn string) (string, bool, error) {
+// parseDSN splits a SQLite DSN into the filesystem path to resolve, the
+// preserved query string, and whether the database is in-memory (exempt from
+// the single-writer lock). It accepts the repository's forms: a plain path,
+// `file:<path>`, `file:<path>?<query>`, `:memory:`, `file::memory:`, and any
+// `file:` DSN whose query sets `mode=memory`. Malformed or unsupported URI forms
+// fail closed with a fixed, data-free error.
+func parseDSN(dsn string) (dsnParts, error) {
 	if dsn == ":memory:" {
-		return "", true, nil
+		return dsnParts{isMemory: true}, nil
 	}
 	if strings.HasPrefix(dsn, "file:") {
-		return sqliteURIFilePath(dsn[len("file:"):])
+		return parseURIDSN(dsn[len("file:"):])
 	}
 	if dsn == "" {
-		return "", false, errDBFileDSNInvalid
+		return dsnParts{}, errDBFileDSNInvalid
 	}
 	// A plain (non-URI) filename: SQLite treats the whole string literally.
-	return filepath.Clean(dsn), false, nil
+	return dsnParts{path: filepath.Clean(dsn)}, nil
 }
 
-// sqliteURIFilePath decodes the part of a `file:` DSN after the scheme. It
-// percent-decodes the path component and rejects unsupported forms (an
-// authority component, an undecodable escape, or an embedded NUL) with a fixed
-// data-free error rather than silently opening a different file.
-func sqliteURIFilePath(spec string) (string, bool, error) {
-	pathPart := spec
-	query := ""
+// parseURIDSN parses the part of a `file:` DSN after the scheme. It
+// percent-decodes the path component and rejects unsupported forms (a nonempty
+// authority, an undecodable escape, or an embedded NUL) with a fixed data-free
+// error rather than silently opening a different file.
+func parseURIDSN(spec string) (dsnParts, error) {
+	pathPart, query := spec, ""
 	if i := strings.IndexByte(spec, '?'); i >= 0 {
 		pathPart, query = spec[:i], spec[i+1:]
 	}
 	if query != "" {
 		vals, err := url.ParseQuery(query)
 		if err != nil {
-			return "", false, errDBFileDSNInvalid
+			return dsnParts{}, errDBFileDSNInvalid
 		}
 		if strings.EqualFold(strings.TrimSpace(vals.Get("mode")), "memory") {
-			return "", true, nil
+			return dsnParts{isMemory: true}, nil
 		}
+	}
+	pathPart, ok := splitURIAuthority(pathPart)
+	if !ok {
+		return dsnParts{}, errDBFileDSNInvalid
 	}
 	// `:memory:` (also reached via `file::memory:`) names no on-disk file. An
 	// empty path with no memory mode likewise names no file.
 	if pathPart == "" || pathPart == ":memory:" {
-		return "", true, nil
-	}
-	if strings.HasPrefix(pathPart, "//") {
-		// file://authority/path is not an accepted repository form.
-		return "", false, errDBFileDSNInvalid
+		return dsnParts{isMemory: true}, nil
 	}
 	decoded, err := url.PathUnescape(pathPart)
-	if err != nil {
-		return "", false, errDBFileDSNInvalid
+	if err != nil || decoded == "" || strings.IndexByte(decoded, 0) >= 0 {
+		return dsnParts{}, errDBFileDSNInvalid
 	}
-	if decoded == "" || strings.IndexByte(decoded, 0) >= 0 {
-		return "", false, errDBFileDSNInvalid
+	return dsnParts{path: filepath.Clean(decoded), query: query}, nil
+}
+
+// splitURIAuthority separates the optional authority from a `file:` URI path.
+// It accepts the standard empty-authority forms (`file:/abs`, `file:///abs`) and
+// rejects any nonempty authority, returning ok=false.
+func splitURIAuthority(pathPart string) (string, bool) {
+	if !strings.HasPrefix(pathPart, "//") {
+		return pathPart, true
 	}
-	return filepath.Clean(decoded), false, nil
+	rest := pathPart[2:]
+	i := strings.IndexByte(rest, '/')
+	switch {
+	case i < 0:
+		// `file://` or `file://host` with no path: only an empty authority is
+		// accepted, and it names no file.
+		if rest == "" {
+			return "", true
+		}
+		return "", false
+	case i > 0:
+		// A nonempty authority precedes the path.
+		return "", false
+	default:
+		// i == 0: empty authority; the path is the remainder (begins with '/').
+		return rest, true
+	}
 }

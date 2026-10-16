@@ -49,9 +49,19 @@ const (
 // ControlPlaneConfig is the fully validated configuration for the control
 // plane. After Load+Validate it is safe for components to trust.
 type ControlPlaneConfig struct {
-	Mode               Mode
-	ListenAddr         string
-	DBPath             string
+	Mode       Mode
+	ListenAddr string
+	DBPath     string
+	// DBLockRoot optionally names a shared, writable directory on the same
+	// filesystem as the database that every process opening the database is
+	// given identically. The single-writer lock sidecar is named from the
+	// database file's stable identity and placed there, so hard-link aliases in
+	// different directories contend. Empty selects the default (the database's
+	// own directory), which unifies same-directory aliases but not
+	// cross-directory hard links; a deployment whose database is reachable under
+	// more than one directory must set it. A value that is not a usable
+	// directory fails startup closed rather than silently downgrading.
+	DBLockRoot         string
 	SessionSecret      string
 	SessionTTL         time.Duration
 	ExternalURL        *url.URL // nil when not configured
@@ -116,6 +126,7 @@ const (
 	envMode               = "CONTROLPLANE_MODE"
 	envListenAddr         = "CONTROLPLANE_ADDR"
 	envDBPath             = "CONTROLPLANE_DB_PATH"
+	envDBLockRoot         = "CONTROLPLANE_DB_LOCK_ROOT"
 	envSessionSecret      = "CONTROLPLANE_TOKEN_SECRET"
 	envSessionTTL         = "CONTROLPLANE_SESSION_TTL"
 	envExternalURL        = "CONTROLPLANE_EXTERNAL_URL"
@@ -146,6 +157,7 @@ func Load() (*ControlPlaneConfig, error) {
 		Mode:                Mode(trimmedEnv(envMode)),
 		ListenAddr:          envOr(envListenAddr, defaultListenAddr),
 		DBPath:              envOr(envDBPath, defaultDBPath),
+		DBLockRoot:          trimmedEnv(envDBLockRoot),
 		SessionSecret:       rawEnv(envSessionSecret),
 		SessionTTL:          defaultSessionTTL,
 		RegistryDomain:      envOr(envRegistryDomain, defaultRegistryDomain),
@@ -253,6 +265,9 @@ func (c *ControlPlaneConfig) Validate() error {
 	if err := c.validateDBPath(); err != nil {
 		return err
 	}
+	if err := c.validateDBLockRoot(); err != nil {
+		return err
+	}
 	if err := c.validateSessionSecret(); err != nil {
 		return err
 	}
@@ -330,6 +345,19 @@ func (c *ControlPlaneConfig) validateDBPath() error {
 			if _, err := url.ParseQuery(dsn[q+1:]); err != nil {
 				return fmt.Errorf("CONTROLPLANE_DB_PATH file DSN has a malformed query")
 			}
+		}
+	}
+	return nil
+}
+
+// validateDBLockRoot rejects control characters (including NUL) in the optional
+// shared lock root. Whether the directory actually exists and is writable is
+// checked fail-closed when the database opens, so validation stays side-effect
+// free and no filesystem path is echoed.
+func (c *ControlPlaneConfig) validateDBLockRoot() error {
+	for i := 0; i < len(c.DBLockRoot); i++ {
+		if c.DBLockRoot[i] < 0x20 || c.DBLockRoot[i] == 0x7f {
+			return fmt.Errorf("CONTROLPLANE_DB_LOCK_ROOT must not contain control characters")
 		}
 	}
 	return nil

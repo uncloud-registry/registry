@@ -26,7 +26,7 @@ func mustURL(raw string) *url.URL {
 func setEnv(t *testing.T, m map[string]string) {
 	t.Helper()
 	for _, k := range []string{
-		envMode, envListenAddr, envDBPath, envSessionSecret, envSessionTTL,
+		envMode, envListenAddr, envDBPath, envDBLockRoot, envSessionSecret, envSessionTTL,
 		envExternalURL, envRegistryDomain, envRegistryKey, envRegistryKeyID,
 		envMasterKeyFile, envBeeAPIURL, envTrustedProxies, envTLSTermination,
 		envTLSCertFile, envTLSKeyFile, envMigrateLegacy,
@@ -427,6 +427,29 @@ func TestDBPathValidation(t *testing.T) {
 	}
 	if err := (&ControlPlaneConfig{DBPath: "db\x01file"}).validateDBPath(); err == nil {
 		t.Fatal("control character in DB path must be rejected")
+	}
+}
+
+func TestDBLockRootValidation(t *testing.T) {
+	cfg, err := loadValidated(t, prodEnv(map[string]string{envDBLockRoot: "/var/lib/uncloud-registry-lock"}))
+	if err != nil {
+		t.Fatalf("valid lock root rejected: %v", err)
+	}
+	if cfg.DBLockRoot != "/var/lib/uncloud-registry-lock" {
+		t.Fatalf("CONTROLPLANE_DB_LOCK_ROOT not loaded: %q", cfg.DBLockRoot)
+	}
+	// Empty is allowed: it selects the default sidecar placement beside the
+	// canonical database file.
+	if cfg, err := loadValidated(t, prodEnv(nil)); err != nil || cfg.DBLockRoot != "" {
+		t.Fatalf("empty lock root must be allowed: cfg=%q err=%v", cfg.DBLockRoot, err)
+	}
+	// Control characters/NUL are rejected by validateDBLockRoot itself (they
+	// cannot be injected through an env var, so test the method directly).
+	if err := (&ControlPlaneConfig{DBLockRoot: "root\x00"}).validateDBLockRoot(); err == nil {
+		t.Fatal("NUL in lock root must be rejected")
+	}
+	if err := (&ControlPlaneConfig{DBLockRoot: "root\x01x"}).validateDBLockRoot(); err == nil {
+		t.Fatal("control character in lock root must be rejected")
 	}
 }
 

@@ -364,15 +364,42 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 	return nil
 }
 
+// OpenSQLite opens the file-backed control-plane database and takes the
+// single-writer lock with the sidecar placed beside the canonical database file.
+// Use it when the database is reachable under exactly one directory. When the
+// same database may be reached through hard-link aliases in more than one
+// directory (for example several containers sharing one volume), call
+// OpenSQLiteWithLockRoot and give every opener the SAME shared lock root.
 func OpenSQLite(path string) (*Store, error) {
-	// The single-writer backstop is taken BEFORE the database can be used for
-	// migrations or stamper work: a second live process fails closed here, and
-	// the lock is released on every later constructor failure.
-	lock, err := acquireDBFileLock(path)
+	return OpenSQLiteWithLockRoot(path, "")
+}
+
+// OpenSQLiteWithLockRoot behaves like OpenSQLite but places the single-writer
+// lock sidecar in lockRoot — a shared, writable directory on the SAME
+// filesystem as the database that every process using the database is given
+// identically. Because the sidecar name is derived from the database file's
+// stable identity (device:inode), a shared lockRoot makes hard-link aliases in
+// different directories contend. A configured lockRoot is never silently
+// downgraded to the default: a missing or invalid root fails closed. An empty
+// lockRoot selects the default (the canonical database's own directory).
+func OpenSQLiteWithLockRoot(path, lockRoot string) (*Store, error) {
+	// Resolve the DSN to a single canonical target and lock it BEFORE the
+	// database is used for migrations or stamper work. SQLite is then opened on
+	// that same resolved target, so a symlink swapped in between cannot leave us
+	// locking one database and using another. A second live process fails closed
+	// here, and the lock is released on every later constructor failure.
+	openDSN, lockPath, isMemory, err := resolveDatabaseTarget(path)
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", withForeignKeys(path))
+	if fn := afterDatabaseTargetResolved.Load(); fn != nil {
+		(*fn)()
+	}
+	lock, err := acquireDatabaseLock(lockPath, lockRoot, isMemory)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", withForeignKeys(openDSN))
 	if err != nil {
 		lock.release()
 		return nil, err

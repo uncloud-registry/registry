@@ -3,6 +3,7 @@
 package controlplane
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,7 @@ func TestDBFileLockSubprocessHelper(t *testing.T) {
 		t.Skip("subprocess helper; driven by TestDBFileLock* tests")
 	}
 	dsn := os.Getenv("CP_DB_LOCK_DSN")
-	store, err := OpenSQLite(dsn)
+	store, err := OpenSQLiteWithLockRoot(dsn, os.Getenv("CP_DB_LOCK_ROOT"))
 	if err != nil {
 		if errors.Is(err, ErrControlPlaneDatabaseLocked) {
 			fmt.Println("RESULT=LOCKED")
@@ -54,10 +55,18 @@ func TestDBFileLockSubprocessHelper(t *testing.T) {
 // RESULT= line rather than the process status.
 func runDBFileLockHelper(t *testing.T, mode, dsn string) string {
 	t.Helper()
+	return runDBFileLockHelperRoot(t, mode, dsn, "")
+}
+
+// runDBFileLockHelperRoot is runDBFileLockHelper with an explicit shared lock
+// root, so cross-process tests can exercise the configured-lock-root path.
+func runDBFileLockHelperRoot(t *testing.T, mode, dsn, lockRoot string) string {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=TestDBFileLockSubprocessHelper")
 	cmd.Env = append(os.Environ(),
 		"CP_DB_LOCK_HELPER="+mode,
 		"CP_DB_LOCK_DSN="+dsn,
+		"CP_DB_LOCK_ROOT="+lockRoot,
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -71,6 +80,15 @@ func mustOpenStore(t *testing.T, dsn string) *Store {
 	store, err := OpenSQLite(dsn)
 	if err != nil {
 		t.Fatalf("open %q: %v", dsn, err)
+	}
+	return store
+}
+
+func mustOpenStoreRoot(t *testing.T, dsn, lockRoot string) *Store {
+	t.Helper()
+	store, err := OpenSQLiteWithLockRoot(dsn, lockRoot)
+	if err != nil {
+		t.Fatalf("open %q (lock root %q): %v", dsn, lockRoot, err)
 	}
 	return store
 }
@@ -254,7 +272,8 @@ func TestDBFileLockHardLinkRefusedFailClosed(t *testing.T) {
 
 // TestDBFileLockSidecarAdjacentToDatabase proves the sidecar lives on the shared
 // database filesystem next to the canonical database file, not in a
-// process-private temporary directory (which containers may not share).
+// process-private temporary directory (which containers may not share), and that
+// its name carries the file's stable identity.
 func TestDBFileLockSidecarAdjacentToDatabase(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "adjacent.sqlite")
@@ -268,13 +287,153 @@ func TestDBFileLockSidecarAdjacentToDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve database path: %v", err)
 	}
-	want := real + ".lock"
-	if store.lock.sidecar != want {
-		t.Fatalf("sidecar must be adjacent to the canonical database: got %q want %q", store.lock.sidecar, want)
-	}
 	if filepath.Dir(store.lock.sidecar) != filepath.Dir(real) {
 		t.Fatalf("sidecar must share the database directory: got %q want dir %q", store.lock.sidecar, filepath.Dir(real))
 	}
+	if !strings.Contains(filepath.Base(store.lock.sidecar), strings.ReplaceAll(store.lock.key, ":", "_")) {
+		t.Fatalf("sidecar name must carry the stable identity %q: got %q", store.lock.key, store.lock.sidecar)
+	}
+}
+
+// TestDBFileLockForeignDirectoryLinkThenUnlinkAliasConflicts proves the lock is
+// keyed by stable inode identity within a SHARED lock root, not by path: create
+// a hard link in a DIFFERENT (sibling) directory and unlink the original name
+// (so the file is back to nlink==1 under a new name in another directory), and
+// the surviving name must still contend on the held lock. This is the
+// cross-directory bypass the configured shared lock root exists to close: the
+// identity-named sidecar must land in the root, not beside whichever alias was
+// used.
+func TestDBFileLockForeignDirectoryLinkThenUnlinkAliasConflicts(t *testing.T) {
+	root := t.TempDir()
+	dirA := filepath.Join(root, "a")
+	dirB := filepath.Join(root, "b")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	target := filepath.Join(dirA, "target.sqlite")
+	alias := filepath.Join(dirB, "alias.sqlite")
+
+	store := mustOpenStoreRoot(t, target, root)
+	defer func() { _ = store.Close() }()
+
+	if err := os.Link(target, alias); err != nil {
+		t.Fatalf("create cross-directory hard link: %v", err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("unlink original: %v", err)
+	}
+
+	out := runDBFileLockHelperRoot(t, "open", alias, root)
+	if strings.Contains(out, "RESULT=OPEN") {
+		t.Fatalf("a cross-directory link-then-unlink alias must never open the locked inode; helper output:\n%s", out)
+	}
+	if !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("a cross-directory link-then-unlink alias must contend on the held lock; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockConfiguredRootMissingFailsClosed proves a configured shared
+// lock root is never silently downgraded: an absent or non-directory root fails
+// closed with the fixed, data-free error rather than falling back to an
+// alias-relative sidecar.
+func TestDBFileLockConfiguredRootMissingFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root-required.sqlite")
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	_, err := OpenSQLiteWithLockRoot(path, missing)
+	if err == nil {
+		t.Fatal("a missing configured lock root must fail closed")
+	}
+	if errors.Is(err, ErrControlPlaneDatabaseLocked) {
+		t.Fatalf("a missing lock root is a configuration error, not contention: %v", err)
+	}
+	if strings.Contains(err.Error(), missing) || strings.Contains(err.Error(), path) {
+		t.Fatalf("lock-root failure must be data-free, got %q", err.Error())
+	}
+}
+
+// TestDBFileLockFileTripleSlashAbsoluteConflicts proves the standard
+// empty-authority `file:///absolute/path` form is accepted and collides with the
+// equivalent plain absolute path.
+func TestDBFileLockFileTripleSlashAbsoluteConflicts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "triple.sqlite")
+	store := mustOpenStore(t, path)
+	defer func() { _ = store.Close() }()
+
+	uriForm := "file://" + path // file:// + /abs/... == file:///abs/...
+	if out := runDBFileLockHelper(t, "open", uriForm); !strings.Contains(out, "RESULT=LOCKED") {
+		t.Fatalf("file:/// absolute form must collide on the same lock; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockNonemptyAuthorityRejected proves a nonempty authority is still
+// refused fail-closed and data-free.
+func TestDBFileLockNonemptyAuthorityRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authority-canary.sqlite")
+	dsn := "file://host" + path
+	_, err := OpenSQLite(dsn)
+	if err == nil {
+		t.Fatalf("nonempty authority %q must be rejected", dsn)
+	}
+	if strings.Contains(err.Error(), path) {
+		t.Fatalf("authority rejection must be data-free, got %q", err.Error())
+	}
+}
+
+// TestOpenSQLiteLocksAndOpensCanonicalTarget proves the fixed split-identity:
+// SQLite opens the canonical target whose ownership was acquired. A symlink is
+// swapped to a DIFFERENT database after resolution but before the open; the
+// store must still use the originally resolved database.
+func TestOpenSQLiteLocksAndOpensCanonicalTarget(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.sqlite")
+	b := filepath.Join(dir, "b.sqlite")
+	link := filepath.Join(dir, "link.sqlite")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+	}
+	if err := os.Symlink(a, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	swap := func() {
+		_ = os.Remove(link)
+		_ = os.Symlink(b, link)
+	}
+	old := afterDatabaseTargetResolved.Swap(&swap)
+	defer afterDatabaseTargetResolved.Store(old)
+
+	store := mustOpenStore(t, link)
+	defer func() { _ = store.Close() }()
+	if _, err := store.DB.Exec("CREATE TABLE probe(x)"); err != nil {
+		t.Fatalf("create probe table: %v", err)
+	}
+
+	if !directTableExists(t, a, "probe") {
+		t.Fatal("SQLite must have opened the resolved canonical target (a), not the swapped symlink")
+	}
+	if directTableExists(t, b, "probe") {
+		t.Fatal("SQLite must not have opened the symlink's new target (b)")
+	}
+}
+
+// directTableExists opens path directly (bypassing the single-writer lock) and
+// reports whether the named table exists.
+func directTableExists(t *testing.T, path, table string) bool {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("select count(*) from sqlite_master where type='table' and name=?", table).Scan(&n); err != nil {
+		t.Fatalf("query %s: %v", path, err)
+	}
+	return n > 0
 }
 
 // TestDBFileLockPercentEncodedAliasConflicts proves a percent-encoded file: URI

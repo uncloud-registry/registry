@@ -63,7 +63,7 @@ func TestPrepareFailureReleasesDatabaseLock(t *testing.T) {
 	var opened *controlplane.Store
 	deps := defaultDeps()
 	deps.loadMasterKey = fakeMasterKey(t)
-	deps.openStore = func(string) (*controlplane.Store, error) {
+	deps.openStore = func(string, string) (*controlplane.Store, error) {
 		store, err := controlplane.OpenSQLite(path)
 		if err != nil {
 			return nil, err

@@ -311,7 +311,7 @@ type controlPlaneDeps struct {
 	newRegistryIssuer      func(priv ed25519.PrivateKey, issuer, keyID string) (*auth.RegistryTokenIssuer, error)
 	loadTLSKeyPair         func(certFile, keyFile string) (tls.Certificate, error)
 	loadInternalTLSKeyPair func(certFile, keyFile string) (tls.Certificate, error)
-	openStore              func(dbPath string) (*controlplane.Store, error)
+	openStore              func(dbPath, lockRoot string) (*controlplane.Store, error)
 	loadInternalSecret     func(path string) ([]byte, error)
 }
 
@@ -325,7 +325,7 @@ func defaultDeps() controlPlaneDeps {
 		},
 		loadTLSKeyPair:         credential.LoadTLSKeyPair,
 		loadInternalTLSKeyPair: credential.LoadTLSKeyPair,
-		openStore:              controlplane.OpenSQLite,
+		openStore:              controlplane.OpenSQLiteWithLockRoot,
 		loadInternalSecret:     credential.LoadSecretFile,
 	}
 }
@@ -441,7 +441,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		tlsCert = &cert
 	}
 
-	store, err := deps.openStore(cfg.DBPath)
+	store, err := deps.openStore(cfg.DBPath, cfg.DBLockRoot)
 	if err != nil {
 		return nil, err
 	}

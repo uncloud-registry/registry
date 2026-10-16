@@ -4,6 +4,7 @@ package controlplane
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -31,17 +32,12 @@ func flockRelease(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }
 
-// requireSingleDBLink fails closed if path has hard links other than the one
-// directory entry we intend to lock. An adjacent sidecar cannot be shared by
-// hard links in different directories, so a multi-link database is refused
-// rather than silently accepted under one of its names.
-func requireSingleDBLink(path string) error {
+// fileLockIdentity returns the stable identity (device:inode) of path and its
+// hard-link count. Identity is the inode, so path aliases of one file share it.
+func fileLockIdentity(path string) (string, uint64, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
-		return errDBFileLockUnavailable
+		return "", 0, err
 	}
-	if st.Nlink != 1 {
-		return errDBFileLockUnavailable
-	}
-	return nil
+	return fmt.Sprintf("%d:%d", uint64(st.Dev), st.Ino), uint64(st.Nlink), nil
 }

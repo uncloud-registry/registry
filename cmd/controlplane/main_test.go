@@ -188,6 +188,31 @@ func fakeMasterKey(t *testing.T) func(string) (*controlplane.FeedKeyCipher, erro
 	}
 }
 
+// TestPreparePassesDBLockRootToOpenStore proves the configured shared lock root
+// is threaded through startup assembly to the store opener, so production can
+// place the single-writer lock on a shared volume namespace.
+func TestPreparePassesDBLockRootToOpenStore(t *testing.T) {
+	cfg := testCfg(config.ModeProduction, config.TLSTermDirect)
+	cfg.DBLockRoot = "/var/lib/uncloud-registry-lock"
+	var gotDBPath, gotLockRoot string
+	deps := defaultDeps()
+	deps.loadMasterKey = fakeMasterKey(t)
+	deps.loadTLSKeyPair = func(_, _ string) (tls.Certificate, error) {
+		return tls.Certificate{}, nil
+	}
+	deps.openStore = func(dbPath, lockRoot string) (*controlplane.Store, error) {
+		gotDBPath, gotLockRoot = dbPath, lockRoot
+		return &controlplane.Store{}, nil
+	}
+
+	if _, err := prepareControlPlane(cfg, deps); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if gotDBPath != cfg.DBPath || gotLockRoot != cfg.DBLockRoot {
+		t.Fatalf("openStore must receive the configured DB path and lock root: got (%q, %q)", gotDBPath, gotLockRoot)
+	}
+}
+
 func TestPrepareDirectChoosesTLSAndOpensDBLast(t *testing.T) {
 	cfg := testCfg(config.ModeProduction, config.TLSTermDirect)
 	var tlsLoaded, storeOpened int
@@ -197,7 +222,7 @@ func TestPrepareDirectChoosesTLSAndOpensDBLast(t *testing.T) {
 		tlsLoaded++
 		return tls.Certificate{}, nil
 	}
-	deps.openStore = func(_ string) (*controlplane.Store, error) {
+	deps.openStore = func(_, _ string) (*controlplane.Store, error) {
 		storeOpened++
 		return &controlplane.Store{}, nil
 	}
@@ -224,7 +249,7 @@ func TestPrepareTrustedProxyServesInternalHTTP(t *testing.T) {
 		tlsLoaded++
 		return tls.Certificate{}, nil
 	}
-	deps.openStore = func(_ string) (*controlplane.Store, error) {
+	deps.openStore = func(_, _ string) (*controlplane.Store, error) {
 		storeOpened++
 		return &controlplane.Store{}, nil
 	}
@@ -255,7 +280,7 @@ func TestPrepareInvalidMasterKeyZeroSideEffects(t *testing.T) {
 		tlsLoaded++
 		return tls.Certificate{}, nil
 	}
-	deps.openStore = func(_ string) (*controlplane.Store, error) {
+	deps.openStore = func(_, _ string) (*controlplane.Store, error) {
 		storeOpened++
 		return &controlplane.Store{}, nil
 	}
@@ -279,7 +304,7 @@ func TestPrepareMalformedTLSFilesFailBeforeDB(t *testing.T) {
 			deps.loadTLSKeyPair = func(_, _ string) (tls.Certificate, error) {
 				return tls.Certificate{}, errInjected
 			}
-			deps.openStore = func(_ string) (*controlplane.Store, error) {
+			deps.openStore = func(_, _ string) (*controlplane.Store, error) {
 				storeOpened++
 				return &controlplane.Store{}, nil
 			}
@@ -302,7 +327,7 @@ func TestPrepareInvalidValuesCauseZeroFileDBListenActions(t *testing.T) {
 		masterRun, storeRun := 0, 0
 		deps := defaultDeps()
 		deps.loadMasterKey = func(_ string) (*controlplane.FeedKeyCipher, error) { masterRun++; return nil, errInjected }
-		deps.openStore = func(_ string) (*controlplane.Store, error) { storeRun++; return &controlplane.Store{}, nil }
+		deps.openStore = func(_, _ string) (*controlplane.Store, error) { storeRun++; return &controlplane.Store{}, nil }
 		if _, err := prepareControlPlane(cfg, deps); err == nil {
 			t.Fatal("weak session secret must abort startup")
 		}
@@ -316,7 +341,7 @@ func TestPrepareInvalidValuesCauseZeroFileDBListenActions(t *testing.T) {
 		var storeRun int
 		deps := defaultDeps()
 		deps.loadMasterKey = fakeMasterKey(t)
-		deps.openStore = func(_ string) (*controlplane.Store, error) { storeRun++; return &controlplane.Store{}, nil }
+		deps.openStore = func(_, _ string) (*controlplane.Store, error) { storeRun++; return &controlplane.Store{}, nil }
 		if _, err := prepareControlPlane(cfg, deps); err == nil {
 			t.Fatal("invalid registry seed must abort startup")
 		}

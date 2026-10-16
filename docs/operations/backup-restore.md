@@ -216,25 +216,48 @@ remote snapshot head the gateway serves. There are two recovery paths and they
 are **not** interchangeable. An arbitrary or older **live** SQLite copy is a
 supported source in neither case.
 
-1. **Archive restore, in place — supported only when it still reconciles.** A
+1. **Archive restore, in place — safe only from a quiesced copy.** A
    `backup.sh` archive (`VACUUM INTO`, `verify-backup.sh`-clean) restored to a
-   fresh, drained destination is the only supported file-level source. It is
-   usable **only if** its local state (`stamp_items`, `stamp_floors`,
-   `stamp_clock`, `stamp_batches.snapshot_seq`/`snapshot_ref`) still reconciles
-   **exactly** with the authenticated remote head. Startup compares the local
-   head against the gateway's authenticated head before serving and **refuses**
-   on any disagreement (`ErrSnapshotHeadConflict`/`ErrRestoreHeadStale`
-   classes) — it never overwrites. An older archive whose sequence or
-   high-water lag reservations the network has since burned does **not**
-   reconcile and will not start: never restore an older archive expecting it to
-   recover or start.
+   fresh, drained destination is the only supported file-level source, but
+   `backup.sh` copies the database **online**: writers can remain active while
+   `VACUUM INTO` snapshots it. Head equality is therefore **not** proof that the
+   archive is safe. A reservation or timestamp issued **after** the copy was
+   taken but **before** the next published snapshot is absent from the archive,
+   and if the remote head has not yet advanced the archive's saved cursor can
+   still equal that head — so startup sees a matching head and cannot know the
+   rows are missing.
 
-2. **Empty-log remote rebuild — a separate procedure, not an archive restore.**
-   Rebuilding from the authenticated snapshot feed alone, starting from an
-   **empty** local reservation log, is a distinct recovery path. It is **not**
-   achieved by restoring a full database archive and is **not implemented**
-   here; do not describe an archive restore as this procedure. It is tracked
-   with the deferred reference-stack drill.
+   The safe operational condition is a **quiesced source**: drain writers (take
+   the datastore offline for the copy), or otherwise prove that no reservation
+   has been issued that the archive's saved cursor does not already cover,
+   before archiving. Under that condition the archived local state
+   (`stamp_items`, `stamp_floors`, `stamp_clock`,
+   `stamp_batches.snapshot_seq`/`snapshot_ref`) is complete and reconciles
+   exactly.
+
+   Startup enforcement is partial and fails closed only on what it can see: it
+   reads the authenticated remote head and **refuses** any detectable
+   disagreement (`ErrSnapshotHeadConflict`/`ErrRestoreHeadStale` classes) rather
+   than overwriting. It **cannot** detect the quiescence gap above — a head that
+   has not advanced carries no record of the missing rows. Never rely on the
+   head check alone; a full online archive is a supported source only when the
+   operator has enforced quiescence (or verified no pending reservation) at copy
+   time. Never restore an older archive expecting it to recover reservations it
+   never captured.
+
+2. **Empty-log remote rebuild — partially implemented, not an archive restore.**
+   Startup already implements the narrow case of a **pristine** local batch
+   (empty reservation log) with an existing authenticated remote head: it
+   restores that batch from the head (`Recoverer.RestoreBatch`) and then always
+   forces a snapshot, healing a stale head (`ErrRestoreHeadStale`) and making
+   the restored tail durable; a pristine batch with **no** head is simply a new
+   batch, and a non-pristine batch is force-snapshotted. An unrelated or newer
+   head fails closed (`ErrSnapshotHeadConflict`). What remains **deferred** is
+   the broader disaster-recovery drill: starting from a fully empty local
+   database and rebuilding the entire reference stack end-to-end from the
+   authenticated feed. That is tracked with the deferred reference-stack drill
+   and is **not** achieved by restoring a full database archive; do not describe
+   an archive restore as this procedure.
 
 ### Never rewrite immutable stamper state
 
@@ -304,18 +327,27 @@ traffic. A startup that cannot migrate exits before serving.
 ### Exactly one process/container per control-plane database
 
 - Exactly **one** process/container may mount or use a control-plane database.
-  `OpenSQLite` canonicalizes the database path (percent-decodes `file:` URIs
-  and resolves symlinks) and takes a nonblocking process-lifetime `flock` on
-  the adjacent `<canonical-database-file>.lock` sidecar, **on the same shared
-  database filesystem** — never a process-private temp path, so containers that
-  share the database volume still contend. A second live process fails closed at
+  `OpenSQLite` canonicalizes the database target (percent-decodes `file:` URIs
+  and resolves symlinks), opens SQLite on that **same** resolved target, and
+  takes a nonblocking process-lifetime `flock` on a lock sidecar. The sidecar
+  name is derived from the database file's **stable identity** (device:inode)
+  and lives in a **shared lock-root directory** — never a process-private temp
+  path, so containers that share the database volume still contend. By default
+  the lock root is the canonical database's own directory, which unifies
+  symlink, percent-encoded, and same-directory hard-link aliases. When the
+  database can be reached through hard-link aliases in **different** directories
+  (for example several containers sharing one volume), set
+  `CONTROLPLANE_DB_LOCK_ROOT` to a writable directory **on the same filesystem
+  that every opener is given identically** (commonly the shared volume's mount
+  point, or a directory on it). Because the sidecar name is identity-based, one
+  shared root makes cross-directory aliases contend; a configured root is never
+  silently downgraded — a missing or invalid root fails startup closed. A
+  database file with more than one hard link at acquisition (`nlink != 1`) is
+  refused fail-closed rather than locked. A second live process fails closed at
   startup with a fixed, data-free error before any migration or stamper work.
-  A database file with more than one hard link (`nlink != 1`) is refused
-  fail-closed rather than locked, because an adjacent sidecar cannot be shared
-  by hard links that live in different directories. The lock is released on
-  `Store.Close`. `restore.sh`'s `lsof` guard is a courtesy pre-check; the
-  runtime lock is the enforcement backstop, so a misconfigured second replica
-  cannot corrupt stamper state.
+  The lock is released on `Store.Close`. `restore.sh`'s `lsof` guard is a
+  courtesy pre-check; the runtime lock is the enforcement backstop, so a
+  misconfigured second replica cannot corrupt stamper state.
 
 ### Predeployment readiness checklist (read-only)
 

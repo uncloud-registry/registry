@@ -37,7 +37,7 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	deps.loadInternalSecret = func(string) ([]byte, error) {
 		return []byte("K7#q2!vL9@dR4$wX8%zP1&nM6^tY3*eB"), nil
 	}
-	deps.openStore = func(string) (*controlplane.Store, error) {
+	deps.openStore = func(string, string) (*controlplane.Store, error) {
 		store, err := controlplane.OpenSQLite(filepath.Join(t.TempDir(), "cp.sqlite"))
 		if err != nil {
 			return nil, err
