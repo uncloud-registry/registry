@@ -45,16 +45,23 @@ func (s *FeedKeySource) SignerFor(ctx context.Context, registryID int64) (crypto
 		return nil, fmt.Errorf("stamper key source: %w", err)
 	}
 	// Refuse a non-ready registry BEFORE any key material is touched: a
-	// provisioning/failed registry has no published policy yet, so it must
-	// never sign stamps. The error carries no key or address material.
+	// failed registry (or any state other than a currently-provisioning one)
+	// has no published policy yet, so it must never sign stamps. The error
+	// carries no key or address material.
 	//
-	// The ONLY exception is the control plane's own bootstrap publication: the
-	// reconciler carries the unexported bootstrapStampCapability on its context
-	// while it uploads and feed-publishes the policy that lets the registry
-	// become ready. No externally-derived context can carry it (see
-	// bootstrap_stamp.go), so external stamp/feed-sign requests keep the gate.
-	if row.ProvisioningState != ProvisioningStateReady && !allowBootstrapStamp(ctx) {
-		return nil, errFeedKeySourceNotReady
+	// A READY registry takes the ordinary path. The ONLY exception for a
+	// non-ready registry is the control plane's own bootstrap publication: the
+	// reconciler carries the unexported bootstrapStampCapability bound to THIS
+	// registry ID on its context while it uploads and feed-publishes the policy
+	// that lets the registry become ready. No externally-derived context can
+	// carry it, and a capability minted for a different registry is rejected
+	// (see bootstrap_stamp.go). Crucially, the exception is limited to
+	// ProvisioningStateProvisioning: a failed/other registry is denied EVEN
+	// with a matching capability.
+	if row.ProvisioningState != ProvisioningStateReady {
+		if row.ProvisioningState != ProvisioningStateProvisioning || !allowBootstrapStamp(ctx, registryID) {
+			return nil, errFeedKeySourceNotReady
+		}
 	}
 	storedOwner := spec.NormalizeOwner(row.FeedOwnerAddress)
 

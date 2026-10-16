@@ -163,8 +163,12 @@ type stagingServiceConstructor func(config.RegistryConfig) (staging.RegistryStor
 // releaseStaging releases a staging service that a failed startup opened but
 // never handed to the handler. Production releases the concrete durable service
 // through io.Closer (closing the spool descriptor and the pinned SQLite
-// connections). It is a seam so a test can deterministically assert that the
-// deferred startup-failure guard actually runs.
+// connections). It is deliberately NOT injectable: it is fixed inside the
+// shared production constructor so the entrypoint cannot diverge from the
+// release the test proves. A test observes release by having the staging-
+// constructor seam return a close-recording wrapper around the real service;
+// releaseStaging then closes that wrapper (recording) which delegates to the
+// real service.
 func releaseStaging(store staging.RegistryStore) {
 	if ic, ok := store.(io.Closer); ok {
 		_ = ic.Close()
@@ -172,17 +176,19 @@ func releaseStaging(store staging.RegistryStore) {
 }
 
 // buildChunkHandler builds the production chunk-gateway handler using the real
-// durable staging service constructor and release hook.
+// durable staging service constructor.
 func buildChunkHandler() (http.Handler, error) {
-	return buildChunkHandlerWithStaging(buildStagingService, releaseStaging)
+	return buildChunkHandlerWithStaging(buildStagingService)
 }
 
-// buildChunkHandlerWithStaging is the production constructor with the staging
-// service constructor and its startup-failure release hook injected. Production
-// always passes buildStagingService and releaseStaging, so behavior is
-// unchanged; tests pass observing wrappers (see
-// TestBuildChunkHandlerClosesStagingOnLaterConfigFailure).
-func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor, release func(staging.RegistryStore)) (http.Handler, error) {
+// buildChunkHandlerWithStaging is the production constructor with ONLY the
+// staging service constructor injected (a narrow seam so a test can wrap the
+// real service and observe release). The startup-failure release hook is FIXED
+// (releaseStaging), never injected, so mutating the production entrypoint
+// cannot bypass the release the test asserts. Production always passes
+// buildStagingService, so behavior is unchanged; tests pass an observing
+// wrapper (see TestBuildChunkHandlerClosesStagingOnLaterConfigFailure).
+func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor) (http.Handler, error) {
 	// REGISTRY_BACKEND=chunk selects the chunk-gateway production backend, which
 	// requires at least one configured gateway. Fail closed BEFORE any
 	// listener/client when CHUNKSTORE_GATEWAYS is absent (including
@@ -278,7 +284,7 @@ func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor, release 
 	stageOwnedByHandler := false
 	defer func() {
 		if !stageOwnedByHandler {
-			release(stageStore)
+			releaseStaging(stageStore)
 		}
 	}()
 
@@ -305,10 +311,13 @@ func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor, release 
 	// controlplane resolution the loop is NOT started — staged uploads still
 	// expire via the upload-time checks, but the periodic reaper is off.
 	if _, isStatic := registryResolver.(resolve.StaticRegistryIdentityResolver); isStatic && backend.cleanupEnabled {
-		cleanup, err := buildCleanup(stageStore, objects, resolver)
-		if err != nil {
-			return nil, fmt.Errorf("staging cleanup: %w", err)
-		}
+		// Validate the cheap, config-driven cleanup settings FIRST, before
+		// constructing the cleanup over the durable staging service. This keeps
+		// startup failures deterministic and, in particular, lets a bad
+		// REGISTRY_CLEANUP_BATCH/INTERVAL fail closed BEFORE the concrete
+		// staging service is threaded into the cleanup — so the startup-failure
+		// release guard still runs on the opened service (and a test can observe
+		// it through the staging-constructor seam).
 		interval, err := cleanupIntervalFromEnv()
 		if err != nil {
 			return nil, err
@@ -316,6 +325,10 @@ func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor, release 
 		batch, err := cleanupBatchFromEnv()
 		if err != nil {
 			return nil, err
+		}
+		cleanup, err := buildCleanup(stageStore, objects, resolver)
+		if err != nil {
+			return nil, fmt.Errorf("staging cleanup: %w", err)
 		}
 		cleanupCtx, cancelCleanup := context.WithCancel(context.Background())
 		cleanupDone := runCleanupLoop(cleanupCtx, cleanup, interval, batch, func(res staging.CleanupResult, passErr error) {

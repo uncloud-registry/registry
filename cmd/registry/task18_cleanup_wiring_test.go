@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -88,18 +89,42 @@ func TestCommittedRefsOversizedRepoStateFailsClosedBounded(t *testing.T) {
 	}
 }
 
+// recordingStagingStore wraps the real durable staging service with a Close
+// that records release in released, then delegates to the real service's Close.
+// The production release hook (releaseStaging) is FIXED inside the shared
+// constructor and closes whatever the constructor returned; returning this
+// wrapper from the staging-constructor seam is how the test observes that the
+// fixed production release actually ran (rather than injecting a release).
+type recordingStagingStore struct {
+	staging.RegistryStore
+	released *bool
+}
+
+func (r *recordingStagingStore) Close() error {
+	*r.released = true
+	if ic, ok := r.RegistryStore.(io.Closer); ok {
+		return ic.Close()
+	}
+	return nil
+}
+
 // TestBuildChunkHandlerClosesStagingOnLaterConfigFailure proves a chunk-mode
 // startup that fails AFTER the durable staging service has been opened (here,
 // an invalid REGISTRY_CLEANUP_BATCH) fails closed with the specific error AND
-// actually RELEASES the opened staging service (spool + pinned SQLite handles)
-// instead of leaking it, and never returns a working handler.
+// that the FIXED production release actually runs on the opened service (spool +
+// pinned SQLite handles) instead of leaking it, and never returns a working
+// handler.
 //
-// The release is observed through the narrow, production-identical staging
-// seams (buildChunkHandlerWithStaging): the test injects the REAL
-// buildStagingService and a release hook that records the call and then
-// delegates to the real releaseStaging (which closes the concrete durable
-// service). If the deferred startup-failure guard is removed — a compile-safe
-// mutation — the hook is never invoked and this assertion fails.
+// The only injectable seam is the staging-constructor (buildChunkHandlerWithStaging):
+// the test injects the REAL buildStagingService wrapped in a close-recording
+// store. The startup-failure release hook is NOT injectable — the production
+// constructor always closes through the fixed releaseStaging. The invalid
+// cleanup batch is validated BEFORE the cleanup is constructed over the service
+// (see buildChunkHandlerWithStaging), so the wrapper is never threaded into
+// staging.NewCleanup; it exists purely to observe the fixed release. So if the
+// deferred guard's release call is removed (a compile-safe mutation) the
+// wrapper's Close is never invoked and the assertion fails; mutating the
+// entrypoint cannot bypass it.
 func TestBuildChunkHandlerClosesStagingOnLaterConfigFailure(t *testing.T) {
 	f := newChunkGatewayFixture(t)
 	key := newConfigTestKey(t)
@@ -123,17 +148,14 @@ func TestBuildChunkHandlerClosesStagingOnLaterConfigFailure(t *testing.T) {
 	)
 	newStaging := func(rc config.RegistryConfig) (staging.RegistryStore, observability.StagingStatsSource, error) {
 		store, stats, err := buildStagingService(rc)
-		if err == nil {
-			opened = true
+		if err != nil {
+			return nil, nil, err
 		}
-		return store, stats, err
-	}
-	release := func(store staging.RegistryStore) {
-		released = true
-		releaseStaging(store) // the real release: closes the opened service
+		opened = true
+		return &recordingStagingStore{RegistryStore: store, released: &released}, stats, nil
 	}
 
-	if _, err := buildChunkHandlerWithStaging(newStaging, release); err == nil {
+	if _, err := buildChunkHandlerWithStaging(newStaging); err == nil {
 		t.Fatal("an invalid cleanup batch must fail registry startup closed")
 	} else if !strings.Contains(err.Error(), envCleanupBatch) {
 		t.Fatalf("post-open failure must surface the batch config error, got: %v", err)

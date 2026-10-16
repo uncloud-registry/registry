@@ -188,6 +188,9 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	if err != nil {
 		return fmt.Errorf("reconcile: load registry %d: %w", job.RegistryID, err)
 	}
+	if reg.ID != job.RegistryID {
+		return fmt.Errorf("reconcile: loaded registry %d does not match job registry %d", reg.ID, job.RegistryID)
+	}
 
 	// Stages 1 and 2 are the control plane's OWN bootstrap publication. The
 	// registry is still 'provisioning' by construction here (it is marked ready
@@ -195,10 +198,13 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// stamping key source would otherwise refuse it with the ready gate and
 	// deadlock bootstrap: signing is refused until ready, and the registry
 	// cannot become ready without signing. Grant exactly that narrow capability
-	// on a child context around the two writing stages. It is unexported-typed
-	// (bootstrap_stamp.go), so no externally-derived request context can carry
-	// it, and stages 3-4 only read, so they keep the bare ctx.
-	bootstrapCtx := withBootstrapStamp(ctx)
+	// on a child context around the two writing stages, BOUND to this job's
+	// registry ID (so it can never sign for a different provisioning registry).
+	// It is unexported-typed (bootstrap_stamp.go), so no externally-derived
+	// request context can carry it; the key source additionally requires the
+	// registry be ProvisioningStateProvisioning, so a failed registry is denied
+	// even with the capability; stages 3-4 only read, so they keep the bare ctx.
+	bootstrapCtx := withBootstrapStamp(ctx, reg.ID)
 
 	// Stage 1 — upload the deterministic canonical payload. Skip when the
 	// object ref is already persisted (upload completed on a prior attempt).

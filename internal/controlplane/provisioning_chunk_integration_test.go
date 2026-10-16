@@ -205,7 +205,7 @@ func TestProvisioningChunkResolverCatchesMisdirectedFeed(t *testing.T) {
 		authPolicyFeedRef(created.Registry),
 		stampPolicyFeedRef(created.Registry),
 	} {
-		if err := h.updater.UpdateRegistryFeed(withBootstrapStamp(ctx), created.Registry, feed, wrong, h.batch, true); err != nil {
+		if err := h.updater.UpdateRegistryFeed(withBootstrapStamp(ctx, created.Registry.ID), created.Registry, feed, wrong, h.batch, true); err != nil {
 			t.Fatalf("seed mis-directed feed %s: %v", feed, err)
 		}
 	}
@@ -235,17 +235,27 @@ func TestProvisioningChunkResolverCatchesMisdirectedFeed(t *testing.T) {
 }
 
 // TestBootstrapStampCapabilityIsScoped proves the ready gate stays fail-closed
-// for every ordinary stamping request and opens ONLY for the control plane's own
-// bootstrap publication (the unexported bootstrapStampCapability). It exercises
-// the real stamper.Service with the production FeedKeySource, so it is the
-// negative half of finding 3a: an ordinary non-ready stamping request must still
-// fail with the data-free not-ready sentinel and burn no stamp slot.
+// for every ordinary stamping request AND that the bootstrap capability is
+// narrowly scoped: (a) an ordinary non-ready request fails with the data-free
+// not-ready sentinel and burns no stamp slot; (b) a capability MINTED FOR A
+// DIFFERENT provisioning registry does not authorize this one; (c) a FAILED
+// registry is denied even with a capability bound to its own ID; and (d) only a
+// capability bound to the SAME still-provisioning registry opens the gate. It
+// exercises the real stamper.Service with the production FeedKeySource, so it is
+// the negative half of finding 3a (round 3).
 func TestBootstrapStampCapabilityIsScoped(t *testing.T) {
 	ctx := context.Background()
 	h := newChunkProvisioningHarness(t, t.TempDir()+"/chunk_cap.db")
 	created := h.createRegistry(t, "chunkcap")
 	item := stamper.Item{Addr: e32(11), ID: e32(22)}
 	src := &FeedKeySource{Service: h.service}
+
+	// A second still-PROVISIONING registry (no stamp batch needed: every denial
+	// below happens before any stamp reservation).
+	other, err := h.service.CreateRegistry(ctx, h.ownerID, "chunkcap2", "chunkcap2.eth", true, h.batch)
+	if err != nil {
+		t.Fatalf("create second registry: %v", err)
+	}
 
 	// 1. An ordinary (external-shaped) context keeps the gate closed at the key
 	//    source itself.
@@ -261,12 +271,34 @@ func TestBootstrapStampCapabilityIsScoped(t *testing.T) {
 		t.Fatalf("non-ready stamping reserved %d stamp_items, want 0", n)
 	}
 
-	// 3. The narrowly scoped bootstrap capability (unexported-typed, reachable
-	//    only from inside this package) opens the gate for the same registry.
-	if _, err := src.SignerFor(withBootstrapStamp(ctx), created.Registry.ID); err != nil {
+	// 3. A capability minted for a DIFFERENT provisioning registry must NOT
+	//    authorize this one (the binding is checked against the request's ID).
+	if _, err := src.SignerFor(withBootstrapStamp(ctx, other.Registry.ID), created.Registry.ID); !errors.Is(err, errFeedKeySourceNotReady) {
+		t.Fatalf("capability for a different registry must be refused, got %v", err)
+	}
+	if _, err := src.SignerFor(withBootstrapStamp(ctx, created.Registry.ID), other.Registry.ID); !errors.Is(err, errFeedKeySourceNotReady) {
+		t.Fatalf("capability for this registry must not authorize the other, got %v", err)
+	}
+
+	// 4. A FAILED registry is denied even with a capability bound to its own ID:
+	//    only a still-provisioning registry may bootstrap-stamp.
+	failed, err := h.service.CreateRegistry(ctx, h.ownerID, "chunkcap3", "chunkcap3.eth", true, h.batch)
+	if err != nil {
+		t.Fatalf("create failed registry: %v", err)
+	}
+	if err := h.store.MarkRegistryFailed(ctx, failed.Registry.ID); err != nil {
+		t.Fatalf("mark registry failed: %v", err)
+	}
+	if _, err := src.SignerFor(withBootstrapStamp(ctx, failed.Registry.ID), failed.Registry.ID); !errors.Is(err, errFeedKeySourceNotReady) {
+		t.Fatalf("a failed registry must be refused even with a capability, got %v", err)
+	}
+
+	// 5. The narrowly scoped bootstrap capability (unexported-typed, bound to
+	//    THIS provisioning registry) opens the gate for exactly this registry.
+	if _, err := src.SignerFor(withBootstrapStamp(ctx, created.Registry.ID), created.Registry.ID); err != nil {
 		t.Fatalf("bootstrap-capability SignerFor must succeed, got %v", err)
 	}
-	raws, err := h.stampSvc.StampMany(withBootstrapStamp(ctx), created.Registry.ID, h.batchID, []stamper.Item{item})
+	raws, err := h.stampSvc.StampMany(withBootstrapStamp(ctx, created.Registry.ID), created.Registry.ID, h.batchID, []stamper.Item{item})
 	if err != nil {
 		t.Fatalf("bootstrap-capability StampMany must succeed, got %v", err)
 	}
