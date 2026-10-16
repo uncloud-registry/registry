@@ -21,3 +21,7 @@ func flockRelease(*os.File) error { return nil }
 // fileLockIdentity cannot be evaluated where no lock primitive exists; it
 // fails closed so the single-writer backstop never silently no-ops.
 func fileLockIdentity(string) (string, uint64, error) { return "", 0, errDBFileLockUnavailable }
+
+// statDevice cannot be evaluated where no lock primitive exists; it fails
+// closed.
+func statDevice(string) (uint64, error) { return 0, errDBFileLockUnavailable }

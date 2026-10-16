@@ -36,6 +36,13 @@ var errDBFileDSNInvalid = errors.New("control plane database path is invalid or 
 // never sets it.
 var afterDatabaseTargetResolved atomic.Pointer[func()]
 
+// afterDatabaseLockAcquired is a TEST-ONLY seam invoked after the single-writer
+// lock is acquired and before SQLite's first real (lazy) open. It lets a test
+// exercise the window in which the canonical path is renamed/replaced after the
+// lock is taken but before the engine opens it. Stored atomically; production
+// never sets it.
+var afterDatabaseLockAcquired atomic.Pointer[func()]
+
 // dbFileLock is one process-lifetime advisory lock over a file-backed
 // control-plane database. The lock is keyed by the stable identity of the
 // database file itself (device plus inode), and the flock sidecar is named from
@@ -168,6 +175,14 @@ func acquireDatabaseLock(lockPath, lockRoot string, isMemory bool) (*dbFileLock,
 	if err != nil {
 		return nil, err
 	}
+	// The shared lock root must live on the SAME filesystem as the database: a
+	// sidecar on a different device would not be on the shared volume, so a
+	// container with a different view of the filesystem could still open the
+	// database. Fail closed and data-free otherwise.
+	sameDevice, err := dirAndFileShareDevice(lockDir, lockPath)
+	if err != nil || !sameDevice {
+		return nil, errDBFileLockUnavailable
+	}
 	sidecar := filepath.Join(lockDir, dblockSidecarName(identity))
 
 	dbFileLocksMu.Lock()
@@ -222,6 +237,21 @@ func resolveLockDir(lockPath, lockRoot string) (string, error) {
 		return "", errDBFileLockUnavailable
 	}
 	return real, nil
+}
+
+// dirAndFileShareDevice reports whether the lock-root directory and the
+// database file live on the same filesystem device. It fails closed (returns an
+// error) when the device cannot be determined.
+func dirAndFileShareDevice(dir, file string) (bool, error) {
+	dirDev, err := statDevice(dir)
+	if err != nil {
+		return false, err
+	}
+	fileDev, err := statDevice(file)
+	if err != nil {
+		return false, err
+	}
+	return dirDev == fileDev, nil
 }
 
 // dblockSidecarName names the lock sidecar from the database file's stable
@@ -283,15 +313,16 @@ func parseURIDSN(spec string) (dsnParts, error) {
 	if i := strings.IndexByte(spec, '?'); i >= 0 {
 		pathPart, query = spec[:i], spec[i+1:]
 	}
+	memoryMode := false
 	if query != "" {
 		vals, err := url.ParseQuery(query)
 		if err != nil {
 			return dsnParts{}, errDBFileDSNInvalid
 		}
-		if strings.EqualFold(strings.TrimSpace(vals.Get("mode")), "memory") {
-			return dsnParts{isMemory: true}, nil
-		}
+		memoryMode = strings.EqualFold(strings.TrimSpace(vals.Get("mode")), "memory")
 	}
+	// Validate the URI authority and path form BEFORE applying the memory
+	// exemption, so a nonempty authority is rejected even when mode=memory.
 	pathPart, ok := splitURIAuthority(pathPart)
 	if !ok {
 		return dsnParts{}, errDBFileDSNInvalid
@@ -304,6 +335,9 @@ func parseURIDSN(spec string) (dsnParts, error) {
 	decoded, err := url.PathUnescape(pathPart)
 	if err != nil || decoded == "" || strings.IndexByte(decoded, 0) >= 0 {
 		return dsnParts{}, errDBFileDSNInvalid
+	}
+	if memoryMode {
+		return dsnParts{isMemory: true}, nil
 	}
 	return dsnParts{path: filepath.Clean(decoded), query: query}, nil
 }

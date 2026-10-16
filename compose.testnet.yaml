@@ -55,6 +55,8 @@ services:
       CONTROLPLANE_MODE: ${CONTROLPLANE_MODE:-production}
       CONTROLPLANE_ADDR: ":8081"
       CONTROLPLANE_DB_PATH: "file:/var/lib/uncloud-registry/controlplane.db?_pragma=foreign_keys(1)"
+      # Shared single-writer lock namespace on the database volume filesystem.
+      CONTROLPLANE_DB_LOCK_ROOT: /var/lib/uncloud-registry
       CONTROLPLANE_SESSION_TTL: ${CONTROLPLANE_SESSION_TTL:-24h}
       CONTROLPLANE_TOKEN_SECRET: ${CONTROLPLANE_TOKEN_SECRET:-}
       CONTROLPLANE_EXTERNAL_URL: ${CONTROLPLANE_EXTERNAL_URL:-https://controlplane.uncloud-registry.test}

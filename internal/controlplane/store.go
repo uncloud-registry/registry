@@ -399,10 +399,33 @@ func OpenSQLiteWithLockRoot(path, lockRoot string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if fn := afterDatabaseLockAcquired.Load(); fn != nil {
+		(*fn)()
+	}
 	db, err := sql.Open("sqlite", withForeignKeys(openDSN))
 	if err != nil {
 		lock.release()
 		return nil, err
+	}
+	// sql.Open is lazy: the engine opens the file only on first use. Pin a
+	// single long-lived connection and then force the open and re-verify, BEFORE
+	// any migration or stamper work, that the file the engine actually opened is
+	// still the inode the lock owns. If the canonical path was renamed or
+	// replaced in the window between lock acquisition and the first real open,
+	// fail closed rather than migrate a different database. (A filesystem
+	// adversary who replaces the path AND causes the pinned connection to close
+	// could still redirect a later reconnect; database/sql without a custom VFS
+	// cannot bind an inode across reconnects. See the report's residual limits.)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+	if lock != nil {
+		if err := verifyOpenedDatabaseInode(db, lock.key); err != nil {
+			db.Close()
+			lock.release()
+			return nil, err
+		}
 	}
 	store := &Store{DB: db, lock: lock}
 	if err := ApplyMigrations(context.Background(), db); err != nil {
@@ -411,6 +434,39 @@ func OpenSQLiteWithLockRoot(path, lockRoot string) (*Store, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// verifyOpenedDatabaseInode forces SQLite's first real open and confirms that
+// the file it opened is still the locked inode. The engine reports the on-disk
+// path it opened via `PRAGMA database_list`; the path's current identity must
+// equal wantIdentity (device:inode). Any mismatch, unreadable path, or missing
+// main file fails closed with the fixed, data-free error.
+func verifyOpenedDatabaseInode(db *sql.DB, wantIdentity string) error {
+	rows, err := db.Query("PRAGMA database_list")
+	if err != nil {
+		return errDBFileLockUnavailable
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name string
+		var file sql.NullString
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return errDBFileLockUnavailable
+		}
+		if name != "main" || !file.Valid || file.String == "" {
+			continue
+		}
+		got, _, err := fileLockIdentity(file.String)
+		if err != nil || got != wantIdentity {
+			return errDBFileLockUnavailable
+		}
+		return nil
+	}
+	if err := rows.Err(); err != nil {
+		return errDBFileLockUnavailable
+	}
+	return errDBFileLockUnavailable
 }
 
 // Close closes the underlying database and releases this process's

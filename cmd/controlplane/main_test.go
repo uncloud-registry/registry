@@ -169,6 +169,7 @@ func testCfg(mode config.Mode, termination string) *config.ControlPlaneConfig {
 		Mode:               mode,
 		ListenAddr:         ":8443",
 		DBPath:             "file:mem?mode=memory&cache=shared",
+		DBLockRoot:         "/var/lib/uncloud-registry-lock",
 		SessionSecret:      "controlplane-test-session-secret-0123456789abcdef",
 		SessionTTL:         time.Hour,
 		RegistryDomain:     "registry.example.com",

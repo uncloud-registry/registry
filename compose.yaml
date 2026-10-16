@@ -57,6 +57,10 @@ services:
       # Durable SQLite store on the persistent volume (migrations run at
       # startup). A bare file path keeps the volume simple; pragmas are pinned.
       CONTROLPLANE_DB_PATH: "file:/var/lib/uncloud-registry/controlplane.db?_pragma=foreign_keys(1)"
+      # Shared single-writer lock namespace: the database volume directory, on
+      # the same filesystem as the database, so every container opening the
+      # database contends on one identity-named sidecar.
+      CONTROLPLANE_DB_LOCK_ROOT: /var/lib/uncloud-registry
       CONTROLPLANE_SESSION_TTL: ${CONTROLPLANE_SESSION_TTL:-24h}
       CONTROLPLANE_TOKEN_SECRET: ${CONTROLPLANE_TOKEN_SECRET:-}
       CONTROLPLANE_EXTERNAL_URL: ${CONTROLPLANE_EXTERNAL_URL:-https://controlplane.uncloud-registry.test}

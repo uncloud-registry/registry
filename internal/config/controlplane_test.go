@@ -2,6 +2,8 @@ package config
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +50,7 @@ func prodEnv(overrides map[string]string) map[string]string {
 		envMasterKeyFile: "/run/secrets/master.key",
 		envTLSCertFile:   "/run/secrets/tls.crt",
 		envTLSKeyFile:    "/run/secrets/tls.key",
+		envDBLockRoot:    "/var/lib/uncloud-registry-lock",
 	}
 	for k, v := range overrides {
 		m[k] = v
@@ -438,10 +441,19 @@ func TestDBLockRootValidation(t *testing.T) {
 	if cfg.DBLockRoot != "/var/lib/uncloud-registry-lock" {
 		t.Fatalf("CONTROLPLANE_DB_LOCK_ROOT not loaded: %q", cfg.DBLockRoot)
 	}
-	// Empty is allowed: it selects the default sidecar placement beside the
-	// canonical database file.
-	if cfg, err := loadValidated(t, prodEnv(nil)); err != nil || cfg.DBLockRoot != "" {
-		t.Fatalf("empty lock root must be allowed: cfg=%q err=%v", cfg.DBLockRoot, err)
+	// Production MUST name a shared lock root: an empty value is the optional
+	// fallback that reopens the cross-directory bypass.
+	if _, err := loadValidated(t, prodEnv(map[string]string{envDBLockRoot: ""})); err == nil {
+		t.Fatal("production must require CONTROLPLANE_DB_LOCK_ROOT")
+	}
+	// Production must not use the process temp directory (never a shared-volume
+	// location).
+	if _, err := loadValidated(t, prodEnv(map[string]string{envDBLockRoot: filepath.Join(os.TempDir(), "cp-lock")})); err == nil {
+		t.Fatal("production must reject a lock root under the process temp directory")
+	}
+	// Development may omit it (the documented fallback).
+	if cfg, err := loadValidated(t, devBase(nil)); err != nil || cfg.DBLockRoot != "" {
+		t.Fatalf("development may omit the lock root: cfg=%q err=%v", cfg.DBLockRoot, err)
 	}
 	// Control characters/NUL are rejected by validateDBLockRoot itself (they
 	// cannot be injected through an env var, so test the method directly).
@@ -506,5 +518,21 @@ func TestLegacyMigrationValueParsed(t *testing.T) {
 	// Development with migration off still fine.
 	if _, err := loadValidated(t, devBase(map[string]string{envMigrateLegacy: "true"})); err != nil {
 		t.Errorf("development migration true rejected: %v", err)
+	}
+}
+
+// TestComposeSetsDBLockRoot guards the production wiring: every shipped Compose
+// definition must set CONTROLPLANE_DB_LOCK_ROOT to the database volume directory
+// so the single-writer lock namespace is shared and on the database filesystem.
+func TestComposeSetsDBLockRoot(t *testing.T) {
+	for _, name := range []string{"compose.yaml", "compose.testnet.yaml", "compose.mainnet.yaml"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(data)
+		if !strings.Contains(text, "CONTROLPLANE_DB_LOCK_ROOT: /var/lib/uncloud-registry") {
+			t.Errorf("%s must set CONTROLPLANE_DB_LOCK_ROOT: /var/lib/uncloud-registry", name)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -524,5 +525,162 @@ func TestDBFileLockConcurrentCloseIsSafe(t *testing.T) {
 	}
 	if out := runDBFileLockHelper(t, "open", path); !strings.Contains(out, "RESULT=OPEN") {
 		t.Fatalf("lock must be fully released after concurrent closes; helper output:\n%s", out)
+	}
+}
+
+// TestDBFileLockAuthorityBeforeMemoryExemption proves the URI authority is
+// validated BEFORE the mode=memory exemption: a nonempty authority is rejected
+// even when mode=memory, while the valid memory spellings keep working.
+func TestDBFileLockAuthorityBeforeMemoryExemption(t *testing.T) {
+	// parseDSN is the decision point; the driver would also reject the authority,
+	// so assert the parser itself rejects it rather than classify it as memory.
+	if _, err := parseDSN("file://host/path.db?mode=memory"); err == nil {
+		t.Fatal("a nonempty authority must be rejected before the mode=memory exemption")
+	}
+	for _, dsn := range []string{
+		":memory:",
+		"file::memory:",
+		"file:cp_authority_mem?mode=memory&cache=shared",
+		"file:///var/lib/ignored.db?mode=memory",
+	} {
+		parts, err := parseDSN(dsn)
+		if err != nil || !parts.isMemory {
+			t.Fatalf("%q must parse as a memory database: parts=%+v err=%v", dsn, parts, err)
+		}
+		store, err := OpenSQLite(dsn)
+		if err != nil {
+			t.Fatalf("valid memory DSN %q must open: %v", dsn, err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("close %q: %v", dsn, err)
+		}
+	}
+}
+
+// TestOpenSQLiteFailsClosedWhenTargetReplacedBeforeOpen closes the remaining
+// window: the canonical path can be renamed/replaced AFTER the lock is acquired
+// but BEFORE SQLite's lazy first open. The engine would then open a different
+// inode than the lock owns. OpenSQLite must detect the mismatch, fail closed
+// data-free, and leave the replacement unmigrated.
+func TestOpenSQLiteFailsClosedWhenTargetReplacedBeforeOpen(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "db.sqlite")
+	other := filepath.Join(dir, "other.sqlite")
+	for _, p := range []string{target, other} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+	}
+
+	swap := func() {
+		_ = os.Rename(target, target+".orig")
+		_ = os.Rename(other, target)
+	}
+	old := afterDatabaseLockAcquired.Swap(&swap)
+	defer afterDatabaseLockAcquired.Store(old)
+
+	store, err := OpenSQLite(target)
+	if store != nil {
+		_ = store.Close()
+	}
+	if err == nil {
+		t.Fatal("must fail closed when the locked path is replaced before SQLite opens it")
+	}
+	if errors.Is(err, ErrControlPlaneDatabaseLocked) {
+		t.Fatalf("a replaced path is not lock contention: %v", err)
+	}
+	if strings.Contains(err.Error(), target) || strings.Contains(err.Error(), dir) {
+		t.Fatalf("failure must be data-free, got %q", err.Error())
+	}
+	if directTableExists(t, target, "schema_migrations") {
+		t.Fatal("the replaced database must not have been migrated")
+	}
+}
+
+// TestDBFileLockRejectsLockRootOnDifferentDevice proves the shared lock root
+// must be on the same filesystem as the database: a root on a different device
+// fails closed data-free.
+func TestDBFileLockRejectsLockRootOnDifferentDevice(t *testing.T) {
+	dbDir := t.TempDir()
+	db := filepath.Join(dbDir, "db.sqlite")
+	if err := os.WriteFile(db, nil, 0o600); err != nil {
+		t.Fatalf("create db: %v", err)
+	}
+	other := differentDeviceDir(t, db)
+	if other == "" {
+		t.Skip("no second filesystem available to exercise the device check")
+	}
+	// Sanity: the database's own directory shares its device.
+	if ok, err := dirAndFileShareDevice(dbDir, db); err != nil || !ok {
+		t.Fatalf("database directory must share the database device: ok=%v err=%v", ok, err)
+	}
+	_, err := OpenSQLiteWithLockRoot(db, other)
+	if err == nil {
+		t.Fatalf("a lock root on a different device (%q) must fail closed", other)
+	}
+	if errors.Is(err, ErrControlPlaneDatabaseLocked) {
+		t.Fatalf("a device mismatch is not lock contention: %v", err)
+	}
+	if strings.Contains(err.Error(), other) || strings.Contains(err.Error(), db) {
+		t.Fatalf("device-mismatch failure must be data-free, got %q", err.Error())
+	}
+}
+
+// differentDeviceDir returns a WRITABLE existing directory whose filesystem
+// device differs from ref's, or "" when none is available. Writability matters:
+// the device check must be the reason OpenSQLite fails, not a permission error
+// creating the sidecar.
+func differentDeviceDir(t *testing.T, ref string) string {
+	t.Helper()
+	refDev, err := statDevice(ref)
+	if err != nil {
+		t.Fatalf("statDevice(%s): %v", ref, err)
+	}
+	for _, cand := range []string{"/dev", "/", "/System/Volumes/VM", os.TempDir()} {
+		fi, err := os.Stat(cand)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if d, err := statDevice(cand); err != nil || d == refDev {
+			continue
+		}
+		if !dirIsWritable(cand) {
+			continue
+		}
+		return cand
+	}
+	return ""
+}
+
+// dirIsWritable reports whether a probe file can be created in dir and removed.
+func dirIsWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".uncloud-device-probe-")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+// TestStatDeviceMatchesIdentity is a deterministic check of the device plumbing
+// used by the same-filesystem guard: statDevice and fileLockIdentity must agree
+// on the device of a file.
+func TestStatDeviceMatchesIdentity(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "dev.sqlite")
+	if err := os.WriteFile(f, nil, 0o600); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	dev, err := statDevice(f)
+	if err != nil {
+		t.Fatalf("statDevice: %v", err)
+	}
+	identity, _, err := fileLockIdentity(f)
+	if err != nil {
+		t.Fatalf("fileLockIdentity: %v", err)
+	}
+	if want := strconv.FormatUint(dev, 10) + ":"; !strings.HasPrefix(identity, want) {
+		t.Fatalf("identity %q must encode device %d", identity, dev)
 	}
 }

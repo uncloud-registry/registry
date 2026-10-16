@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -351,14 +352,30 @@ func (c *ControlPlaneConfig) validateDBPath() error {
 }
 
 // validateDBLockRoot rejects control characters (including NUL) in the optional
-// shared lock root. Whether the directory actually exists and is writable is
-// checked fail-closed when the database opens, so validation stays side-effect
-// free and no filesystem path is echoed.
+// shared lock root. In PRODUCTION the root is required and must not sit under
+// the process temp directory: the single-writer invariant depends on a shared
+// volume namespace, so production cannot silently fall back to an
+// alias-relative sidecar. Development may leave it empty (a documented fallback
+// used by tests and single-directory local runs). Whether the directory exists,
+// is writable, and shares the database's filesystem is checked fail-closed when
+// the database opens, so validation stays side-effect free and never echoes a
+// path.
 func (c *ControlPlaneConfig) validateDBLockRoot() error {
 	for i := 0; i < len(c.DBLockRoot); i++ {
 		if c.DBLockRoot[i] < 0x20 || c.DBLockRoot[i] == 0x7f {
 			return fmt.Errorf("CONTROLPLANE_DB_LOCK_ROOT must not contain control characters")
 		}
+	}
+	if c.Mode != ModeProduction {
+		return nil
+	}
+	if c.DBLockRoot == "" {
+		return fmt.Errorf("CONTROLPLANE_DB_LOCK_ROOT is required in production: name a shared writable directory on the same filesystem as the database")
+	}
+	tmp := filepath.Clean(os.TempDir())
+	root := filepath.Clean(c.DBLockRoot)
+	if root == tmp || strings.HasPrefix(root, tmp+string(filepath.Separator)) {
+		return fmt.Errorf("CONTROLPLANE_DB_LOCK_ROOT must not be under the process temp directory; use a shared-volume directory on the database filesystem")
 	}
 	return nil
 }
