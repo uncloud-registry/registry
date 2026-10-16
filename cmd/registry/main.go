@@ -68,8 +68,8 @@ func buildHandler() (http.Handler, error) {
 	switch envOrDefault("REGISTRY_BACKEND", "memory") {
 	case "memory":
 		return buildMemoryHandler()
-	case "bee":
-		return buildBeeHandler()
+	case "chunk":
+		return buildChunkHandler()
 	default:
 		return nil, fmt.Errorf("unsupported REGISTRY_BACKEND %q", os.Getenv("REGISTRY_BACKEND"))
 	}
@@ -153,12 +153,13 @@ func buildStagingService(rc config.RegistryConfig) (staging.RegistryStore, obser
 	return svc, svc, nil
 }
 
-func buildBeeHandler() (http.Handler, error) {
-	// REGISTRY_BACKEND=bee selects the chunk-gateway backend, which requires at
-	// least one configured gateway. Fail closed BEFORE any listener/client when
-	// CHUNKSTORE_GATEWAYS is absent (including whitespace-only).
+func buildChunkHandler() (http.Handler, error) {
+	// REGISTRY_BACKEND=chunk selects the chunk-gateway production backend, which
+	// requires at least one configured gateway. Fail closed BEFORE any
+	// listener/client when CHUNKSTORE_GATEWAYS is absent (including
+	// whitespace-only).
 	if !chunkBackendConfigured() {
-		return nil, fmt.Errorf("CHUNKSTORE_GATEWAYS is required when REGISTRY_BACKEND=bee")
+		return nil, fmt.Errorf("CHUNKSTORE_GATEWAYS is required when REGISTRY_BACKEND=chunk")
 	}
 	// Task 23 telemetry is process-global: one instrumentation instance and
 	// one JSON request logger, wired to the handler and the cleanup loop.
@@ -263,8 +264,9 @@ func buildBeeHandler() (http.Handler, error) {
 		Feeds:      feeds,
 	}
 
-	// Task 18: bounded periodic cleanup of expired staging. The cleanup unpins
-	// an expired finalized blob's Bee content and removes it, but refuses to
+	// Task 18: bounded periodic cleanup of expired staging. The cleanup removes
+	// expired staging entries; on the chunk backend its unpin step is a no-op
+	// (chunk content lives until its postage batch expires). It refuses to
 	// unpin or remove any blob still referenced by committed repository state.
 	// The loop honors context cancellation. The staging store handed to the
 	// handler is wrapped so that closing the handler cancels the loop BEFORE
@@ -331,8 +333,8 @@ func buildBeeHandler() (http.Handler, error) {
 		rh.PingChallenge = envOrDefault("REGISTRY_PING_CHALLENGE", "") == "true"
 		// Task 23 telemetry + readiness wiring: the request middleware, the
 		// operational endpoints, the staged-bytes/sessions gauges (durable
-		// staging source), and the storage readiness probe (Bee /health in Bee
-		// mode; the passive gateway-health check in chunk mode).
+		// staging source), and the storage readiness probe (the passive
+		// gateway-health check in chunk mode).
 		rh.Metrics = metrics
 		rh.Logger = logger
 		if err := metrics.RegisterStaging(stageStats); err != nil {
@@ -568,7 +570,7 @@ func (s *cancelOnCloseStore) Close() error {
 func loadControlPlaneClientConfig() (string, []byte, *http.Client, error) {
 	cpURL := strings.TrimSpace(os.Getenv("CONTROLPLANE_URL"))
 	if cpURL == "" {
-		return "", nil, nil, fmt.Errorf("CONTROLPLANE_URL is required when REGISTRY_BACKEND=bee (repository feed commits are signed by the control plane)")
+		return "", nil, nil, fmt.Errorf("CONTROLPLANE_URL is required when REGISTRY_BACKEND=chunk (repository feed commits are signed by the control plane)")
 	}
 	secretPath, err := envRequired("CONTROLPLANE_INTERNAL_SECRET_FILE")
 	if err != nil {
@@ -723,10 +725,10 @@ func requireRegistryIDs(resolver resolve.RegistryIdentityResolver) error {
 // ---------------------------------------------------------------------------
 
 // Dependency-client deadlines shared by EVERY outbound dependency client this
-// process builds (Bee store/resolver adapters, ENS RPC, and the control-plane
+// process builds (chunk gateway adapters, ENS RPC, and the control-plane
 // signer client): connect/TLS-handshake/response-header/idle transport bounds
 // plus an overall per-request Timeout. depRequestTimeout deliberately EXCEEDS
-// the per-request context deadlines the swarm layer imposes internally (30s),
+// the per-request context deadlines the chunk store imposes internally (30s),
 // so those deadlines stay authoritative and keep their
 // context.DeadlineExceeded signal; paths without an internal deadline are
 // bounded by the transport response-header timeout and Timeout instead.
@@ -739,7 +741,7 @@ const (
 )
 
 // buildDependencyHTTPClient constructs THE bounded HTTP client for this
-// process, used by every Bee and ENS adapter (and as the base for the
+// process, used by every chunk gateway and ENS adapter (and as the base for the
 // control-plane client). It is built ONCE per process — never the bare
 // http.DefaultClient, whose zero timeouts would let a stalled dependency block
 // a request forever. The standard transport is cloned so Proxy and other Go

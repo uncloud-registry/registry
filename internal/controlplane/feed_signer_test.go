@@ -102,15 +102,23 @@ func newFeedTestWorldFile(t *testing.T, req publish.FeedCommitRequest, dst feedD
 // lifecycle so resources close cleanly and no DB artifact lands in the repo.
 func newFeedTestWorldWithStore(t *testing.T, store *Store, req publish.FeedCommitRequest, dst feedDocSet) *feedTestWorld {
 	t.Helper()
+	return newFeedTestWorldWithKey(t, store, testFeedOwner, []byte("01234567890123456789012345678901"), req, dst)
+}
+
+// newFeedTestWorldWithKey is the parameterized core: the caller supplies the
+// feed owner and the raw registry feed key. The chunk backend's feed writer
+// authenticates the feed owner against the key's derived Ethereum address, so
+// chunk-path fixtures must pass an owner derived from keyBytes.
+func newFeedTestWorldWithKey(t *testing.T, store *Store, feedOwner string, keyBytes []byte, req publish.FeedCommitRequest, dst feedDocSet) *feedTestWorld {
+	t.Helper()
 	ctx := context.Background()
 	owner := seedProvisioningOwner(t, store)
 
-	feedOwner := testFeedOwner
 	newReg, err := store.CreateProvisionedRegistry(ctx, Registry{
 		Slug: "feedsigreg", Host: "feedsigreg.test", ENSName: "",
 		OwnerUserID: owner.ID, FeedOwnerAddress: feedOwner, DefaultStampBatchID: dst.stampRef,
 		AnonymousPull: true,
-	}, newTestFeedKeyCipherForStore(t), []byte("01234567890123456789012345678901"),
+	}, newTestFeedKeyCipherForStore(t), keyBytes,
 		[]byte(testAuthPayload), []byte(testStampPayload))
 	if err != nil {
 		t.Fatalf("create provisioned registry: %v", err)

@@ -59,7 +59,9 @@ func (noopCommitted) CommittedRefs(context.Context, string) (map[string]struct{}
 // reap (and therefore reaches the committed-reference dependency).
 func seedExpiredFinalizedBlob(t *testing.T, dbPath string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", dbPath)
+	// The cleanup worker may hold the staging DB briefly; a bounded busy
+	// timeout makes the seed wait for it instead of failing on SQLITE_BUSY.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatalf("open seed db: %v", err)
 	}

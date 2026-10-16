@@ -71,7 +71,7 @@ type Publisher struct {
 	Feeds   FeedUpdater
 	// Commits, when set, routes the repository-state feed commit through the
 	// control-plane internal feed signer instead of the local Feeds updater.
-	// Bee-mode registry processes set it; in-memory mode leaves it nil and
+	// chunk-mode registry processes set it; in-memory mode leaves it nil and
 	// publishes through Feeds. It is never an in-process signer — the control
 	// plane alone holds and uses the feed-owner signing key.
 	Commits RepoCommitter
@@ -139,7 +139,7 @@ func (p Publisher) Publish(ctx context.Context, stateFeed string, current spec.R
 
 // PublishCommit is the publisher path that carries the registry identity,
 // owner, expected generation, and a stable deterministic operation ID into the
-// repository feed commit. When Publisher.Commits is configured (Bee mode) the
+// repository feed commit. When Publisher.Commits is configured (chunk mode) the
 // immutable state reference is committed through the control-plane internal
 // feed signer with a FeedCommitRequest built from those fields; otherwise it
 // falls back to the local Feeds updater (in-memory mode). It returns the exact
@@ -276,7 +276,7 @@ func (p Publisher) publish(ctx context.Context, stateFeed string, current spec.R
 	}
 
 	if useCommits && p.Commits != nil {
-		// Bee mode: route the immutable state reference through the control
+		// chunk mode: route the immutable state reference through the control
 		// plane. The control plane alone holds and uses the feed-owner signing
 		// key; the registry process never receives it. The ATTEMPT identity
 		// sent as OperationID is deterministically derived from the stable

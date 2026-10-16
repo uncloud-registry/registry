@@ -25,16 +25,16 @@ type objectStore interface {
 // storageBackend bundles the read/write adapters the registry handler is built
 // from, independent of the underlying storage (the chunk gateways). It carries
 // only the pieces the handler needs; the control-plane wiring (feed commits)
-// stays in buildBeeHandler and is backend-independent.
+// stays in buildChunkHandler and is backend-independent.
 type storageBackend struct {
 	docs    resolve.Reader
 	objects objectStore
 	feeds   resolve.FeedResolver
 	probe   observability.Probe
 	// cleanupEnabled reports whether the periodic staging cleanup loop may run
-	// for this backend. The chunk backend leaves it OFF: the reaper additionally
-	// needs the committed-state provider and blob lifecycle ownership, which
-	// Task 3.6 provides.
+	// for this backend. The chunk backend enables it: the reaper unpins through
+	// the no-op Unpinner and gates eligibility on the committed-state provider,
+	// so a published blob is never unpinned or removed.
 	cleanupEnabled bool
 }
 

@@ -156,7 +156,7 @@ func (r RegistryResolver) ResolveRepoIndex(ctx context.Context, registry Registr
 // generation zero when found=false. A feed that RESOLVES but points at a
 // missing or malformed document is corruption and remains an error; only a
 // missing feed (or a feed:// reference whose payload read definitively 404s,
-// the Bee-mode wiring) counts as absent.
+// the chunk-mode wiring) counts as absent.
 func (r RegistryResolver) ResolveRepoStateOptional(ctx context.Context, registry RegistryIdentity, repo string) (spec.RepoStateDocument, bool, error) {
 	stateRef, err := r.Feeds.ResolveFeed(ctx, spec.RepoStateFeedRef(registry.Owner, repo))
 	if err != nil {
@@ -168,7 +168,7 @@ func (r RegistryResolver) ResolveRepoStateOptional(ctx context.Context, registry
 
 	data, err := r.Docs.Read(ctx, stateRef)
 	if err != nil {
-		// A feed:// reference IS the repository feed itself (Bee mode maps the
+		// A feed:// reference IS the repository feed itself (chunk mode maps the
 		// repo feed to itself and reads its payload through the document
 		// reader), so a definitive not-found on that read is the same
 		// conclusively-missing-feed outcome. A plain content reference that
@@ -271,9 +271,10 @@ func (m *MemoryDocumentStore) Get(ctx context.Context, ref string) ([]byte, erro
 // ReadBounded implements the registry publication-verification bounded byte
 // reader (BoundedBytesReader): it returns the immutable object at ref only if
 // its length does not exceed maxBytes, so a verification read is strictly
-// bounded BEFORE allocation — matching the production BeeObjectStore.ReadBounded
-// /bytes contract used for artifact bodies. A non-negative bound is required;
-// an object larger than the bound and a missing object are data-free errors.
+// bounded BEFORE allocation — matching the production chunk object store's
+// ReadBounded contract used for artifact bodies. A non-negative bound is
+// required; an object larger than the bound and a missing object are data-free
+// errors.
 func (m *MemoryDocumentStore) ReadBounded(_ context.Context, ref string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, errors.New("bounded read requires a non-negative bound")
@@ -292,7 +293,8 @@ func (m *MemoryDocumentStore) ReadBounded(_ context.Context, ref string, maxByte
 
 // OpenObject streams the immutable object at ref with an EXPLICIT upper
 // bound (BoundedObjectStreamer) — the in-memory counterpart of
-// *swarm.BeeObjectStore.OpenObject used by pull-integrity pre-verification.
+// the production chunk object store's OpenObject used by pull-integrity
+// pre-verification.
 // The bound is enforced before any byte is returned (the whole object is
 // already in memory in this dev/test store); an object larger than the bound
 // and a missing object are data-free errors.

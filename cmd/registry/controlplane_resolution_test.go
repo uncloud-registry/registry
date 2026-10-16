@@ -39,7 +39,7 @@ func TestBuildRegistryIdentityResolverControlPlane(t *testing.T) {
 	}
 }
 
-// TestRequireRegistryIDsAcceptsControlPlane proves the Bee-mode ID gate accepts
+// TestRequireRegistryIDsAcceptsControlPlane proves the chunk-mode ID gate accepts
 // the dynamic resolver (IDs authoritative from the control plane) while still
 // rejecting the static zero-ID case and every other resolver shape.
 func TestRequireRegistryIDsAcceptsControlPlane(t *testing.T) {

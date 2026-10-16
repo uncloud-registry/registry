@@ -14,10 +14,9 @@ import (
 )
 
 // ChunkObjectStore is the control-plane writable/readable ObjectStore over the
-// chunk network (Docstore Files), with no Bee node HTTP API. It is the Phase 3
-// replacement for swarm.BeeObjectStore: documents are split into stamped chunks
-// through the registry's own stamper service, and read back through the chunk
-// store.
+// chunk network (Docstore Files), with no Bee node HTTP API. Documents are
+// split into stamped chunks through the registry's own stamper service, and read
+// back through the chunk store.
 //
 // Writes select the batch's owning registry from the durable stamp_batches
 // table (the exact postage batch a caller hands in), then build a per-call

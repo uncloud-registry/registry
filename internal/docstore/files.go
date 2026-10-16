@@ -20,7 +20,7 @@ import (
 
 // defaultMaxDocumentBytes is the bound Read/Get apply when the Files'
 // MaxDocumentBytes is zero.
-const defaultMaxDocumentBytes = 8 << 20 // 8 MiB, the legacy BeeDocumentReadMaxBody
+const defaultMaxDocumentBytes = 8 << 20 // 8 MiB document read bound
 
 // ErrObjectTooLarge is the data-free outcome of a bounded read whose object's
 // AUTHENTICATED size (the span of its content-addressed root chunk) exceeds the

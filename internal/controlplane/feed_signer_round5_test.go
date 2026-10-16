@@ -39,8 +39,8 @@ const fixtureBlobMediaType = "application/octet-stream"
 // --- bounded /bytes reader fixture ---------------------------------------------
 
 // memoryBytesReader is the in-memory bounded immutable-object reader for
-// signer fixtures. It models the SAME overflow contract as
-// swarm.BeeObjectStore.ReadBounded: an object larger than the requested bound
+// signer fixtures. It models the SAME overflow contract as the production
+// chunk object store's ReadBounded: an object larger than the requested bound
 // is a data-free error, and a missing object is a data-free error — the
 // signer must never receive unbounded data or attacker-controlled details.
 type memoryBytesReader struct {

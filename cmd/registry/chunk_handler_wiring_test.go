@@ -58,7 +58,7 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	seedFeed(t, f.mem, signer, owner, mustDecodeTopic(t, spec.AuthPolicyFeedRef(ownerStr)), authPolicyRef)
 
 	key := newConfigTestKey(t)
-	t.Setenv("REGISTRY_BACKEND", "bee")
+	t.Setenv("REGISTRY_BACKEND", "chunk")
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 	t.Setenv("REGISTRY_OWNER_MAP", wiringHost+"="+ownerStr)
 	t.Setenv("REGISTRY_ID_MAP", wiringHost+"=7")
@@ -69,7 +69,7 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	t.Setenv("REGISTRY_TOKEN_AUDIENCE", wiringHost)
 	setupRegistryStagingEnv(t)
 
-	h, err := buildBeeHandler()
+	h, err := buildChunkHandler()
 	if err != nil {
 		t.Fatalf("build chunk handler: %v", err)
 	}

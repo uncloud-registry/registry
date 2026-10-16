@@ -116,7 +116,7 @@ services:
         exec setpriv --reuid=65532 --regid=65532 --clear-groups \
           /usr/local/bin/registry
     environment:
-      REGISTRY_BACKEND: bee
+      REGISTRY_BACKEND: chunk
       REGISTRY_ADDR: ":80"
       CHUNKSTORE_GATEWAYS: http://bee:1633
       REGISTRY_RESOLUTION_MODE: static

@@ -35,7 +35,7 @@ type ObjectStore interface {
 // read-after-write publication verification reads manifest and index-child
 // bodies through it, bounded BEFORE allocation, while repo-state documents
 // continue to flow through resolve.Reader (the /bzz document path).
-// Production: *swarm.BeeObjectStore (ReadBounded) and the in-memory
+// Production: the chunk object store (ReadBounded) and the in-memory
 // MemoryDocumentStore implement it; the verification fails closed if it is
 // ever absent when an artifact body read is required (it never silently falls
 // back to an unbounded read).
@@ -58,7 +58,7 @@ type ObjectUploader interface {
 // object. It is the pull-integrity counterpart of BoundedBytesReader — blob
 // content is streamed through it into a bounded verification temp file
 // BEFORE HTTP success headers are committed, never buffered whole in memory.
-// Production: *swarm.BeeObjectStore (OpenObject); the in-memory
+// Production: the chunk object store (OpenObject); the in-memory
 // MemoryDocumentStore implements it for tests. The pull path fails closed if
 // it is ever absent when a blob read is required (it never falls back to an
 // unbounded in-memory read).
@@ -177,16 +177,16 @@ func NewHandler(resolver resolve.RegistryResolver, objects ObjectStore, uploader
 		AuthRealm:      authRealm,
 	}
 	// Wire the bounded artifact-byte reader from the object store when it
-	// implements it (production BeeObjectStore and the in-memory store both
-	// do). When absent the verification fails closed at the first artifact
+	// implements it (the production chunk object store and the in-memory store
+	// both do). When absent the verification fails closed at the first artifact
 	// body read — it never silently falls back to an unbounded read.
 	if bb, ok := objects.(BoundedBytesReader); ok {
 		h.BoundedBytes = bb
 	}
 	// Wire the bounded blob-content streamer from the object store when it
-	// implements it (production BeeObjectStore and the in-memory store both
-	// do). When absent the blob pull fails closed before any success header —
-	// it never silently falls back to an unbounded in-memory read.
+	// implements it (the production chunk object store and the in-memory store
+	// both do). When absent the blob pull fails closed before any success
+	// header — it never silently falls back to an unbounded in-memory read.
 	if os, ok := objects.(BoundedObjectStreamer); ok {
 		h.ObjectStream = os
 	}
@@ -303,7 +303,7 @@ func (h *Handler) requestRegistryLabel(r *http.Request) string {
 // the registry metric label from a resolver's configured identities: every
 // static identity map key and every identity Host, normalized, is a
 // permitted label value. Only a static identity map contributes (production
-// Bee mode requires one — see requireRegistryIDs in cmd/registry); any other
+// chunk mode requires one — see requireRegistryIDs in cmd/registry); any other
 // resolver shape yields an empty set and the label fails closed to the fixed
 // placeholder, so cardinality is bounded by configuration, never by request
 // hosts.

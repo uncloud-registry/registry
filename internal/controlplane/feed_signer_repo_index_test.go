@@ -309,7 +309,7 @@ func TestFeedSignerRepoIndexStaleHeadIsRetryable(t *testing.T) {
 	}
 }
 
-// TestFeedSignerNilRepoIndexUnchanged proves the Bee-mode default (RepoIndex
+// TestFeedSignerNilRepoIndexUnchanged proves the chunk-mode default (RepoIndex
 // nil) behaves exactly as before: a generation-zero create still succeeds and
 // advances the state feed with no index write attempted.
 func TestFeedSignerNilRepoIndexUnchanged(t *testing.T) {
@@ -319,7 +319,7 @@ func TestFeedSignerNilRepoIndexUnchanged(t *testing.T) {
 	}
 
 	if _, err := w.signer.Commit(context.Background(), req); err != nil {
-		t.Fatalf("Bee-mode generation-zero commit: %v", err)
+		t.Fatalf("chunk-mode generation-zero commit: %v", err)
 	}
 	if got := w.feedStore.Feeds[w.repoTopic]; got != publish.CanonicalReference(req.Reference) {
 		t.Fatalf("state feed not advanced: got %q", got)

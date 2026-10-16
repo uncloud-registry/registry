@@ -99,8 +99,9 @@ succeeds (Phase 4 full-node gate permitting), Bee reports the batch funded.
   `/readyz` reports the publication component not ready (its probe runs a
   real bounded drain and reports not-ready on failure);
   `docker compose ps` shows `bee` unhealthy; logs show retryable dependency
-  errors from `swarm.BeeObjectStore` / `BeeRegistryFeedUpdater` (bounded
-  HTTP client; a stalled node can never block a service forever).
+  errors from the chunk gateway client (`chunkstore.Gateways`) and the chunk
+  feed/object readers (bounded HTTP client; a stalled node can never block a
+  service forever).
 
 **Response**
 
@@ -168,7 +169,10 @@ restart/root-cause.
 1. Measure before acting: `df -h` the staging volume and
    `du -sh <spool>`; check `REGISTRY_CLEANUP_INTERVAL`/`BATCH` behavior —
    the reaper traverses expired sessions via the durable cursor
-   (`cleanup_cursor`, v11) and unpins Bee refs; confirm it is running.
+   (`cleanup_cursor`, v11). On the gateway backend its unpin step is a no-op
+   (chunk content lives until its postage batch expires) and it refuses to
+   remove any blob still referenced by committed repository state (the
+   committed-state guard); confirm it is running.
 2. If quotas are the cause, they are config: raise the `.env` limits
    (`REGISTRY_MAX_*`) and restart the registry — quotas are installed at
    service start.

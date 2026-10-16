@@ -32,7 +32,7 @@ func (f failingFeedResolver) ResolveFeed(_ context.Context, _ string) (string, e
 }
 
 // identityFeedResolver maps a feed reference to itself, exactly like the
-// Bee-mode registry wiring where the repo-state feed payload is read directly
+// chunk-mode registry wiring where the repo-state feed payload is read directly
 // through the document reader (a definitive 404 on that read is the
 // conclusively-missing-feed outcome).
 type identityFeedResolver struct{}
@@ -121,7 +121,7 @@ func TestResolveRepoStateOptional(t *testing.T) {
 	})
 
 	t.Run("identity-feed-absent-payload-is-not-found", func(t *testing.T) {
-		// Bee-mode wiring: the feed resolver maps the repo feed to itself and
+		// chunk-mode wiring: the feed resolver maps the repo feed to itself and
 		// the document reader performs the actual feed read; a definitive 404
 		// on that read is the conclusively-missing-feed outcome.
 		r := RegistryResolver{

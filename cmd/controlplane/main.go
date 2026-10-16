@@ -171,7 +171,7 @@ type readinessGate interface {
 // startAfterReadiness runs the synchronous readiness gate to completion and
 // only then invokes startBackground, so a listener or background loop the
 // caller starts after this returns can never run before readiness. A nil gate
-// (Bee-only or no-backend mode) skips straight to startBackground. A readiness
+// (no-backend mode) skips straight to startBackground. A readiness
 // failure returns immediately and startBackground never runs.
 func startAfterReadiness(ctx context.Context, gate readinessGate, startBackground func()) error {
 	if gate != nil {
@@ -203,10 +203,10 @@ func startAfterConfigValidation(ctx context.Context, addr string, gate readiness
 // ---------------------------------------------------------------------------
 
 // Dependency-client deadlines for the control plane's one outbound HTTP
-// client (Bee store/resolver adapters and the feed updater/signer): bounded
+// client (chunk gateway adapters and the feed updater/signer): bounded
 // connect/TLS-handshake/response-header/idle transport plus an overall
 // per-request Timeout, never the bare http.DefaultClient. depRequestTimeout
-// exceeds the swarm layer's internal 30s per-request context deadlines so
+// exceeds the chunk store's internal 30s per-request context deadlines so
 // those stay authoritative and keep their context.DeadlineExceeded signal.
 const (
 	depConnectTimeout        = 10 * time.Second
@@ -217,7 +217,7 @@ const (
 )
 
 // buildDependencyHTTPClient constructs THE bounded HTTP client for this
-// process, built once and injected into every Bee adapter (never the bare
+// process, built once and injected into every dependency adapter (never the bare
 // http.DefaultClient). The standard transport is cloned so Proxy and other Go
 // defaults are preserved.
 func buildDependencyHTTPClient() *http.Client {
@@ -336,8 +336,9 @@ type controlPlaneComponents struct {
 	// served with this preloaded certificate. It is parsed before the DB opens.
 	tlsCert *tls.Certificate
 	// reconciler, when non-nil, owns the provisioning outbox worker loop. It
-	// is created only when a Bee endpoint is configured (documents+feeds).
-	// Nil means no external publication is wired and no reconciler runs.
+	// is created only when a Publisher (documents+feeds+read-back) is
+	// configured. Nil means no external publication is wired and no reconciler
+	// runs.
 	reconciler *controlplane.Reconciler
 	// internalHandler, when non-nil, is the constrained internal feed-signing
 	// server served on its own dedicated listener (internalAddr), so it can
@@ -355,8 +356,8 @@ type controlPlaneComponents struct {
 	// after setup.
 	stampGate sync.Locker
 	// stamperRuntime is the chunk-mode synchronous readiness and snapshot-loop
-	// coordinator. It is nil in Bee-only and no-backend modes, which never use
-	// the local HTTP stamp service.
+	// coordinator. It is nil in no-backend mode, which never uses the local
+	// HTTP stamp service.
 	stamperRuntime *controlplane.StamperRuntime
 	// chunk is non-nil exactly when CHUNKSTORE_GATEWAYS selects the chunk
 	// backend. It carries the assembled components so tests can prove the
@@ -501,7 +502,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// Chunk mode builds exactly ONE Snapshotter over the one Service and sink.
 	// The runtime owns synchronous readiness and the one snapshot loop; its
 	// OnError reporter is never nil and is data-free (fixed log + no-label
-	// metric). Bee-only and no-backend modes have no local stamper and so no
+	// metric). The no-backend mode has no local stamper and so no
 	// runtime.
 	if chunk != nil {
 		rt, err := controlplane.NewStamperRuntime(chunk.stamps, chunk.snapshot, store, chunk.maxTail, stamper.SnapshotOptions{
@@ -527,7 +528,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		comps.stamperRuntime = chunk.runtime
 	}
 	// Wire the provisioning reconciler against the validated, already-open
-	// store and the configured Bee object store / feed updater / feed
+	// store and the configured chunk object store / feed updater / feed
 	// resolver. Construction fails closed: a Publisher missing read-back
 	// capability aborts startup rather than running a worker that could mark
 	// unverified jobs complete. The reconciler opens no database and performs

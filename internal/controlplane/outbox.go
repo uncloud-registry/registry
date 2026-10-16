@@ -28,11 +28,11 @@ type ObjectStore interface {
 // clobbered — must never complete a job: the resolved ref must equal the
 // expected object ref before a job is marked verified. Persisting or trusting
 // the feed_ref identifier is NOT proof; only an independent resolution equals
-// the uploaded object ref. Per the Bee feed contract the feed endpoint returns
-// the feed payload bytes directly (the raw object reference — no 8-byte length
-// prefix), so the production BeeFeedResolver reads and canonically normalizes
-// that bounded body; tests use a memory feed store whose independent map can
-// simulate a mis-directed feed.
+// the uploaded object ref. The chunk feed endpoint returns the feed payload
+// bytes directly (the raw object reference — no 8-byte length prefix), so the
+// production chunk feed resolver reads and canonically normalizes that bounded
+// body; tests use a memory feed store whose independent map can simulate a
+// mis-directed feed.
 type FeedResolver interface {
 	ResolveFeed(ctx context.Context, feed string) (string, error)
 }

@@ -40,8 +40,8 @@ EXCLUDED.list       identifiers of secrets deliberately NOT in the archive
   encrypted at rest by your storage/transport layer). Without the flag the
   archive records that it is excluded and verification enforces the
   accounting.
-- `internal-secret.txt`, `internal-key.pem`, `registry-jwks.json`,
-  `bee-password.txt` — credential files, restored out-of-band.
+- `internal-secret.txt`, `internal-key.pem`, `registry-jwks.json` —
+  credential files, restored out-of-band.
 - `.env` — carries `CONTROLPLANE_TOKEN_SECRET` and
   `CONTROLPLANE_REGISTRY_ED25519_KEY`; never archived.
 
@@ -89,11 +89,11 @@ bash scripts/operations/backup.sh \
 The script self-verifies with `verify-backup.sh` before reporting success
 and refuses `PASS` on any gap.
 
-> **Bee volume.** The Bee keystore, its private key, and postage stamps live
-> in the `bee-data` volume, not in the SQLite databases. Back them up with
-> a Docker named-volume snapshot (`docker run --rm -v uncloud-registry_bee-data:/src -v $PWD:/dst alpine tar czf /dst/bee-data-<ts>.tgz -C /src .`),
-> alongside `bee-password.txt` from the secrets dir. Without the keystore +
-> password + stamp batch, feed publication cannot resume after a full
+> **Feed-signing keys.** The gateway backend keeps every registry's feed
+> private key encrypted inside the control-plane SQLite database (sealed with
+> the master key). There is no separate Bee node volume to snapshot: the
+> control-plane DB — included in the archive — plus `master.json` from the
+> secrets dir are everything needed to resume feed publication after a full
 > reinstall.
 
 ## Verifying a backup
@@ -159,11 +159,10 @@ Ordering enforced by the script:
 # 1. rebuild the deployment (install.md), stop everything
 # 2. restore the data tree
 bash scripts/operations/restore.sh --backup-dir <backup> --dest <deployment>/data
-# 3. restore the excluded secrets (master.json, internal-*, registry-jwks.json,
-#    bee-password.txt) and the .env from your secret manager
-# 4. restore the Bee volume snapshot + bee-password.txt
-# 5. docker compose --env-file .env up -d --build
-# 6. verify: curl /readyz on both services; bash verify-backup.sh on the backup
+# 3. restore the excluded secrets (master.json, internal-*, registry-jwks.json)
+#    and the .env from your secret manager
+# 4. docker compose --env-file .env up -d --build
+# 5. verify: curl /readyz on both services; bash verify-backup.sh on the backup
 ```
 
 ## The reference-stack push/pull drill is deferred (honest status)
@@ -206,8 +205,7 @@ The control-plane database now carries the stamper's durable state
 / `snapshot_ref`). That state encodes the burn rule: a postage slot is never
 re-issued and an issued timestamp is never reused. Restore therefore has
 non-negotiable rules beyond the generic backup/restore contract above. These
-rules apply to the ChunkStore/gateway backend (the local HTTP stamp service);
-the Bee-only backend signs feeds itself and has no local stamper state.
+rules apply to the ChunkStore/gateway backend (the local HTTP stamp service).
 
 ### Restore source and the two recovery cases
 

@@ -40,7 +40,7 @@ var (
 	errFeedSignerGenerationConflict = errors.New("repository generation advanced elsewhere")
 	// errFeedSignerConflict: 409 (operation ID reused with different input).
 	errFeedSignerConflict = errors.New("feed commit operation conflict")
-	// errFeedSignerBackend: 503 (dependency/Bee/datastore failure).
+	// errFeedSignerBackend: 503 (dependency/gateway/datastore failure).
 	errFeedSignerBackend = errors.New("feed signing service backend failure")
 	// errFeedSignerStampPolicyStale: retryable (falls through to the generic
 	// 503 backend mapping in mapFeedSignerError). Round 6A / Important 1: a
@@ -66,7 +66,7 @@ var (
 
 // RepoIndexRegistrar registers a repository in its registry's v1:repos index.
 // It is satisfied by *RepoIndexWriter. A nil FeedSigner.RepoIndex disables
-// registration entirely (Bee mode).
+// registration entirely (chunk mode).
 type RepoIndexRegistrar interface {
 	EnsureRepo(ctx context.Context, reg Registry, repo, stamp string) error
 }
@@ -1222,8 +1222,7 @@ func (s *FeedSigner) finishBoundCommit(ctx context.Context, req publish.FeedComm
 
 // registerRepoInIndex registers repo in the registry's v1:repos index
 // immediately before the generation-zero state-feed write. It is a no-op
-// unless this is a CREATE (create==true) and a RepoIndex is configured (Bee
-// mode leaves it nil). ErrRepoLimit is a definite, non-retryable,
+// unless this is a CREATE (create==true) and a RepoIndex is configured. ErrRepoLimit is a definite, non-retryable,
 // client-visible failure; any other failure (including a stale index head or a
 // cancelled work context) is the retryable backend class. In BOTH cases no
 // state-feed write has happened yet, so the caller reports a definite

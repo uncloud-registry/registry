@@ -30,7 +30,7 @@ type chunkObjects struct {
 }
 
 // chunkControlPlane is the control-plane connection the chunk backend uses to
-// stamp writes. buildBeeHandler supplies it from the SAME URL, credential and
+// stamp writes. buildChunkHandler supplies it from the SAME URL, credential and
 // bounded client the feed committer/binder use. A zero value (read-only test
 // wiring, see readOnlyChunkControlPlane) makes every write fail
 // pre-side-effect.
@@ -67,9 +67,11 @@ func newChunkBackend(cpc chunkControlPlane) (storageBackend, error) {
 		objects: chunkObjects{Files: files},
 		feeds:   &docstore.FeedReader{Store: store, LookupTimeout: 10 * time.Second},
 		probe:   chunkGatewayProbe(store),
-		// Cleanup is OFF in chunk mode: the periodic reaper also needs the
-		// committed-state provider and blob lifecycle ownership (Task 3.6).
-		cleanupEnabled: false,
+		// Staging cleanup is ON for the chunk backend: the periodic reaper
+		// unpins through the no-op Unpinner (chunk content lives until its
+		// postage batch expires) and refuses to unpin or remove any blob still
+		// referenced by committed repository state (the committed-state guard).
+		cleanupEnabled: true,
 	}, nil
 }
 

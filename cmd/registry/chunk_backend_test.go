@@ -140,7 +140,7 @@ func (f *chunkGatewayFixture) postCount() int {
 }
 
 // TestChunkBackendSelection pins the env-driven backend selection: the chunk
-// gateway backend is the sole production backend, so in `bee` mode
+// gateway backend is the sole production backend, so in `chunk` mode
 // CHUNKSTORE_GATEWAYS is REQUIRED, and a malformed gateway list fails closed
 // without naming a URL.
 func TestChunkBackendSelection(t *testing.T) {
@@ -154,7 +154,7 @@ func TestChunkBackendSelection(t *testing.T) {
 		tc := tc
 		t.Run("bad gateways: "+tc.name, func(t *testing.T) {
 			t.Setenv("CHUNKSTORE_GATEWAYS", tc.gws)
-			_, err := buildBeeHandler()
+			_, err := buildChunkHandler()
 			if err == nil {
 				t.Fatalf("bad gateways %q must fail", tc.gws)
 			}
@@ -166,7 +166,7 @@ func TestChunkBackendSelection(t *testing.T) {
 
 	t.Run("whitespace-only gateways is absent", func(t *testing.T) {
 		t.Setenv("CHUNKSTORE_GATEWAYS", "  \t ")
-		_, err := buildBeeHandler()
+		_, err := buildChunkHandler()
 		if err == nil || !strings.Contains(err.Error(), "CHUNKSTORE_GATEWAYS is required") {
 			t.Fatalf("blank gateways: err = %v, want the CHUNKSTORE_GATEWAYS-required error", err)
 		}
@@ -174,21 +174,21 @@ func TestChunkBackendSelection(t *testing.T) {
 
 	t.Run("missing gateways is required", func(t *testing.T) {
 		t.Setenv("CHUNKSTORE_GATEWAYS", "")
-		_, err := buildBeeHandler()
+		_, err := buildChunkHandler()
 		if err == nil || !strings.Contains(err.Error(), "CHUNKSTORE_GATEWAYS is required") {
 			t.Fatalf("no gateways: err = %v, want the CHUNKSTORE_GATEWAYS-required error", err)
 		}
 	})
 
-	t.Run("chunk backend leaves cleanup off", func(t *testing.T) {
+	t.Run("chunk backend enables cleanup", func(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 		b, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}
-		if b.cleanupEnabled {
-			t.Fatal("chunk mode must not run the staging reaper (no-op unpinner)")
+		if !b.cleanupEnabled {
+			t.Fatal("chunk mode must run the staging reaper (no-op unpinner + committed-state guard)")
 		}
 	})
 }

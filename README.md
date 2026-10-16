@@ -259,7 +259,7 @@ This mode is the easiest way to understand handler behavior and verify registry 
 
 ### 2. Chunk gateway backend
 
-`REGISTRY_BACKEND=bee` selects the chunk gateway backend, which requires
+`REGISTRY_BACKEND=chunk` selects the chunk gateway backend, which requires
 `CHUNKSTORE_GATEWAYS` (a comma-separated list of chunk gateway base URLs). The
 Bee node remains a gateway: all reads and writes go through the chunk gateway
 HTTP API (chunk GET/PUT) and the control-plane stamp API — never the legacy Bee
@@ -454,7 +454,7 @@ Note:
 ### Chunk gateway mode
 
 ```bash
-REGISTRY_BACKEND=bee \
+REGISTRY_BACKEND=chunk \
 REGISTRY_RESOLUTION_MODE=static \
 CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 REGISTRY_OWNER_MAP=alice.uncloud-registry.com=0xfeedowner \
@@ -484,7 +484,7 @@ Resolution-specific variables:
 
 Behavior:
 
-- without `CONTROLPLANE_URL`, chunk gateway mode can read documents and upload objects but cannot publish repo state (repository feed commits are refused)
+- `CONTROLPLANE_URL` is required in chunk gateway mode: repository feed commits are signed by the control plane, so startup fails closed without it
 - with `CONTROLPLANE_URL`, the registry requests each feed commit from the control-plane constrained signer
 
 > **Canonical deployment:** the reference `compose.yaml` stack is the
@@ -502,7 +502,7 @@ alice.uncloud-registry.com=0xabc...,bob.uncloud-registry.com=0xdef...
 For ENS-backed resolution, run:
 
 ```bash
-REGISTRY_BACKEND=bee \
+REGISTRY_BACKEND=chunk \
 REGISTRY_RESOLUTION_MODE=ens \
 CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 ETH_RPC_URL=https://your-ethereum-rpc \
@@ -521,7 +521,7 @@ In ENS mode, the registry server:
 For control-plane-backed dynamic resolution, run:
 
 ```bash
-REGISTRY_BACKEND=bee \
+REGISTRY_BACKEND=chunk \
 REGISTRY_RESOLUTION_MODE=controlplane \
 CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 CONTROLPLANE_URL=http://127.0.0.1:8089 \
@@ -547,7 +547,7 @@ Known limitations of controlplane mode:
 ### Port override
 
 ```bash
-REGISTRY_BACKEND=bee \
+REGISTRY_BACKEND=chunk \
 REGISTRY_ADDR=:5000 \
 CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 REGISTRY_RESOLUTION_MODE=static \

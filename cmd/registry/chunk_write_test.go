@@ -738,11 +738,11 @@ func TestChunkWriteInterruptedPushReferencesNothing(t *testing.T) {
 
 func TestChunkWriteRequiresControlPlaneAtStartup(t *testing.T) {
 	f := newWriteGateway(t)
-	t.Setenv("REGISTRY_BACKEND", "bee")
+	t.Setenv("REGISTRY_BACKEND", "chunk")
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 	t.Setenv("CONTROLPLANE_URL", "")
 	t.Setenv("CONTROLPLANE_INTERNAL_SECRET_FILE", "")
-	_, err := buildBeeHandler()
+	_, err := buildChunkHandler()
 	if err == nil {
 		t.Fatal("chunk mode without CONTROLPLANE_URL must fail startup")
 	}

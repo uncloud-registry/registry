@@ -64,13 +64,14 @@ import (
 // authoritative committed-state provider and the fresh pre-unpin revalidation.
 // ---------------------------------------------------------------------------
 
-// Unpinner removes a pinned Bee object reference so its content can be
-// garbage-collected. Production: *swarm.BeeObjectStore; tests inject fakes.
+// Unpinner removes a pinned object reference so its content can be
+// garbage-collected. On the chunk backend this is a no-op (chunk content lives
+// until its postage batch expires); tests inject fakes.
 type Unpinner interface {
 	Unpin(ctx context.Context, ref string) error
 }
 
-// CommittedRefs reports the Bee refs currently referenced by committed (live)
+// CommittedRefs reports the object refs currently referenced by committed (live)
 // repository state for a repo. The cleanup REFUSES to unpin or remove any
 // expired staged blob whose ref is reported here — a blob still referenced by
 // a committed publication must never lose its pinned content. It is REQUIRED

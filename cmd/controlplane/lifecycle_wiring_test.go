@@ -76,8 +76,8 @@ func TestStartAfterReadinessFailureSkipsBackground(t *testing.T) {
 	}
 }
 
-// TestStartAfterReadinessNilGateStartsBackground proves Bee-only and
-// no-backend modes (no runtime) skip straight to the background loops.
+// TestStartAfterReadinessNilGateStartsBackground proves the no-backend mode
+// (no runtime) skips straight to the background loops.
 func TestStartAfterReadinessNilGateStartsBackground(t *testing.T) {
 	var backgroundRan int32
 	if err := startAfterReadiness(context.Background(), nil, func() {
