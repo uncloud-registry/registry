@@ -16,13 +16,13 @@ import (
 	"time"
 
 	"github.com/uncloud-registry/registry/internal/auth"
+	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/policy"
 	"github.com/uncloud-registry/registry/internal/publish"
 	"github.com/uncloud-registry/registry/internal/registry"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
 	"github.com/uncloud-registry/registry/internal/staging"
-	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // --- shared plumbing bridging the registry data plane to a REAL FeedSigner ---
@@ -38,7 +38,7 @@ type realIntegrationFeedUpdater struct {
 func (u realIntegrationFeedUpdater) UpdateRegistryFeed(ctx context.Context, _ Registry, feed string, ref string, _ string, createOnly bool) error {
 	if createOnly {
 		if _, err := u.feeds.ResolveFeed(ctx, feed); err == nil {
-			return fmt.Errorf("create-only feed update: %w", swarm.ErrFeedAlreadyExists)
+			return fmt.Errorf("create-only feed update: %w", docstore.ErrFeedAlreadyExists)
 		}
 	}
 	return u.feeds.UpdateFeed(ctx, feed, ref)
@@ -119,7 +119,7 @@ func (d *realIntegrationDocs) PutStream(ctx context.Context, src io.Reader, size
 	return d.Put(ctx, data, batchID)
 }
 
-// ReadBounded implements swarm.BoundedBytesReader so the REAL FeedSigner
+// ReadBounded implements resolve.BoundedReader so the REAL FeedSigner
 // independently proves the operated manifest body from the EXACT SAME
 // immutable object store the registry data plane uploads into.
 func (d *realIntegrationDocs) ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error) {

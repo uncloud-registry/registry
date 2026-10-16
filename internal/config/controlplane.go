@@ -70,11 +70,11 @@ type ControlPlaneConfig struct {
 	RegistryEd25519Key string
 	RegistryKeyID      string
 	MasterKeyFile      string
-	BeeAPIURL          *url.URL // nil when not configured
 	// ChunkGateways holds the RAW trimmed value of CHUNKSTORE_GATEWAYS: a
 	// comma-separated list of chunk-network gateway base URLs. Empty selects
-	// the legacy Bee backend (or none). It is validated with
-	// chunkstore.ParseGateways during Validate.
+	// no chunk backend (the control plane still serves auth/persistence but
+	// publishes no policy feeds). It is validated with chunkstore.ParseGateways
+	// during Validate, and production requires at least one gateway.
 	ChunkGateways     string
 	TrustedProxyCIDRs []netip.Prefix
 	TLSTermination    string
@@ -134,7 +134,6 @@ const (
 	envRegistryKey        = "CONTROLPLANE_REGISTRY_ED25519_KEY"
 	envRegistryKeyID      = "CONTROLPLANE_REGISTRY_KEY_ID"
 	envMasterKeyFile      = "CONTROLPLANE_MASTER_KEY_FILE"
-	envBeeAPIURL          = "CONTROLPLANE_BEE_API_URL"
 	envTrustedProxies     = "CONTROLPLANE_TRUSTED_PROXIES"
 	envTLSTermination     = "CONTROLPLANE_TLS_TERMINATION"
 	envTLSCertFile        = "CONTROLPLANE_TLS_CERT_FILE"
@@ -193,9 +192,6 @@ func Load() (*ControlPlaneConfig, error) {
 
 	var err error
 	if cfg.ExternalURL, err = parseAbsoluteURL(envExternalURL); err != nil {
-		return nil, err
-	}
-	if cfg.BeeAPIURL, err = parseAbsoluteURL(envBeeAPIURL); err != nil {
 		return nil, err
 	}
 
@@ -293,9 +289,6 @@ func (c *ControlPlaneConfig) Validate() error {
 		return err
 	}
 	if err := c.validateInternalFeed(); err != nil {
-		return err
-	}
-	if err := c.validateBee(); err != nil {
 		return err
 	}
 	if err := c.validateProxies(); err != nil {
@@ -661,17 +654,17 @@ func (c *ControlPlaneConfig) validateMasterKey() error {
 	return nil
 }
 
-// validateChunkstore validates the CHUNKSTORE_GATEWAYS selection: it is
-// mutually exclusive with the legacy Bee backend, and when set the raw value
-// must parse as a gateway list. Errors are data-free: chunkstore.ParseGateways
-// names only positions and never echoes a URL, so no gateway value can reach a
-// log line.
+// validateChunkstore validates the CHUNKSTORE_GATEWAYS selection: production
+// requires at least one gateway (the chunk network is the sole production
+// backend), and when set the raw value must parse as a gateway list. Errors are
+// data-free: chunkstore.ParseGateways names only positions and never echoes a
+// URL, so no gateway value can reach a log line.
 func (c *ControlPlaneConfig) validateChunkstore() error {
 	if c.ChunkGateways == "" {
+		if c.Mode == ModeProduction {
+			return fmt.Errorf("%s is required in production; the chunk gateway backend is the sole production backend", chunkstore.EnvGateways)
+		}
 		return nil
-	}
-	if c.BeeAPIURL != nil {
-		return fmt.Errorf("%s and %s are mutually exclusive; configure exactly one chunk-network backend", chunkstore.EnvGateways, envBeeAPIURL)
 	}
 	if _, err := chunkstore.ParseGateways(c.ChunkGateways); err != nil {
 		return fmt.Errorf("%s is invalid: %w", chunkstore.EnvGateways, err)
@@ -686,8 +679,8 @@ func (c *ControlPlaneConfig) validateChunkstore() error {
 //   - the internal address and internal secret file must either both be
 //     configured or both be absent (no listening without the credential);
 //   - the internal listener exists ONLY to serve control-plane feed signing, so
-//     it must be configured EXACTLY when a feed signing backend is enabled — a
-//     Bee or chunk-gateway deployment without the internal pair, or an internal
+//     it must be configured EXACTLY when the chunk gateway backend is enabled —
+//     a chunk-gateway deployment without the internal pair, or an internal
 //     pair with no backend, fails startup here, never discovered after the DB
 //     opens;
 //   - a NON-loopback internal bind requires a paired internal TLS certificate/
@@ -699,15 +692,14 @@ func (c *ControlPlaneConfig) validateInternalFeed() error {
 	if hasAddr != hasSecret {
 		return fmt.Errorf("CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE must be configured together")
 	}
-	beeEnabled := c.BeeAPIURL != nil
 	chunkEnabled := c.ChunkGateways != ""
-	if (beeEnabled || chunkEnabled) != hasAddr {
+	if chunkEnabled != hasAddr {
 		// Feed signing is served ONLY through the internal signer; the
 		// internal listener serves ONLY feed signing.
-		if beeEnabled {
-			return fmt.Errorf("CONTROLPLANE_BEE_API_URL requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane Bee feed signing)")
+		if chunkEnabled {
+			return fmt.Errorf("%s requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane chunk-network feed signing)", chunkstore.EnvGateways)
 		}
-		return fmt.Errorf("%s requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE (control-plane chunk-network feed signing)", chunkstore.EnvGateways)
+		return fmt.Errorf("CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE require %s (control-plane chunk-network feed signing)", chunkstore.EnvGateways)
 	}
 	if !hasAddr {
 		return nil
@@ -749,27 +741,6 @@ func isLoopbackHost(host string) bool {
 		return false // a DNS name is not provably loopback
 	}
 	return addr.IsLoopback()
-}
-
-func (c *ControlPlaneConfig) validateBee() error {
-	if c.BeeAPIURL == nil {
-		return nil
-	}
-	if c.BeeAPIURL.Scheme != "http" && c.BeeAPIURL.Scheme != "https" {
-		return fmt.Errorf("CONTROLPLANE_BEE_API_URL must be an http or https URL")
-	}
-	// Bee accepts origin-only URLs or a documented base path; never userinfo,
-	// a query, or a fragment.
-	if c.BeeAPIURL.User != nil {
-		return fmt.Errorf("CONTROLPLANE_BEE_API_URL must not contain userinfo")
-	}
-	if c.BeeAPIURL.RawQuery != "" {
-		return fmt.Errorf("CONTROLPLANE_BEE_API_URL must not contain a query")
-	}
-	if c.BeeAPIURL.Fragment != "" {
-		return fmt.Errorf("CONTROLPLANE_BEE_API_URL must not contain a fragment")
-	}
-	return nil
 }
 
 // validateProxies parses and canonicalises the trusted-proxy prefix list,

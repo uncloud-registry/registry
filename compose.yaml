@@ -68,7 +68,7 @@ services:
       CONTROLPLANE_REGISTRY_ED25519_KEY: ${CONTROLPLANE_REGISTRY_ED25519_KEY:-}
       CONTROLPLANE_REGISTRY_KEY_ID: ${CONTROLPLANE_REGISTRY_KEY_ID:-cp-ed25519-1}
       CONTROLPLANE_MASTER_KEY_FILE: /var/run/uncloud-registry-secrets/master.json
-      CONTROLPLANE_BEE_API_URL: http://bee:1633
+      CHUNKSTORE_GATEWAYS: http://bee:1633
       # Caddy terminates TLS; the control plane trusts only the compose subnet.
       CONTROLPLANE_TLS_TERMINATION: trusted-proxy
       CONTROLPLANE_TRUSTED_PROXIES: ${CONTROLPLANE_TRUSTED_PROXIES:-172.29.0.0/16}
@@ -118,7 +118,7 @@ services:
     environment:
       REGISTRY_BACKEND: bee
       REGISTRY_ADDR: ":80"
-      BEE_API_URL: http://bee:1633
+      CHUNKSTORE_GATEWAYS: http://bee:1633
       REGISTRY_RESOLUTION_MODE: static
       # Hosts served by this data plane and their control-plane identities are
       # operator-supplied (one <host>=<owner> pair and one <host>=<id> pair per

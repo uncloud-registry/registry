@@ -232,7 +232,11 @@ Pull content is **pre-verified before any success byte leaves the handler**:
 ## 8. Known limitations
 
 - Chunk storage reads/writes go through `CHUNKSTORE_GATEWAYS` (comma-separated
-  Bee gateway base URLs, no credentials in URLs); **reserved; consumed from Phase 2**.
+  Bee gateway base URLs, no credentials in URLs). It is the sole production
+  backend: production startup requires it and fails closed, data-free, when it
+  is absent or malformed. The legacy Bee-node object API (`/bytes`, `/bzz`,
+  `/feeds`, `/soc`) and its `BEE_API_URL` / `CONTROLPLANE_BEE_API_URL`
+  configuration path have been removed.
 - Manifest/blob deletion and cross-repository mounting are not implemented
   (see §2). The catalog and tag listing **are** supported (see §1.1).
 - Manifest publish by digest is not supported; publish by tag only.
@@ -240,7 +244,7 @@ Pull content is **pre-verified before any success byte leaves the handler**:
 - One active writer per repository (in-process serialization plus an
   authoritative control-plane generation fence for cross-process safety);
   no active-active writers.
-- Staging is durable (SQLite metadata + filesystem spool) in Bee-backed
+- Staging is durable (SQLite metadata + filesystem spool) in chunk gateway
   mode; it is in-memory only under `REGISTRY_BACKEND=memory`.
 - Secure JWKS keys-file loading is implemented on macOS and Linux only; other
   platforms fail closed at startup.
@@ -258,6 +262,11 @@ Pull content is **pre-verified before any success byte leaves the handler**:
   `podman-roundtrip.sh`) are likewise blocked at their first-push stage until
   a full node is available. `scripts/e2e/compose-smoke.sh` reports this stage
   as an explicit SKIP (exit 0) rather than asserting it green.
+- **Task 3.10 (real Bee/gateway integration) is approved-deferred.** Running
+  the real-network integration, taking real-network measurements, deploying the
+  stack, and any funded-postage-batch work wait until the operator provides a
+  funded Bee node, after all required local changes are implemented and
+  reviewed. No Bee node is deployed or accessed as part of that work here.
 
 ## 9. Error codes
 

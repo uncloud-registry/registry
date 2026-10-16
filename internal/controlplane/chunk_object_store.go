@@ -11,7 +11,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/stamper"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // ChunkObjectStore is the control-plane writable/readable ObjectStore over the
@@ -28,10 +27,9 @@ import (
 // safely release a claim exactly as for the legacy uploader.
 //
 // Every error crossing this boundary is data-free (no URLs, refs, or batch
-// ids), like the legacy BeeObjectStore where it matters, while preserving the
-// classifications callers act on: resolve.ErrDocumentNotFound and
-// resolve.ErrUploaderPreSideEffect through errors.Is, plus context cancellation
-// and deadline.
+// ids), while preserving the classifications callers act on:
+// resolve.ErrDocumentNotFound and resolve.ErrUploaderPreSideEffect through
+// errors.Is, plus context cancellation and deadline.
 type ChunkObjectStore struct {
 	files  *docstore.Files
 	store  *Store
@@ -40,8 +38,8 @@ type ChunkObjectStore struct {
 }
 
 var (
-	_ ObjectStore                      = (*ChunkObjectStore)(nil)
-	_ registryswarm.BoundedBytesReader = (*ChunkObjectStore)(nil)
+	_ ObjectStore           = (*ChunkObjectStore)(nil)
+	_ resolve.BoundedReader = (*ChunkObjectStore)(nil)
 	// docstore.Files is the resolve.Reader the data plane and control plane
 	// share; docstore.FeedReader is the FeedResolver the reconciler verifies
 	// through.
@@ -167,7 +165,7 @@ func (o *ChunkObjectStore) Get(ctx context.Context, ref string) ([]byte, error) 
 }
 
 // ReadBounded reads the object at ref only if its authenticated size is at most
-// maxBytes. It is the swarm.BoundedBytesReader contract so this store can also
+// maxBytes. It is the resolve.BoundedReader contract so this store can also
 // serve bounded verification reads.
 func (o *ChunkObjectStore) ReadBounded(ctx context.Context, ref string, maxBytes int64) ([]byte, error) {
 	if o == nil || o.files == nil {

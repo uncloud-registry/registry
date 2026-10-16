@@ -18,7 +18,7 @@ This repo currently supports:
 - pull from published repo state
 - push with staged blob upload and tag-based manifest publish
 - in-memory mode for local testing
-- Bee-backed mode for real object/document reads and feed publication
+- chunk gateway mode (chunk GET/PUT plus the control-plane stamp API) for real object/document reads and feed publication
 - static or ENS-backed registry-owner resolution
 - a server-rendered dashboard for registry creation, settings, collaborator invites, and invite acceptance
 
@@ -257,30 +257,34 @@ It uses:
 
 This mode is the easiest way to understand handler behavior and verify registry semantics.
 
-### 2. Bee backend
+### 2. Chunk gateway backend
 
-`REGISTRY_BACKEND=bee`
+`REGISTRY_BACKEND=bee` selects the chunk gateway backend, which requires
+`CHUNKSTORE_GATEWAYS` (a comma-separated list of chunk gateway base URLs). The
+Bee node remains a gateway: all reads and writes go through the chunk gateway
+HTTP API (chunk GET/PUT) and the control-plane stamp API — never the legacy Bee
+node `/bzz`, `/feeds`, `/bytes` or `/soc` object API.
 
-This mode uses Bee for:
+This mode uses the chunk gateways for:
 
-- document reads via `/bzz/...` and `/feeds/...`
-- blob/manifest upload via `/bytes`
-- feed publication via `/chunks` and `/soc`
+- document, blob and manifest reads (chunk GET)
+- blob/manifest upload (chunk PUT, stamped by the control-plane stamp API)
+- feed publication through the control-plane internal feed signer
 
-Bee mode uses durable upload staging (SQLite metadata + filesystem spool) and Swarm-backed published state and content.
-
+This mode uses durable upload staging (SQLite metadata + filesystem spool) and
+chunk-network-backed published state and content.
 ## Feed Update Design
 
-The Bee feed updater is sequence-feed based.
+The chunk feed updater is sequence-feed based.
 
 It works by:
 
-1. reading the next sequence index from `GET /feeds/{owner}/{topic}`
+1. reading the next sequence index from the chunk-network feed lookup
 2. wrapping the new repo state reference as chunk payload
-3. uploading the wrapped chunk to `/chunks`
+3. uploading the wrapped chunk through the chunk gateway (stamped via the control-plane stamp API)
 4. computing the feed identifier from `topic || nextIndex`
 5. signing `identifier || wrappedChunkAddress`
-6. uploading the SOC to `/soc/{owner}/{identifier}?sig=...`
+6. uploading the signed sequence update (SOC) through the same chunk gateway
 
 The feed-owner private key lives in the control plane; the registry data plane requests each feed commit through the constrained control-plane signing service (`CONTROLPLANE_URL`) and never holds or reads a feed private key.
 
@@ -378,16 +382,16 @@ Ephemeral upload state:
 
 Builds the next repo state and publishes it by moving the repo feed.
 
-### Swarm adapter layer
+### Chunk-network adapter layer
 
-- [internal/swarm/bee.go](/internal/swarm/bee.go)
+- [internal/chunkstore](/internal/chunkstore)
+- [internal/docstore](/internal/docstore)
 
-Bee-backed adapters for:
+Chunk-gateway-backed adapters for:
 
 - document reads
 - object reads/writes
-- subdomain -> ENS reference mapping
-- sequence feed updates
+- sequence feed reads and updates
 
 ## Tests
 
@@ -419,7 +423,7 @@ go mod tidy   # must produce no diff
 The most useful test files are:
 
 - [internal/registry/handler_test.go](/internal/registry/handler_test.go)
-- [internal/swarm/bee_test.go](/internal/swarm/bee_test.go)
+- [internal/docstore/feedwrite_test.go](/internal/docstore/feedwrite_test.go)
 - [internal/staging/store_test.go](/internal/staging/store_test.go)
 - [internal/spec/documents_test.go](/internal/spec/documents_test.go)
 
@@ -447,20 +451,20 @@ Note:
 - it is mainly intended for tests and local handler development
 - if you want a usable standalone memory-mode server, the next improvement would be bootstrapping initial in-memory root/auth/stamp/repo docs from config or fixtures
 
-### Bee mode
+### Chunk gateway mode
 
 ```bash
 REGISTRY_BACKEND=bee \
 REGISTRY_RESOLUTION_MODE=static \
-BEE_API_URL=http://localhost:1633 \
+CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 REGISTRY_OWNER_MAP=alice.uncloud-registry.com=0xfeedowner \
 CONTROLPLANE_URL=http://localhost:8081 \
 go run ./cmd/registry
 ```
 
-Required variables in Bee mode:
+Required variables in chunk gateway mode:
 
-- `BEE_API_URL`
+- `CHUNKSTORE_GATEWAYS`
 - `REGISTRY_RESOLUTION_MODE`
 - `CONTROLPLANE_URL` (repository feed commits are signed by the control plane)
 
@@ -480,7 +484,7 @@ Resolution-specific variables:
 
 Behavior:
 
-- without `CONTROLPLANE_URL`, Bee mode can read documents and upload objects but cannot publish repo state (repository feed commits are refused)
+- without `CONTROLPLANE_URL`, chunk gateway mode can read documents and upload objects but cannot publish repo state (repository feed commits are refused)
 - with `CONTROLPLANE_URL`, the registry requests each feed commit from the control-plane constrained signer
 
 > **Canonical deployment:** the reference `compose.yaml` stack is the
@@ -500,7 +504,7 @@ For ENS-backed resolution, run:
 ```bash
 REGISTRY_BACKEND=bee \
 REGISTRY_RESOLUTION_MODE=ens \
-BEE_API_URL=http://localhost:1633 \
+CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 ETH_RPC_URL=https://your-ethereum-rpc \
 REGISTRY_ENS_SUFFIX=registry.eth \
 CONTROLPLANE_URL=http://localhost:8081 \
@@ -519,7 +523,7 @@ For control-plane-backed dynamic resolution, run:
 ```bash
 REGISTRY_BACKEND=bee \
 REGISTRY_RESOLUTION_MODE=controlplane \
-BEE_API_URL=http://localhost:1633 \
+CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 CONTROLPLANE_URL=http://127.0.0.1:8089 \
 CONTROLPLANE_INTERNAL_SECRET_FILE=/path/to/internal-secret \
 go run ./cmd/registry
@@ -545,7 +549,7 @@ Known limitations of controlplane mode:
 ```bash
 REGISTRY_BACKEND=bee \
 REGISTRY_ADDR=:5000 \
-BEE_API_URL=http://localhost:1633 \
+CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 REGISTRY_RESOLUTION_MODE=static \
 REGISTRY_OWNER_MAP=alice.uncloud-registry.com=0xfeedowner \
 CONTROLPLANE_URL=http://localhost:8081 \
@@ -572,20 +576,20 @@ CONTROLPLANE_REGISTRY_DOMAIN=uncloud-registry.com \
 go run ./cmd/controlplane
 ```
 
-Bee-backed publication mode:
+Chunk-gateway-backed publication mode:
 
 ```bash
 CONTROLPLANE_DB_PATH='file:controlplane.db?_pragma=foreign_keys(1)' \
 CONTROLPLANE_TOKEN_SECRET=dev-secret-change-me \
 CONTROLPLANE_REGISTRY_DOMAIN=uncloud-registry.com \
-CONTROLPLANE_BEE_API_URL=http://localhost:1633 \
+CHUNKSTORE_GATEWAYS=http://localhost:1633 \
 go run ./cmd/controlplane
 ```
 
 Notes:
 
-- if `CONTROLPLANE_BEE_API_URL` is unset, the control plane still works for auth and persistence but does not publish registry policy topics to Bee
-- if `CONTROLPLANE_BEE_API_URL` is set, registry creation publishes:
+- if `CHUNKSTORE_GATEWAYS` is unset, the control plane still works for auth and persistence but does not publish registry policy topics
+- if `CHUNKSTORE_GATEWAYS` is set, registry creation publishes:
   - auth policy feed content
   - stamp policy feed content
 - returns the generated feed owner address so the UI can guide external ENS address-record setup
@@ -663,10 +667,10 @@ If you are new to the codebase, read in this order:
 2. [internal/spec/documents.go](/internal/spec/documents.go)
 3. [internal/registry/handler.go](/internal/registry/handler.go)
 4. [internal/publish/publisher.go](/internal/publish/publisher.go)
-5. [internal/swarm/bee.go](/internal/swarm/bee.go)
+5. [internal/docstore/feedwrite.go](/internal/docstore/feedwrite.go)
 6. [internal/registry/handler_test.go](/internal/registry/handler_test.go)
 
-That sequence goes from the conceptual model to the request flow to the Swarm integration.
+That sequence goes from the conceptual model to the request flow to the chunk-network integration.
 
 ## Design Choices Summary
 

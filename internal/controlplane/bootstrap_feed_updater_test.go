@@ -7,7 +7,6 @@ import (
 
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 func TestBootstrapFeedUpdaterFirstPublishCreates(t *testing.T) {
@@ -134,7 +133,7 @@ func TestBootstrapFeedUpdaterDoneRecordHiddenHeadCreateOnly(t *testing.T) {
 	hidden := newHidingStore(true)
 	b := &BootstrapFeedUpdater{Inner: w.updater(hidden, &docstore.FeedReader{Store: hidden}), Store: w.store}
 	err := b.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, true)
-	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("createOnly=true on a done record: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	gets, puts := hidden.counts()

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/chunkstore"
 )
 
 // validProductionSeed is a structurally valid 64-hex Ed25519 seed for tests.
@@ -30,7 +32,7 @@ func setEnv(t *testing.T, m map[string]string) {
 	for _, k := range []string{
 		envMode, envListenAddr, envDBPath, envDBLockRoot, envSessionSecret, envSessionTTL,
 		envExternalURL, envRegistryDomain, envRegistryKey, envRegistryKeyID,
-		envMasterKeyFile, envBeeAPIURL, envTrustedProxies, envTLSTermination,
+		envMasterKeyFile, chunkstore.EnvGateways, envTrustedProxies, envTLSTermination,
 		envTLSCertFile, envTLSKeyFile, envMigrateLegacy,
 		envInternalAddr, envInternalSecretFile, envInternalTLSCert, envInternalTLSKey,
 	} {
@@ -51,6 +53,11 @@ func prodEnv(overrides map[string]string) map[string]string {
 		envTLSCertFile:   "/run/secrets/tls.crt",
 		envTLSKeyFile:    "/run/secrets/tls.key",
 		envDBLockRoot:    "/var/lib/uncloud-registry-lock",
+		// Production requires the chunk gateway backend, which requires the
+		// paired internal feed-signing listener.
+		chunkstore.EnvGateways: "https://gateway.example.test",
+		envInternalAddr:        "127.0.0.1:8089",
+		envInternalSecretFile:  "/var/secrets/internal",
 	}
 	for k, v := range overrides {
 		m[k] = v
@@ -184,12 +191,6 @@ func TestProductionRequiresMasterKeyFile(t *testing.T) {
 	}
 	if _, err := loadValidated(t, prodEnv(map[string]string{envMasterKeyFile: "   "})); err == nil {
 		t.Fatal("production must require a non-blank master-key file setting")
-	}
-}
-
-func TestRejectsInvalidBeeURL(t *testing.T) {
-	if _, err := loadValidated(t, prodEnv(map[string]string{envBeeAPIURL: "not-a-url"})); err == nil {
-		t.Fatal("invalid bee url must be rejected")
 	}
 }
 
@@ -334,10 +335,10 @@ func TestSessionTTLValidation(t *testing.T) {
 // every knob composes into a usable config with the derived values populated.
 func TestControlPlaneConfigAggregate(t *testing.T) {
 	prod, err := loadValidated(t, prodEnv(map[string]string{
-		envSessionTTL: "1h", envBeeAPIURL: "https://bee.example.com",
+		envSessionTTL:     "1h",
 		envRegistryDomain: "Registry.Example.COM", envRegistryKeyID: "cp-ed25519-1",
-		// The internal feed signer is REQUIRED to serve Bee signing; a loopback
-		// plaintext bind (with its secret file) satisfies the pairing.
+		// The internal feed signer is REQUIRED to serve chunk-network signing; a
+		// loopback plaintext bind (with its secret file) satisfies the pairing.
 		envInternalAddr: "127.0.0.1:8089", envInternalSecretFile: "/var/secrets/internal",
 	}))
 	if err != nil {
@@ -352,8 +353,8 @@ func TestControlPlaneConfigAggregate(t *testing.T) {
 	if prod.RegistryDomain != "registry.example.com" {
 		t.Fatalf("registry domain must be canonical lowercased, got %q", prod.RegistryDomain)
 	}
-	if prod.BeeAPIURL == nil || prod.BeeAPIURL.String() != "https://bee.example.com" {
-		t.Fatalf("bee url not parsed: %v", prod.BeeAPIURL)
+	if prod.ChunkGateways != "https://gateway.example.test" {
+		t.Fatalf("chunk gateways not parsed: %v", prod.ChunkGateways)
 	}
 	if prod.ExternalOrigin() != "https://cp.example.com" {
 		t.Fatalf("unexpected origin %q", prod.ExternalOrigin())

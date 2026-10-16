@@ -12,7 +12,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
 	"github.com/uncloud-registry/registry/internal/stamper"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // snapshotDocumentStore is the registry-scoped object store the sink writes and
@@ -286,7 +285,7 @@ func isConclusiveFeedAbsence(err error) bool {
 		context.DeadlineExceeded,
 		docstore.ErrOutcomeUnknown,
 		docstore.ErrFeedConflict,
-		registryswarm.ErrFeedAlreadyExists,
+		docstore.ErrFeedAlreadyExists,
 		resolve.ErrDocumentNotFound,
 		resolve.ErrUploaderPreSideEffect,
 	} {
@@ -322,8 +321,8 @@ func snapshotDataFree(op string, err error) error {
 		kind = docstore.ErrOutcomeUnknown
 	case errors.Is(err, docstore.ErrFeedConflict):
 		kind = docstore.ErrFeedConflict
-	case errors.Is(err, registryswarm.ErrFeedAlreadyExists):
-		kind = registryswarm.ErrFeedAlreadyExists
+	case errors.Is(err, docstore.ErrFeedAlreadyExists):
+		kind = docstore.ErrFeedAlreadyExists
 	case errors.Is(err, resolve.ErrDocumentNotFound):
 		kind = resolve.ErrDocumentNotFound
 	case errors.Is(err, resolve.ErrUploaderPreSideEffect):

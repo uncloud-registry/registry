@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,9 +53,10 @@ func runCPDBLockHelper(t *testing.T, dsn string) string {
 func TestPrepareFailureReleasesDatabaseLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cp-lifecycle.sqlite")
 	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
-	// A Bee URL is configured but no internal signer address/secret is: that
-	// combination fails AFTER the database opens, exercising the cleanup path.
-	cfg.BeeAPIURL = &url.URL{Scheme: "http", Host: "bee.invalid"}
+	// A chunk gateway is configured but no internal signer address/secret is:
+	// that combination fails AFTER the database opens, exercising the cleanup
+	// path.
+	cfg.ChunkGateways = "https://gateway.example.invalid"
 	cfg.InternalAddr = ""
 	cfg.InternalSecretFile = ""
 

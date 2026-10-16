@@ -14,7 +14,7 @@ import (
 
 // MemoryStore is the in-memory dev/test implementation of the registry-facing
 // RegistryStore contract. It is deliberately NOT durable and is used only by
-// identity/memory wiring and tests; production Bee mode uses the durable
+// identity/memory wiring and tests; production chunk gateway mode uses the durable
 // Service. Its streaming append still obeys the bounded contract (no unbounded
 // read by body size): exactly maxBytes bytes are read through a fixed buffer
 // and a maxBytes+1 probe detects overflow, mirroring the durable copyBound.

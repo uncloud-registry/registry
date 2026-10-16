@@ -10,7 +10,6 @@ import (
 
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/publish"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // BootstrapFeedUpdater adapts a ChunkRegistryFeedUpdater for callers (the
@@ -72,7 +71,7 @@ func (b *BootstrapFeedUpdater) UpdateRegistryFeed(ctx context.Context, registry 
 	if createErr == nil {
 		return nil
 	}
-	if errors.Is(createErr, registryswarm.ErrFeedAlreadyExists) {
+	if errors.Is(createErr, docstore.ErrFeedAlreadyExists) {
 		// A concurrent writer (e.g. a reconciler retry) may have committed the
 		// create between our record read and the inner call. If the record is
 		// now done AND the head carries exactly this ref, the publish is

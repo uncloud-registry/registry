@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,72 +19,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/controlplane"
 	"github.com/uncloud-registry/registry/internal/publish"
 )
-
-// TestPrepareBeeModeDoesNotInstallStampsRoute proves the legacy Bee backend
-// signs feeds itself and does NOT build the local guarded stamper: no runtime,
-// no shared gate, and the internal stamps route is absent (a generic 404), so
-// no second unguarded Service can exist.
-func TestPrepareBeeModeDoesNotInstallStampsRoute(t *testing.T) {
-	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
-	beeURL, err := url.Parse("https://bee.example.test")
-	if err != nil {
-		t.Fatalf("parse bee url: %v", err)
-	}
-	cfg.BeeAPIURL = beeURL
-	cfg.InternalAddr = "127.0.0.1:8089"
-	cfg.InternalSecretFile = "/run/secrets/internal"
-
-	var opened *controlplane.Store
-	deps := defaultDeps()
-	deps.loadMasterKey = fakeMasterKey(t)
-	deps.loadInternalSecret = func(string) ([]byte, error) {
-		return []byte("K7#q2!vL9@dR4$wX8%zP1&nM6^tY3*eB"), nil
-	}
-	deps.openStore = func(string, string) (*controlplane.Store, error) {
-		store, err := controlplane.OpenSQLite(filepath.Join(t.TempDir(), "cp.sqlite"))
-		if err != nil {
-			return nil, err
-		}
-		opened = store
-		return store, nil
-	}
-	t.Cleanup(func() {
-		if opened != nil && opened.DB != nil {
-			_ = opened.DB.Close()
-		}
-	})
-
-	comps, err := prepareControlPlane(cfg, deps)
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	if comps.internalHandler == nil {
-		t.Fatal("internal handler must be wired in Bee mode for feed signing")
-	}
-	if comps.stamperRuntime != nil {
-		t.Fatal("Bee mode must not build a stamper runtime")
-	}
-	if comps.stampGate != nil {
-		t.Fatal("Bee mode must not create a stamper write gate")
-	}
-	if opened != nil && opened.WriteGate != nil {
-		t.Fatal("Bee mode must not install a WriteGate on the store")
-	}
-	ifs, ok := comps.internalHandler.(*controlplane.InternalFeedServer)
-	if !ok {
-		t.Fatalf("internal handler is %T, want *controlplane.InternalFeedServer", comps.internalHandler)
-	}
-	if ifs.Stamps != nil {
-		t.Fatal("Bee mode must not install the local stamps route")
-	}
-
-	req := httptest.NewRequest(http.MethodPost, publish.InternalStampsPath, strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	comps.internalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("stamps route in Bee mode: got %d want 404 (route must not exist)", rec.Code)
-	}
-}
 
 // TestChunkStamperWaitsOnTheStoreWriteGate proves chunk-mode assembly gives the
 // single guarded stamper the SAME gate as the store: a valid stamps request is

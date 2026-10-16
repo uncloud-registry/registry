@@ -139,19 +139,11 @@ func (f *chunkGatewayFixture) postCount() int {
 	return f.posts
 }
 
-// TestChunkBackendSelection pins the env-driven backend selection: exactly one
-// of CHUNKSTORE_GATEWAYS or BEE_API_URL must be set; both is ambiguous and
-// neither keeps the legacy error.
+// TestChunkBackendSelection pins the env-driven backend selection: the chunk
+// gateway backend is the sole production backend, so in `bee` mode
+// CHUNKSTORE_GATEWAYS is REQUIRED, and a malformed gateway list fails closed
+// without naming a URL.
 func TestChunkBackendSelection(t *testing.T) {
-	t.Run("both set is ambiguous", func(t *testing.T) {
-		t.Setenv("CHUNKSTORE_GATEWAYS", "http://gw.example")
-		t.Setenv("BEE_API_URL", "http://bee.example")
-		_, err := buildBeeHandler()
-		if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
-			t.Fatalf("both set: err = %v, want a mutually-exclusive error", err)
-		}
-	})
-
 	for _, tc := range []struct {
 		name string
 		gws  string
@@ -162,7 +154,6 @@ func TestChunkBackendSelection(t *testing.T) {
 		tc := tc
 		t.Run("bad gateways: "+tc.name, func(t *testing.T) {
 			t.Setenv("CHUNKSTORE_GATEWAYS", tc.gws)
-			t.Setenv("BEE_API_URL", "")
 			_, err := buildBeeHandler()
 			if err == nil {
 				t.Fatalf("bad gateways %q must fail", tc.gws)
@@ -173,43 +164,31 @@ func TestChunkBackendSelection(t *testing.T) {
 		})
 	}
 
-	t.Run("whitespace-only gateways do not select chunk mode", func(t *testing.T) {
+	t.Run("whitespace-only gateways is absent", func(t *testing.T) {
 		t.Setenv("CHUNKSTORE_GATEWAYS", "  \t ")
-		t.Setenv("BEE_API_URL", "")
 		_, err := buildBeeHandler()
-		if err == nil || !strings.Contains(err.Error(), "BEE_API_URL is required") {
-			t.Fatalf("blank gateways: err = %v, want the BEE_API_URL-required error", err)
+		if err == nil || !strings.Contains(err.Error(), "CHUNKSTORE_GATEWAYS is required") {
+			t.Fatalf("blank gateways: err = %v, want the CHUNKSTORE_GATEWAYS-required error", err)
 		}
 	})
 
-	t.Run("whitespace-only Bee URL with gateways selects chunk mode", func(t *testing.T) {
-		t.Setenv("CHUNKSTORE_GATEWAYS", "http://gw.example")
-		t.Setenv("BEE_API_URL", "   ")
+	t.Run("missing gateways is required", func(t *testing.T) {
+		t.Setenv("CHUNKSTORE_GATEWAYS", "")
 		_, err := buildBeeHandler()
-		if err != nil && strings.Contains(err.Error(), "mutually exclusive") {
-			t.Fatalf("blank BEE_API_URL must not count as set: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "CHUNKSTORE_GATEWAYS is required") {
+			t.Fatalf("no gateways: err = %v, want the CHUNKSTORE_GATEWAYS-required error", err)
 		}
 	})
 
 	t.Run("chunk backend leaves cleanup off", func(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-		t.Setenv("BEE_API_URL", "")
 		b, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
 		}
 		if b.cleanupEnabled {
 			t.Fatal("chunk mode must not run the staging reaper (no-op unpinner)")
-		}
-	})
-
-	t.Run("neither set keeps the legacy error", func(t *testing.T) {
-		t.Setenv("CHUNKSTORE_GATEWAYS", "")
-		t.Setenv("BEE_API_URL", "")
-		_, err := buildBeeHandler()
-		if err == nil || !strings.Contains(err.Error(), "BEE_API_URL is required") {
-			t.Fatalf("neither set: err = %v, want the BEE_API_URL-required error", err)
 		}
 	})
 }
@@ -230,7 +209,6 @@ func TestChunkBackendReads(t *testing.T) {
 	seedFeed(t, f.mem, signer, owner, topic, docRef)
 
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-	t.Setenv("BEE_API_URL", "")
 	backend, err := newChunkBackend(readOnlyChunkControlPlane())
 	if err != nil {
 		t.Fatalf("newChunkBackend: %v", err)
@@ -297,7 +275,6 @@ func TestChunkBackendWiresChunkWriter(t *testing.T) {
 	gw := newWriteGateway(t)
 	fs := newFakeStamps(t)
 	t.Setenv("CHUNKSTORE_GATEWAYS", gw.srv.URL)
-	t.Setenv("BEE_API_URL", "")
 	backend, err := newChunkBackend(chunkControlPlane{url: fs.srv.URL, secret: []byte(fs.secret)})
 	if err != nil {
 		t.Fatalf("newChunkBackend: %v", err)
@@ -335,7 +312,6 @@ func TestChunkBackendProbe(t *testing.T) {
 	t.Run("ready when a gateway is up", func(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-		t.Setenv("BEE_API_URL", "")
 		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
@@ -350,7 +326,6 @@ func TestChunkBackendProbe(t *testing.T) {
 		url := f.srv.URL
 		f.srv.Close() // nothing listens: a fresh process has never seen a success
 		t.Setenv("CHUNKSTORE_GATEWAYS", url)
-		t.Setenv("BEE_API_URL", "")
 		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)
@@ -364,7 +339,6 @@ func TestChunkBackendProbe(t *testing.T) {
 		f := newChunkGatewayFixture(t)
 		f.status.Store(http.StatusInternalServerError)
 		t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-		t.Setenv("BEE_API_URL", "")
 		backend, err := newChunkBackend(readOnlyChunkControlPlane())
 		if err != nil {
 			t.Fatalf("newChunkBackend: %v", err)

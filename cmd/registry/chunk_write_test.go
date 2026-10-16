@@ -733,14 +733,13 @@ func TestChunkWriteInterruptedPushReferencesNothing(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// (f) Mixed config fails startup before listeners, data-free.
+// (f) Missing control-plane config fails startup before listeners, data-free.
 // ---------------------------------------------------------------------------
 
 func TestChunkWriteRequiresControlPlaneAtStartup(t *testing.T) {
 	f := newWriteGateway(t)
 	t.Setenv("REGISTRY_BACKEND", "bee")
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-	t.Setenv("BEE_API_URL", "")
 	t.Setenv("CONTROLPLANE_URL", "")
 	t.Setenv("CONTROLPLANE_INTERNAL_SECRET_FILE", "")
 	_, err := buildBeeHandler()

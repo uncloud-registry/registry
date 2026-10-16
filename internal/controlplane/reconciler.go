@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/uncloud-registry/registry/internal/swarm"
+	"github.com/uncloud-registry/registry/internal/spec"
 )
 
 // Reconciler drives the transactional provisioning outbox: it claims durable
@@ -227,7 +227,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// still compare exactly.
 	feed := r.feedRefForJob(reg, job.Kind)
 	resolved, err := r.ResolveFeeds.ResolveFeed(ctx, feed)
-	if err != nil || swarm.CanonicalObjectRef(resolved) != swarm.CanonicalObjectRef(job.ObjectRef) {
+	if err != nil || spec.CanonicalObjectRef(resolved) != spec.CanonicalObjectRef(job.ObjectRef) {
 		return r.failRetryable(ctx, job, worker, now, "feed resolution mismatch")
 	}
 

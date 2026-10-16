@@ -17,7 +17,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
 	"github.com/uncloud-registry/registry/internal/stamper"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // ChunkRegistryFeedUpdater implements RegistryFeedUpdater over the chunk
@@ -123,14 +122,14 @@ func (u *ChunkRegistryFeedUpdater) createOnly(ctx context.Context, registry Regi
 	}
 	if found && state == FeedCreateDone {
 		// Refused by the RECORD alone: zero chunk reads, zero chunk writes.
-		return fmt.Errorf("create-only feed update: %w", registryswarm.ErrFeedAlreadyExists)
+		return fmt.Errorf("create-only feed update: %w", docstore.ErrFeedAlreadyExists)
 	}
 	if found {
 		// A pending row from an earlier attempt whose outcome is unknown. The
 		// retry must carry the RECORDED reference: a different one could
 		// overwrite the earlier attempt's index 0 when a gateway hides it.
 		if recorded != ref {
-			return fmt.Errorf("create-only feed update: a create with a different reference is pending: %w", registryswarm.ErrFeedAlreadyExists)
+			return fmt.Errorf("create-only feed update: a create with a different reference is pending: %w", docstore.ErrFeedAlreadyExists)
 		}
 		upd, rerr := reader.Latest(ctx, owner, topicBytes)
 		switch {
@@ -140,7 +139,7 @@ func (u *ChunkRegistryFeedUpdater) createOnly(ctx context.Context, registry Regi
 			}
 			// The feed holds something else. The record stays pending (it is
 			// NOT promoted: done means index 0 holds the recorded reference).
-			return fmt.Errorf("create-only feed update: feed holds a different update: %w", registryswarm.ErrFeedAlreadyExists)
+			return fmt.Errorf("create-only feed update: feed holds a different update: %w", docstore.ErrFeedAlreadyExists)
 		case errors.Is(rerr, resolve.ErrFeedNotFound):
 			// Absence is NOT authenticated: a gateway may be hiding the
 			// earlier attempt. Re-putting the SAME recorded reference is the
@@ -168,7 +167,7 @@ func (u *ChunkRegistryFeedUpdater) createOnly(ctx context.Context, registry Regi
 		if rerr == nil && upd.Index == 0 && upd.Ref.String() == ref {
 			return u.completeCreate(ctx, registry, topicHex)
 		}
-		return fmt.Errorf("create-only feed update: %w", registryswarm.ErrFeedAlreadyExists)
+		return fmt.Errorf("create-only feed update: %w", docstore.ErrFeedAlreadyExists)
 	}
 	// docstore.ErrOutcomeUnknown and every other failure leave the pending
 	// record for the caller to reconcile; never retried here.

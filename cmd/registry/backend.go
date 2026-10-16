@@ -12,8 +12,8 @@ import (
 )
 
 // objectStore is the combined immutable-storage contract the registry handler
-// needs from a storage backend. It is satisfied by the legacy Bee object store
-// and by the chunk-store docstore.Files (plus a no-op Unpinner).
+// needs from a storage backend. It is satisfied by the chunk-store
+// docstore.Files (plus a no-op Unpinner).
 type objectStore interface {
 	registry.ObjectStore
 	registry.BoundedBytesReader
@@ -23,9 +23,9 @@ type objectStore interface {
 }
 
 // storageBackend bundles the read/write adapters the registry handler is built
-// from, independent of the underlying storage (the Bee node HTTP API or chunk
-// gateways). It carries only the pieces the handler needs; the control-plane
-// wiring (feed commits) stays in buildBeeHandler and is backend-independent.
+// from, independent of the underlying storage (the chunk gateways). It carries
+// only the pieces the handler needs; the control-plane wiring (feed commits)
+// stays in buildBeeHandler and is backend-independent.
 type storageBackend struct {
 	docs    resolve.Reader
 	objects objectStore

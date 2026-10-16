@@ -25,7 +25,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/observability"
 	"github.com/uncloud-registry/registry/internal/server"
 	"github.com/uncloud-registry/registry/internal/stamper"
-	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
 func main() {
@@ -474,37 +473,12 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		}
 	}
 
-	// The Bee object store is shared by the reconciler/publisher (immutable
-	// document writes) and the internal feed signer (the bounded /bytes
-	// artifact reader); it exists only in Bee mode and is nil otherwise. All
-	// Bee adapters share ONE bounded HTTP client built once for this process
-	// (Task 22): never the bare http.DefaultClient, so a stalled Bee node can
-	// never block reconciliation, signing, or publication indefinitely.
-	var objectStore *swarm.BeeObjectStore
-	if cfg.BeeAPIURL != nil {
-		beeHTTPClient := buildDependencyHTTPClient()
-		objectStore = swarm.NewBeeObjectStore(cfg.BeeAPIURL.String(), beeHTTPClient)
-		service.Publisher = &controlplane.Publisher{
-			Documents: objectStore,
-			Feeds: controlplane.BeeRegistryFeedUpdater{
-				BaseURL:    cfg.BeeAPIURL.String(),
-				HTTPClient: beeHTTPClient,
-				Keys:       service,
-			},
-			// Feed read-back resolution: the reconciler proves a policy feed
-			// points at the uploaded object by resolving it back to its ref.
-			// The constructor normalizes the base URL and guarantees a non-nil
-			// HTTP client plus the per-request context timeout, so a direct
-			// zero-value struct (with no base URL) is never used in production.
-			FeedsReader: swarm.NewBeeFeedResolver(cfg.BeeAPIURL.String(), beeHTTPClient),
-		}
-	}
-
-	// Chunk-network backend selection: config validation makes CHUNKSTORE_GATEWAYS
-	// and CONTROLPLANE_BEE_API_URL mutually exclusive, so at most one of the two
-	// publisher branches runs. The chunk branch builds the ONE shared
+	// The chunk-network backend is the sole production backend: when
+	// CHUNKSTORE_GATEWAYS is configured, wireChunkBackend builds the ONE shared
 	// stamper.Service + WriteGate for this database, the feed updater, the
-	// Publisher and the FeedSigner, all before any reconciler or listener starts.
+	// Publisher and the FeedSigner, all before any reconciler or listener
+	// starts. With no gateway configured the control plane still serves auth and
+	// persistence but publishes no policy feeds.
 	var chunk *chunkComponents
 	if cfg.ChunkGateways != "" {
 		c, err := wireChunkBackend(cfg, store, service)
@@ -568,52 +542,27 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 
 	// The internal feed signer signs repository-state feed commits for the
 	// registry data plane and is served on its own dedicated listener. It is
-	// wired when either feed-signing backend (Bee or the chunk network) is
-	// configured, and it depends on that backend's feed updater/resolver plus
-	// the pre-validated internal secret. Both CONTROLPLANE_INTERNAL_ADDR and the
-	// secret file must be present, or startup fails closed before any listener
-	// binds.
-	if cfg.BeeAPIURL != nil || chunk != nil {
+	// wired exactly when the chunk-network backend is configured, and it
+	// depends on that backend's feed updater/resolver plus the pre-validated
+	// internal secret. Both CONTROLPLANE_INTERNAL_ADDR and the secret file must
+	// be present, or startup fails closed before any listener binds.
+	if chunk != nil {
 		// Config validation has already required the internal addr + secret
 		// pair when feed signing is enabled, so this is a defensive guard only.
 		if cfg.InternalAddr == "" || len(internalSecret) == 0 {
-			if cfg.BeeAPIURL != nil {
-				return nil, errors.New("control-plane Bee feed signing requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE")
-			}
 			return nil, errors.New("control-plane chunk-network feed signing requires CONTROLPLANE_INTERNAL_ADDR and CONTROLPLANE_INTERNAL_SECRET_FILE")
 		}
-		var signer *controlplane.FeedSigner
-		if chunk != nil {
-			signer = chunk.signer
-		} else {
-			beeHTTPClient := buildDependencyHTTPClient()
-			signer = &controlplane.FeedSigner{
-				Store:        store,
-				Feeds:        controlplane.BeeRegistryFeedUpdater{BaseURL: cfg.BeeAPIURL.String(), HTTPClient: beeHTTPClient, Keys: service},
-				ResolveFeeds: swarm.NewBeeFeedResolver(cfg.BeeAPIURL.String(), beeHTTPClient),
-				Docs:         swarm.NewBeeDocumentStore(cfg.BeeAPIURL.String(), beeHTTPClient),
-				// The bounded /bytes reader for the artifact-proven blob
-				// transition: the signer INDEPENDENTLY re-reads the operated
-				// manifest body (bounded, data-free) through the SAME object
-				// store the reconciler/publisher write with. It is always wired
-				// in Bee mode; Commit fails closed when absent.
-				Bytes: objectStore,
-			}
-		}
+		signer := chunk.signer
 		internal, err := controlplane.NewInternalFeedServer(signer, &controlplane.PublicationBinder{Store: store}, internalSecret, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		// The internal stamps route is installed ONLY when the guarded chunk
-		// stamper exists. The legacy Bee backend signs feeds itself and does
-		// not use the local HTTP stamp service, so it must not create an
-		// unguarded Service (no MaxTail, no Snapshotter/Heads). There is
-		// exactly ONE stamper.Service per database, and it is the chunk one.
-		if chunk != nil {
-			internal.Stamps = chunk.stamps
-			comps.stampGate = chunk.gate
-		}
+		// The internal stamps route is installed with the guarded chunk
+		// stamper: there is exactly ONE stamper.Service per database, and it is
+		// the chunk one.
+		internal.Stamps = chunk.stamps
+		comps.stampGate = chunk.gate
 
 		for i := range internalSecret {
 			internalSecret[i] = 0

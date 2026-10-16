@@ -60,14 +60,13 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	key := newConfigTestKey(t)
 	t.Setenv("REGISTRY_BACKEND", "bee")
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
-	t.Setenv("BEE_API_URL", "")
-	t.Setenv("REGISTRY_OWNER_MAP", beeWiringHost+"="+ownerStr)
-	t.Setenv("REGISTRY_ID_MAP", beeWiringHost+"=7")
+	t.Setenv("REGISTRY_OWNER_MAP", wiringHost+"="+ownerStr)
+	t.Setenv("REGISTRY_ID_MAP", wiringHost+"=7")
 	t.Setenv("CONTROLPLANE_URL", "http://127.0.0.1:1")
 	t.Setenv("CONTROLPLANE_INTERNAL_SECRET_FILE", writeSecretFile(t))
 	t.Setenv("REGISTRY_TOKEN_PUBLIC_KEYS_FILE", writeConfigJWKS(t, key))
 	t.Setenv("REGISTRY_TOKEN_ISSUER", configIssuer)
-	t.Setenv("REGISTRY_TOKEN_AUDIENCE", beeWiringHost)
+	t.Setenv("REGISTRY_TOKEN_AUDIENCE", wiringHost)
 	setupRegistryStagingEnv(t)
 
 	h, err := buildBeeHandler()
@@ -94,7 +93,7 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	}
 	raw, err := issuer.Issue(ctx, auth.RegistryTokenRequest{
 		Subject:    "user:alice",
-		Service:    beeWiringHost,
+		Service:    wiringHost,
 		Repository: "backend/api",
 		Actions:    []auth.Action{auth.ActionPull},
 		TTL:        time.Hour,
@@ -109,7 +108,7 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create request: %v", err)
 	}
-	req.Host = beeWiringHost
+	req.Host = wiringHost
 	req.Header.Set("Authorization", "Bearer "+raw)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -131,7 +130,7 @@ func TestChunkHandlerPullsManifest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create blob request: %v", err)
 		}
-		req.Host = beeWiringHost
+		req.Host = wiringHost
 		req.Header.Set("Authorization", "Bearer "+raw)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {

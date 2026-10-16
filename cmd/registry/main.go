@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -155,62 +154,42 @@ func buildStagingService(rc config.RegistryConfig) (staging.RegistryStore, obser
 }
 
 func buildBeeHandler() (http.Handler, error) {
-	beeURL := strings.TrimSpace(os.Getenv("BEE_API_URL"))
-	chunkBackend := chunkBackendConfigured()
-	if beeURL == "" && !chunkBackend {
-		return nil, fmt.Errorf("BEE_API_URL is required when REGISTRY_BACKEND=bee")
-	}
-	if beeURL != "" && chunkBackend {
-		// Ambiguous storage configuration: fail closed rather than pick one.
-		return nil, fmt.Errorf("CHUNKSTORE_GATEWAYS and BEE_API_URL are mutually exclusive; configure exactly one storage backend")
-	}
-	if beeURL != "" {
-		// Fail closed BEFORE any listener/client: the Bee base URL must be an
-		// absolute http(s) ORIGIN (no userinfo/path/query/fragment).
-		if err := validateBeeBaseURL(beeURL); err != nil {
-			return nil, fmt.Errorf("BEE_API_URL: %w", err)
-		}
+	// REGISTRY_BACKEND=bee selects the chunk-gateway backend, which requires at
+	// least one configured gateway. Fail closed BEFORE any listener/client when
+	// CHUNKSTORE_GATEWAYS is absent (including whitespace-only).
+	if !chunkBackendConfigured() {
+		return nil, fmt.Errorf("CHUNKSTORE_GATEWAYS is required when REGISTRY_BACKEND=bee")
 	}
 	// Task 23 telemetry is process-global: one instrumentation instance and
 	// one JSON request logger, wired to the handler and the cleanup loop.
 	metrics, logger := buildTelemetry()
 	// Task 22: ONE bounded dependency client is constructed for this process
-	// and injected into every Bee/ENS adapter — never the bare
+	// and injected into every control-plane/registry adapter — never the bare
 	// http.DefaultClient (its zero timeouts would let a stalled dependency
 	// block a request forever).
 	depClient := buildDependencyHTTPClient()
 	// Repository-state commits go exclusively through the control plane's
 	// internal feed signer. The registry process NEVER holds or accepts the
-	// feed-owner signing key: BEE_FEED_SIGNER_PRIVATE_KEY is not read in Bee
-	// mode, and there is no local signer. Fail closed if the control-plane URL
-	// or the shared internal credential is not configured, and require an
-	// unambiguous control-plane RegistryID for every resolved host.
+	// feed-owner signing key: no feed-owner private key is read here, and there
+	// is no local signer. Fail closed if the control-plane URL or the shared
+	// internal credential is not configured, and require an unambiguous
+	// control-plane RegistryID for every resolved host.
 	//
-	// Chunk mode loads the connection BEFORE the storage backend because the
-	// write path reuses the SAME origin, credential and bounded client the
-	// feed committer/binder use. Bee mode loads it at its original point
-	// (after the authenticator), so its side-effect order is unchanged.
+	// The connection is loaded BEFORE the storage backend because the write path
+	// reuses the SAME origin, credential and bounded client the feed
+	// committer/binder use.
 	var (
 		cpURL          string
 		internalSecret []byte
 		cpHTTPClient   *http.Client
 		cpErr          error
 	)
-	if chunkBackend {
-		cpURL, internalSecret, cpHTTPClient, cpErr = loadControlPlaneClientConfig()
-	}
-	// Storage backend selection: the chunk-gateway backend when
-	// CHUNKSTORE_GATEWAYS is set, otherwise the legacy Bee node HTTP adapters
-	// (see newBeeBackend / newChunkBackend for the read layering each wires).
-	var backend storageBackend
-	if chunkBackend {
-		b, err := newChunkBackend(chunkControlPlane{url: cpURL, secret: internalSecret, client: cpHTTPClient})
-		if err != nil {
-			return nil, err
-		}
-		backend = b
-	} else {
-		backend = newBeeBackend(beeURL, depClient)
+	cpURL, internalSecret, cpHTTPClient, cpErr = loadControlPlaneClientConfig()
+	// Storage backend: the chunk-gateway backend (see newChunkBackend for the
+	// read layering it wires).
+	backend, err := newChunkBackend(chunkControlPlane{url: cpURL, secret: internalSecret, client: cpHTTPClient})
+	if err != nil {
+		return nil, err
 	}
 	docs := backend.docs
 	objects := backend.objects
@@ -220,11 +199,8 @@ func buildBeeHandler() (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Control-plane configuration errors surface HERE, exactly where the Bee
-	// wiring always reported them (after the backend and the authenticator).
-	if !chunkBackend {
-		cpURL, internalSecret, cpHTTPClient, cpErr = loadControlPlaneClientConfig()
-	}
+	// Control-plane configuration errors surface HERE, after the backend and
+	// the authenticator, preserving the original wiring's side-effect order.
 	if cpErr != nil {
 		return nil, cpErr
 	}
@@ -375,25 +351,26 @@ func buildBeeHandler() (http.Handler, error) {
 // ---------------------------------------------------------------------------
 
 // registryIdentities extracts the static host -> RegistryIdentity map as a
-// slice. Bee-mode requires exactly such a static map (see requireRegistryIDs);
-// anything else cannot scope a repo to a feed owner and fails closed.
+// slice. The staging cleanup requires exactly such a static map (see
+// requireRegistryIDs); anything else cannot scope a repo to a feed owner and
+// fails closed.
 func registryIdentities(r resolve.RegistryIdentityResolver) ([]resolve.RegistryIdentity, error) {
 	static, ok := r.(resolve.StaticRegistryIdentityResolver)
 	if !ok {
-		return nil, errors.New("Bee-mode staging cleanup requires a static registry identity map")
+		return nil, errors.New("staging cleanup requires a static registry identity map")
 	}
 	ids := make([]resolve.RegistryIdentity, 0, len(static.Hosts))
 	for _, id := range static.Hosts {
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return nil, errors.New("Bee-mode staging cleanup requires at least one mapped registry identity")
+		return nil, errors.New("staging cleanup requires at least one mapped registry identity")
 	}
 	return ids, nil
 }
 
 // buildCleanup constructs the staging Cleanup over the durable service held by
-// stageStore, unpinning through the Bee object store and gating eligibility on
+// stageStore, unpinning through the chunk object store and gating eligibility on
 // the committed repository state so a published blob is never unpinned.
 func buildCleanup(stageStore staging.RegistryStore, unpin staging.Unpinner, resolver resolve.RegistryResolver) (*staging.Cleanup, error) {
 	identities, err := registryIdentities(resolver.Registries)
@@ -581,35 +558,11 @@ func (s *cancelOnCloseStore) Close() error {
 	return nil
 }
 
-// validateBeeBaseURL rejects anything but an absolute http/https ORIGIN with
-// no userinfo, query, fragment, or non-root path — enforced BEFORE the
-// registry listener or any Bee client is built (task-13 config fail-closed).
-// The error is data-free (never echoes the offending URL).
-func validateBeeBaseURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New("BEE_API_URL is not a valid URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return errors.New("BEE_API_URL must be an absolute http or https URL")
-	}
-	if u.Host == "" {
-		return errors.New("BEE_API_URL must include a host")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("BEE_API_URL must be an origin with no userinfo, query, or fragment")
-	}
-	if p := u.EscapedPath(); p != "" && p != "/" {
-		return errors.New("BEE_API_URL must be an origin with no path")
-	}
-	return nil
-}
-
 // loadControlPlaneClientConfig loads the shared control-plane connection used
 // by the feed committer/binder, the dynamic registry-identity resolver and the
 // chunk-mode HTTP stamp client, so none of them can drift onto different
 // origins or credentials. It fails closed on a missing URL or credential file,
-// exactly as the Bee-mode wiring always has; the CALLER decides when to
+// exactly as the original wiring always has; the CALLER decides when to
 // surface the error so the storage backend still validates its own config
 // first. Errors never include the URL or secret.
 func loadControlPlaneClientConfig() (string, []byte, *http.Client, error) {
@@ -736,12 +689,11 @@ func parseSystemRootsEnv() (bool, error) {
 }
 
 // requireRegistryIDs fails closed unless every host the registry resolver can
-// serve resolves to an unambiguous positive control-plane RegistryID. Bee-mode
+// serve resolves to an unambiguous positive control-plane RegistryID. Chunk
 // feed commits are routed by RegistryID; silently assigning or defaulting an ID
 // would route a commit to the wrong registry. Multi-host static mappings remain
 // supported (each host carries its own ID); ENS resolution (which yields only a
-// feed-owner, never a control-plane RegistryID) is therefore rejected in Bee
-// mode.
+// feed-owner, never a control-plane RegistryID) is therefore rejected in chunk backend mode.
 func requireRegistryIDs(resolver resolve.RegistryIdentityResolver) error {
 	switch resolver.(type) {
 	case publish.ControlPlaneRegistryIdentityResolver:
@@ -754,15 +706,15 @@ func requireRegistryIDs(resolver resolve.RegistryIdentityResolver) error {
 		static := resolver.(resolve.StaticRegistryIdentityResolver)
 		for host, identity := range static.Hosts {
 			if identity.RegistryID <= 0 {
-				return fmt.Errorf("Bee-mode repository feed commands require a positive registryID for host %q; configure REGISTRY_ID_MAP", host)
+				return fmt.Errorf("chunk-backend repository feed commands require a positive registryID for host %q; configure REGISTRY_ID_MAP", host)
 			}
 		}
 		if len(static.Hosts) == 0 {
-			return fmt.Errorf("Bee-mode repository feed commits require at least one host mapped to a registryID (REGISTRY_ID_MAP)")
+			return fmt.Errorf("chunk-backend repository feed commits require at least one host mapped to a registryID (REGISTRY_ID_MAP)")
 		}
 		return nil
 	default:
-		return fmt.Errorf("Bee-mode repository feed commits require an explicit host→registryID map (REGISTRY_ID_MAP); resolution mode must be static or controlplane")
+		return fmt.Errorf("chunk-backend repository feed commits require an explicit host→registryID map (REGISTRY_ID_MAP); resolution mode must be static or controlplane")
 	}
 }
 
@@ -1032,7 +984,7 @@ func staticRegistryIdentityResolverFromEnv() resolve.RegistryIdentityResolver {
 // parseRegistryIDs parses a CSV "host=id" map naming each host's unambiguous
 // control-plane RegistryID. Every value must be canonical positive decimal text
 // so a malformed or non-positive value cannot silently become a zero/assigned
-// ID; the caller (Bee mode) then fails closed unless every served host has one.
+// ID; the caller (chunk backend) then fails closed unless every served host has one.
 func parseRegistryIDs(raw string) map[string]int64 {
 	ids := map[string]int64{}
 	for _, item := range strings.Split(raw, ",") {

@@ -17,17 +17,10 @@ import (
 	"github.com/uncloud-registry/registry/internal/resolve"
 )
 
-// NOTE(task 3.11): internal/swarm currently defines its own FeedUpdate and
-// ErrFeedAlreadyExists. docstore must not import internal/swarm (the dependency
-// direction is one-way), so the writer keeps its own names here with matching
-// semantics. When internal/swarm is deleted (Task 3.11) it should alias these
-// definitions instead of duplicating them.
-
 // FeedUpdate is the explicit, complete description of ONE sequence-feed update:
 // the canonical feed identifier, the 64-hex immutable content reference, and
-// the creation intent. It mirrors internal/swarm.FeedUpdate's create-only
-// semantics; the writer must not import internal/swarm, so the names are
-// defined here for Task 3.11 to alias.
+// the creation intent. The control plane's ChunkRegistryFeedUpdater consumes
+// exactly this type.
 type FeedUpdate struct {
 	// Feed is the canonical "feed://<40 lowercase hex owner>/<64 lowercase hex
 	// topic>" wire form. Anything else is rejected before any read or write.

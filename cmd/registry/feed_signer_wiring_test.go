@@ -35,7 +35,7 @@ func beeAuthEnv(t *testing.T) {
 // internal credential are mandatory. It fails closed before building a handler.
 func TestBeeRegistryCannotSignLocally(t *testing.T) {
 	t.Setenv("REGISTRY_BACKEND", "bee")
-	t.Setenv("BEE_API_URL", "http://bee.test")
+	t.Setenv("CHUNKSTORE_GATEWAYS", "http://127.0.0.1:1")
 	t.Setenv("REGISTRY_OWNER_MAP", "registry.test=0xabcdefabcdefabcdefabcdefabcdefabcdefabcdef")
 	t.Setenv("REGISTRY_ID_MAP", "registry.test=7")
 	beeAuthEnv(t)
@@ -82,7 +82,7 @@ func TestBeeRegistryCannotSignLocally(t *testing.T) {
 // registry listener) is ever built — same policy as the request-time committer.
 func TestBeeHandlerRejectsNonLoopbackHTTPControlPlane(t *testing.T) {
 	t.Setenv("REGISTRY_BACKEND", "bee")
-	t.Setenv("BEE_API_URL", "http://bee.test")
+	t.Setenv("CHUNKSTORE_GATEWAYS", "http://127.0.0.1:1")
 	t.Setenv("REGISTRY_OWNER_MAP", "registry.test=0xabcdefabcdefabcdefabcdefabcdefabcdefabcdef")
 	t.Setenv("REGISTRY_ID_MAP", "registry.test=7")
 	t.Setenv("CONTROLPLANE_INTERNAL_SECRET_FILE", writeSecretFile(t))
@@ -146,7 +146,7 @@ func TestRequireRegistryIDsFailClosed(t *testing.T) {
 func TestOperationPreflightWiring(t *testing.T) {
 	// Bee mode: the handler carries a control-plane binder.
 	t.Setenv("REGISTRY_BACKEND", "bee")
-	t.Setenv("BEE_API_URL", "http://bee.test")
+	t.Setenv("CHUNKSTORE_GATEWAYS", "http://127.0.0.1:1")
 	t.Setenv("REGISTRY_OWNER_MAP", "registry.test=0xabcdefabcdefabcdefabcdefabcdefabcdefabcdef")
 	t.Setenv("REGISTRY_ID_MAP", "registry.test=7")
 	t.Setenv("CONTROLPLANE_URL", "http://127.0.0.1:8080")

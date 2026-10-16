@@ -36,7 +36,8 @@ type Service struct {
 	FeedKeys *FeedKeyCipher
 	// BatchOwnerCheck, when non-nil, is the optional postage-batch ownership
 	// hook. Chunk mode sets it to StampBatchOwnerCheck so a registry can only
-	// set or create with a batch it owns. It is nil on the legacy Bee path.
+	// set or create with a batch it owns. It is nil when no chunk backend is
+	// configured.
 	BatchOwnerCheck func(ctx context.Context, registryID int64, batchID string) error
 }
 

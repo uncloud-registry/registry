@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/publish"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
-	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // Stable, data-free sentinels for the constrained internal feed signer. They
@@ -75,40 +75,40 @@ type RepoIndexRegistrar interface {
 // (which holds no feed key) submits a bounded request; the control plane (the
 // only holder of the feed-owner key) validates it tightly and signs the
 // repository feed update. The signer itself never touches raw key bytes — the
-// configured RegistryFeedUpdater (BeeRegistryFeedUpdater) obtains the key via
+// configured RegistryFeedUpdater (ChunkRegistryFeedUpdater) obtains the key via
 // FeedKeyDecryptor solely for the immediate signing call and wipes it.
 type FeedSigner struct {
 	// Store resolves the registry by ID and persists the durable idempotency
 	// operations (reserve/claim/complete).
 	Store *Store
 	// Feeds writes the repository-state feed update using the registry's
-	// feed-owner key. In Bee mode this is a BeeRegistryFeedUpdater backed by a
-	// FeedKeyDecryptor; it is invoked only after every owner/topic/generation/
+	// feed-owner key. It is a ChunkRegistryFeedUpdater (a FeedKeyDecryptor
+	// consumer); it is invoked only after every owner/topic/generation/
 	// batch validation passes AND this request won the durable (registry, topic)
 	// claim — so exactly one request per repository feed ever performs the
 	// network/key work at a time.
 	Feeds RegistryFeedUpdater
 	// ResolveFeeds independently resolves feeds (the repo-state feed and the
-	// deterministic stamp-policy feed) to their current refs. In Bee mode a
-	// swarm.BeeFeedResolver.
+	// deterministic stamp-policy feed) to their current refs. It is a
+	// docstore.FeedReader over the chunk gateways.
 	ResolveFeeds resolve.FeedResolver
 	// Docs reads the immutable objects referenced by feeds and by the request
 	// (the target repo-state document and the current stamp-policy document).
 	Docs resolve.Reader
 	// Bytes reads the immutable ARTIFACT-CONTENT objects the operated manifest
-	// descriptor points at — GET /bytes/<ref> on the same Bee node, kept
-	// SEPARATE from Docs (the /bzz document path) so the signer can
-	// INDEPENDENTLY prove the operated manifest BODY before any feed update.
-	// Reads are strictly BOUNDED by publish.MaxArtifactBodyBytes with overflow
-	// detection, the response body is always closed, and errors are data-free.
-	// In Bee mode a swarm.BeeObjectStore; Commit fails closed when absent
+	// descriptor points at — the chunk-network /bytes object path, kept
+	// SEPARATE from Docs (the document path) so the signer can INDEPENDENTLY
+	// prove the operated manifest BODY before any feed update. Reads are
+	// strictly BOUNDED by publish.MaxArtifactBodyBytes with overflow detection,
+	// the response body is always closed, and errors are data-free.
+	// It is the resolve.BoundedReader contract; Commit fails closed when absent
 	// (startup wiring must always provide it).
-	Bytes swarm.BoundedBytesReader
+	Bytes resolve.BoundedReader
 	// RepoIndex registers a repository in its registry's v1:repos index on the
 	// generation-zero create path, immediately before the first state-feed
-	// write. Nil disables registration (Bee mode) and leaves behaviour
-	// byte-for-byte unchanged. Registration is idempotent, so a retry after a
-	// crash between the index write and the state write is safe.
+	// write. Nil disables registration and leaves behaviour byte-for-byte
+	// unchanged. Registration is idempotent, so a retry after a crash between
+	// the index write and the state write is safe.
 	RepoIndex RepoIndexRegistrar
 }
 
@@ -965,7 +965,7 @@ func (s *FeedSigner) signCommitLegacy(ctx context.Context, req publish.FeedCommi
 		return result, false, false, rerr
 	}
 	if err := s.Feeds.UpdateRegistryFeed(ctx, reg, req.Topic, req.Reference, req.BatchID, create); err != nil {
-		if errors.Is(err, swarm.ErrFeedAlreadyExists) {
+		if errors.Is(err, docstore.ErrFeedAlreadyExists) {
 			// A create-only update observed an EXISTING feed: a racing creator
 			// won the creation race. This is a DEFINITE no-write by OUR
 			// operation — the feed at the topic is not ours, so it is a
@@ -1205,7 +1205,7 @@ func (s *FeedSigner) finishBoundCommit(ctx context.Context, req publish.FeedComm
 		return result, false, false, rerr
 	}
 	if err := s.Feeds.UpdateRegistryFeed(ctx, prep.reg, req.Topic, req.Reference, req.BatchID, create); err != nil {
-		if errors.Is(err, swarm.ErrFeedAlreadyExists) {
+		if errors.Is(err, docstore.ErrFeedAlreadyExists) {
 			// A create-only update observed an EXISTING feed: a racing creator
 			// won the creation race. This is a DEFINITE no-write by OUR
 			// operation — the feed at the topic is not ours, so it is a
@@ -1334,7 +1334,7 @@ func (s *FeedSigner) resolveCurrentFeed(ctx context.Context, req publish.FeedCom
 		}
 		return false, false, nil, fmt.Errorf("%w: current repo feed: %v", errFeedSignerBackend, err)
 	}
-	if swarm.CanonicalObjectRef(currentRef) == swarm.CanonicalObjectRef(req.Reference) {
+	if spec.CanonicalObjectRef(currentRef) == spec.CanonicalObjectRef(req.Reference) {
 		curData, err := s.Docs.Read(ctx, currentRef)
 		if err != nil {
 			return false, false, nil, fmt.Errorf("%w: current repo document: %v", errFeedSignerBackend, err)
@@ -1424,7 +1424,7 @@ func (s *FeedSigner) reconcileStampPolicy(ctx context.Context, reg Registry, obs
 	if err != nil {
 		return fmt.Errorf("%w: stamp policy feed: %v", errFeedSignerBackend, err)
 	}
-	if swarm.CanonicalObjectRef(ref) != swarm.CanonicalObjectRef(observedRef) {
+	if spec.CanonicalObjectRef(ref) != spec.CanonicalObjectRef(observedRef) {
 		return errFeedSignerStampPolicyStale
 	}
 	return nil

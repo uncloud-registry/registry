@@ -17,7 +17,6 @@ import (
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/stamper"
-	registryswarm "github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // randHexN returns n random bytes as lowercase hex.
@@ -236,7 +235,7 @@ func TestChunkFeedUpdaterCreateTwiceSecondAlreadyExistsZeroPuts(t *testing.T) {
 	_, putsAfterFirst := chunks.counts()
 
 	err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, true)
-	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("second create: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	_, putsAfterSecond := chunks.counts()
@@ -261,7 +260,7 @@ func TestChunkFeedUpdaterCreateRefusedByRecordWhenGatewayHidesHead(t *testing.T)
 	hidden := newHidingStore(true)
 	upd2 := w.updater(hidden, &docstore.FeedReader{Store: hidden})
 	err := upd2.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, true)
-	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("create with hidden head: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	gets, puts := hidden.counts()
@@ -337,7 +336,7 @@ func TestChunkFeedUpdaterAmbiguousFailureDifferentRefConflictsNoOverwrite(t *tes
 	read.setHide(false)
 	ref1 := randHexN(t, 32)
 	err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, ref1, w.batch, true)
-	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("different-ref retry: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	if got := putter.putCount(); got != 1 {
@@ -378,7 +377,7 @@ func TestChunkFeedUpdaterConcurrentCreatesExactlyOneWinner(t *testing.T) {
 		switch {
 		case err == nil:
 			wins++
-		case errors.Is(err, registryswarm.ErrFeedAlreadyExists):
+		case errors.Is(err, docstore.ErrFeedAlreadyExists):
 			already++
 		default:
 			t.Fatalf("unexpected error: %v", err)
@@ -442,7 +441,7 @@ func TestChunkFeedUpdaterPendingRetryDifferentRefRefusedEvenWhenHeadHidden(t *te
 	}
 	refB := randHexN(t, 32)
 	err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refB, w.batch, true)
-	if !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("different ref while A is hidden: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	if got := putter.putCount(); got != 1 {
@@ -480,7 +479,7 @@ func TestChunkFeedUpdaterForeignHeadNeverMarksDone(t *testing.T) {
 	if _, err := w.store.DB.ExecContext(ctx, `update feed_created set state='pending' where registry_id=? and topic=?`, w.registry.ID, w.topic); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, true); !errors.Is(err, registryswarm.ErrFeedAlreadyExists) {
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, true); !errors.Is(err, docstore.ErrFeedAlreadyExists) {
 		t.Fatalf("retry over an advanced feed: err = %v, want ErrFeedAlreadyExists", err)
 	}
 	state, _, _, _ := w.store.FeedCreated(ctx, w.registry.ID, w.topic)

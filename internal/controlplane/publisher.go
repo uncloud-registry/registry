@@ -5,22 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"sync"
 
+	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
-	"github.com/uncloud-registry/registry/internal/swarm"
 )
 
 // RegistryFeedUpdater writes a registry policy/repo feed update. batchID is
-// the exact Bee postage batch to stamp the update with; it is carried
-// unchanged into the swarm updater so the signer never substitutes the content
+// the exact postage batch to stamp the update with; it is carried unchanged
+// into the chunk-network updater so the signer never substitutes the content
 // reference as the postage batch.
 //
-// createOnly is the EXPLICIT creation intent (Task 13): true means the update
+// createOnly is the EXPLICIT creation intent: true means the update
 // is the feed's FIRST write only — an already-existing feed must surface as
-// swarm.ErrFeedAlreadyExists (through errors.Is) with ZERO write side
+// docstore.ErrFeedAlreadyExists (through errors.Is) with ZERO write side
 // effects; a lost creation race at the immutable SOC layer maps to the same
 // sentinel, never to an overwrite or a success. false keeps the strict
 // next-index advance contract. Implementations MUST never leak URLs/bodies
@@ -85,15 +84,15 @@ func (m *MemoryRegistryFeedStore) UpdateRegistryFeed(_ context.Context, _ Regist
 	if m.Batches == nil {
 		m.Batches = map[string]string{}
 	}
-	// Create-only models the swarm contract: an existing feed is the stable
+	// Create-only models the docstore contract: an existing feed is the stable
 	// ErrFeedAlreadyExists BEFORE any write; a lost race (absent at lookup,
 	// present at write) is the same sentinel — never an overwrite.
 	if createOnly {
 		if _, exists := m.Feeds[feed]; exists {
-			return fmt.Errorf("create-only feed update: %w", swarm.ErrFeedAlreadyExists)
+			return fmt.Errorf("create-only feed update: %w", docstore.ErrFeedAlreadyExists)
 		}
 		if _, exists := m.Batches[feed]; exists {
-			return fmt.Errorf("create-only feed update: %w", swarm.ErrFeedAlreadyExists)
+			return fmt.Errorf("create-only feed update: %w", docstore.ErrFeedAlreadyExists)
 		}
 	}
 	m.Feeds[feed] = ref
@@ -256,40 +255,4 @@ func (m *MemoryRegistryFeedUpdater) UpdateRegistryFeed(_ context.Context, _ Regi
 // (Task 9/10) builds on the same contract.
 type FeedKeyDecryptor interface {
 	WithDecryptedFeedKey(ctx context.Context, registryID int64, fn func([]byte) error) error
-}
-
-// BeeRegistryFeedUpdater signs sequence-feed updates with the registry's
-// feed-owner key. The key is obtained ONLY through a FeedKeyDecryptor — never
-// from storage directly and never by stringifying decrypted bytes; without
-// one configured, updates fail closed rather than handing stored ciphertext
-// to the signer. The signer is constructed from the raw key bytes inside the
-// callback, so the plaintext is wiped as soon as the signing call returns.
-type BeeRegistryFeedUpdater struct {
-	BaseURL    string
-	HTTPClient *http.Client
-	Keys       FeedKeyDecryptor
-}
-
-func (b BeeRegistryFeedUpdater) UpdateRegistryFeed(ctx context.Context, registry Registry, feed string, ref string, batchID string, createOnly bool) error {
-	if b.Keys == nil {
-		return errors.New("registry feed key decryptor is not configured; refusing to sign feed updates with stored ciphertext")
-	}
-	return b.Keys.WithDecryptedFeedKey(ctx, registry.ID, func(key []byte) error {
-		updater, err := swarm.NewBeeSequenceFeedUpdaterBytes(b.BaseURL, b.HTTPClient, key)
-		if err != nil {
-			return err
-		}
-		// The explicit postage batch flows through unchanged; the updater
-		// validates feed/owner/reference/batch strictly BEFORE any network
-		// call and never substitutes the content reference as the batch.
-		// createOnly carries the creation intent (ErrFeedAlreadyExists
-		// semantics) through the raw sentinel — the error carries no URL or
-		// body content.
-		return updater.Update(ctx, swarm.FeedUpdate{
-			Feed:       feed,
-			Reference:  ref,
-			BatchID:    batchID,
-			CreateOnly: createOnly,
-		})
-	})
 }
