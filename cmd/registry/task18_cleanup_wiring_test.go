@@ -11,10 +11,13 @@ import (
 	"time"
 
 	"github.com/uncloud-registry/registry/internal/chunkstore"
+	"github.com/uncloud-registry/registry/internal/config"
 	"github.com/uncloud-registry/registry/internal/docstore"
+	"github.com/uncloud-registry/registry/internal/observability"
 	"github.com/uncloud-registry/registry/internal/registry"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/spec"
+	"github.com/uncloud-registry/registry/internal/staging"
 )
 
 // ---------------------------------------------------------------------------
@@ -87,9 +90,16 @@ func TestCommittedRefsOversizedRepoStateFailsClosedBounded(t *testing.T) {
 
 // TestBuildChunkHandlerClosesStagingOnLaterConfigFailure proves a chunk-mode
 // startup that fails AFTER the durable staging service has been opened (here,
-// an invalid REGISTRY_CLEANUP_BATCH) fails closed with the specific error — the
-// deferred guard that releases the opened staging service (spool + SQLite)
-// instead of leaking it — and never returns a working handler.
+// an invalid REGISTRY_CLEANUP_BATCH) fails closed with the specific error AND
+// actually RELEASES the opened staging service (spool + pinned SQLite handles)
+// instead of leaking it, and never returns a working handler.
+//
+// The release is observed through the narrow, production-identical staging
+// seams (buildChunkHandlerWithStaging): the test injects the REAL
+// buildStagingService and a release hook that records the call and then
+// delegates to the real releaseStaging (which closes the concrete durable
+// service). If the deferred startup-failure guard is removed — a compile-safe
+// mutation — the hook is never invoked and this assertion fails.
 func TestBuildChunkHandlerClosesStagingOnLaterConfigFailure(t *testing.T) {
 	f := newChunkGatewayFixture(t)
 	key := newConfigTestKey(t)
@@ -107,10 +117,32 @@ func TestBuildChunkHandlerClosesStagingOnLaterConfigFailure(t *testing.T) {
 	// now enabled), then the strict batch env parse fails closed.
 	t.Setenv(envCleanupBatch, "0")
 
-	if _, err := buildChunkHandler(); err == nil {
+	var (
+		opened   bool
+		released bool
+	)
+	newStaging := func(rc config.RegistryConfig) (staging.RegistryStore, observability.StagingStatsSource, error) {
+		store, stats, err := buildStagingService(rc)
+		if err == nil {
+			opened = true
+		}
+		return store, stats, err
+	}
+	release := func(store staging.RegistryStore) {
+		released = true
+		releaseStaging(store) // the real release: closes the opened service
+	}
+
+	if _, err := buildChunkHandlerWithStaging(newStaging, release); err == nil {
 		t.Fatal("an invalid cleanup batch must fail registry startup closed")
 	} else if !strings.Contains(err.Error(), envCleanupBatch) {
 		t.Fatalf("post-open failure must surface the batch config error, got: %v", err)
+	}
+	if !opened {
+		t.Fatal("the staging service was never opened before the config failure")
+	}
+	if !released {
+		t.Fatal("the failed constructor leaked the opened staging service: it was never released")
 	}
 }
 

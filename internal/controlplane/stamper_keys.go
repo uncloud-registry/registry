@@ -47,7 +47,13 @@ func (s *FeedKeySource) SignerFor(ctx context.Context, registryID int64) (crypto
 	// Refuse a non-ready registry BEFORE any key material is touched: a
 	// provisioning/failed registry has no published policy yet, so it must
 	// never sign stamps. The error carries no key or address material.
-	if row.ProvisioningState != ProvisioningStateReady {
+	//
+	// The ONLY exception is the control plane's own bootstrap publication: the
+	// reconciler carries the unexported bootstrapStampCapability on its context
+	// while it uploads and feed-publishes the policy that lets the registry
+	// become ready. No externally-derived context can carry it (see
+	// bootstrap_stamp.go), so external stamp/feed-sign requests keep the gate.
+	if row.ProvisioningState != ProvisioningStateReady && !allowBootstrapStamp(ctx) {
 		return nil, errFeedKeySourceNotReady
 	}
 	storedOwner := spec.NormalizeOwner(row.FeedOwnerAddress)

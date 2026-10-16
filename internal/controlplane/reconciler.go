@@ -189,10 +189,21 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return fmt.Errorf("reconcile: load registry %d: %w", job.RegistryID, err)
 	}
 
+	// Stages 1 and 2 are the control plane's OWN bootstrap publication. The
+	// registry is still 'provisioning' by construction here (it is marked ready
+	// only after BOTH jobs complete verified read-back, further below), so the
+	// stamping key source would otherwise refuse it with the ready gate and
+	// deadlock bootstrap: signing is refused until ready, and the registry
+	// cannot become ready without signing. Grant exactly that narrow capability
+	// on a child context around the two writing stages. It is unexported-typed
+	// (bootstrap_stamp.go), so no externally-derived request context can carry
+	// it, and stages 3-4 only read, so they keep the bare ctx.
+	bootstrapCtx := withBootstrapStamp(ctx)
+
 	// Stage 1 — upload the deterministic canonical payload. Skip when the
 	// object ref is already persisted (upload completed on a prior attempt).
 	if job.ObjectRef == "" {
-		ref, err := putDocument(ctx, r.Documents, reg, job.PayloadJSON)
+		ref, err := putDocument(bootstrapCtx, r.Documents, reg, job.PayloadJSON)
 		if err != nil {
 			return r.failRetryable(ctx, job, worker, now, "upload failed")
 		}
@@ -207,7 +218,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// the exact postage batch that also stamped the uploaded object.
 	if job.FeedRef == "" {
 		feed := r.feedRefForJob(reg, job.Kind)
-		if err := r.Feeds.UpdateRegistryFeed(ctx, reg, feed, job.ObjectRef, reg.DefaultStampBatchID, false); err != nil {
+		if err := r.Feeds.UpdateRegistryFeed(bootstrapCtx, reg, feed, job.ObjectRef, reg.DefaultStampBatchID, false); err != nil {
 			return r.failRetryable(ctx, job, worker, now, "feed update failed")
 		}
 		if err := r.Store.SetPublicationFeedRef(ctx, job.ID, worker, feed); err != nil {

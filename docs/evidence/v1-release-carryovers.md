@@ -8,21 +8,30 @@ non-load-bearing, evidence-only, or out of release scope).
 
 ## Fixed
 
-### Task 14 — `BeeObjectStore.ReadBounded` validation (mandatory release carryover)
+### Task 14 — bounded object read validation (mandatory release carryover)
 
-`ReadBounded` previously accepted a zero/nil store and performed no pre-flight
+The read path previously accepted a zero/nil store and performed no pre-flight
 validation, so a nil receiver panicked, an empty `BaseURL` or nil `HTTPClient`
 was dereferenced, a non-canonical ref was passed to the wire, and a bound of
 `math.MaxInt64` wrapped `maxBytes+1` negative — disabling the overflow probe.
 
-Fixed fail-closed at the top of `ReadBounded` (internal/swarm/bee.go): reject a
-nil receiver, an empty `BaseURL`, a nil `HTTPClient`, a non-canonical ref
-(exactly 64 hex characters — the only form the `/bytes` endpoint accepts), a
-negative bound, and `maxBytes >= math.MaxInt64`, all with data-free errors
-before any I/O. `OpenObject` was checked for the same base/client/ref gaps and
-patched identically (its counting stream has no `+1` probe, so it needs no
-`MaxInt64` guard). Covered by RED→GREEN tests asserting the hostile oversized
-body is never read for the `MaxInt64` case.
+Fixed fail-closed at the top of the read: reject a nil receiver, an empty
+`BaseURL`, a nil `HTTPClient`, a non-canonical ref (exactly 64 hex characters —
+the only form the `/bytes` endpoint accepts), a negative bound, and
+`maxBytes >= math.MaxInt64`, all with data-free errors before any I/O; the
+streaming variant was checked for the same base/client/ref gaps and patched
+identically. Covered by RED→GREEN tests asserting the hostile oversized body is
+never read for the `MaxInt64` case.
+
+**Current-state note (Task 3.11).** This fix originally landed in
+`internal/swarm/bee.go`, which Task 3.11 removed together with the legacy
+Bee-node backend. It is therefore historical release evidence, not a live file
+reference. The equivalent safety property is now carried by the chunk backend's
+bounded reads: `docstore.Files` (`internal/docstore/files.go`) bounds every
+`Read`/`Get` to `defaultMaxDocumentBytes` (8 MiB) and fails closed with the
+data-free `ErrObjectTooLarge`, and the chunk gateway client
+(`internal/chunkstore`) bounds each gateway request. No unbounded object read
+remains on any production path.
 
 ## Accepted carryovers
 
@@ -38,10 +47,11 @@ Ruled **non-load-bearing — not a real fail-open**. Inspection shows:
   promotes a wrong row — the outcome is fail-closed (stranded quarantine row),
   never fail-open.
 - The "1 MiB bound checked only after an unbounded read" concern is inaccurate
-  for production: the signer's `Docs` is `swarm.NewBeeDocumentStore`, whose
-  `Read` is already bounded to `BeeDocumentReadMaxBody` (8 MiB); the 1 MiB
-  legacy cap is an additional tighter check applied after that bounded read, so
-  the worst transient buffer is 8 MiB, never unbounded.
+  for production: the signer's `Docs` is the chunk-backed `docstore.Files`
+  (`internal/docstore/files.go`), whose `Read` is already bounded to
+  `defaultMaxDocumentBytes` (8 MiB) and fails closed with `ErrObjectTooLarge`;
+  the 1 MiB legacy cap is an additional tighter check applied after that bounded
+  read, so the worst transient buffer is 8 MiB, never unbounded.
 - The path is additionally unreachable in any v1 release deployment:
   `deriveLegacyCandidates` runs only when a legacy quarantine row exists
   (`LegacyOperationCount > 0`), and migration 17

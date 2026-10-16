@@ -153,7 +153,36 @@ func buildStagingService(rc config.RegistryConfig) (staging.RegistryStore, obser
 	return svc, svc, nil
 }
 
+// stagingServiceConstructor builds the durable Task 15 staging service from a
+// fully validated RegistryConfig and returns it as the registry-facing
+// RegistryStore together with its /metrics stats source. It is a narrow,
+// package-level seam so a test can observe the service an injected wrapper
+// returns without altering production behavior.
+type stagingServiceConstructor func(config.RegistryConfig) (staging.RegistryStore, observability.StagingStatsSource, error)
+
+// releaseStaging releases a staging service that a failed startup opened but
+// never handed to the handler. Production releases the concrete durable service
+// through io.Closer (closing the spool descriptor and the pinned SQLite
+// connections). It is a seam so a test can deterministically assert that the
+// deferred startup-failure guard actually runs.
+func releaseStaging(store staging.RegistryStore) {
+	if ic, ok := store.(io.Closer); ok {
+		_ = ic.Close()
+	}
+}
+
+// buildChunkHandler builds the production chunk-gateway handler using the real
+// durable staging service constructor and release hook.
 func buildChunkHandler() (http.Handler, error) {
+	return buildChunkHandlerWithStaging(buildStagingService, releaseStaging)
+}
+
+// buildChunkHandlerWithStaging is the production constructor with the staging
+// service constructor and its startup-failure release hook injected. Production
+// always passes buildStagingService and releaseStaging, so behavior is
+// unchanged; tests pass observing wrappers (see
+// TestBuildChunkHandlerClosesStagingOnLaterConfigFailure).
+func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor, release func(staging.RegistryStore)) (http.Handler, error) {
 	// REGISTRY_BACKEND=chunk selects the chunk-gateway production backend, which
 	// requires at least one configured gateway. Fail closed BEFORE any
 	// listener/client when CHUNKSTORE_GATEWAYS is absent (including
@@ -237,7 +266,7 @@ func buildChunkHandler() (http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("registry staging config: %w", err)
 	}
-	stageStore, stageStats, err := buildStagingService(stageCfg)
+	stageStore, stageStats, err := newStaging(stageCfg)
 	if err != nil {
 		return nil, fmt.Errorf("staging service: %w", err)
 	}
@@ -249,9 +278,7 @@ func buildChunkHandler() (http.Handler, error) {
 	stageOwnedByHandler := false
 	defer func() {
 		if !stageOwnedByHandler {
-			if ic, ok := stageStore.(io.Closer); ok {
-				_ = ic.Close()
-			}
+			release(stageStore)
 		}
 	}()
 

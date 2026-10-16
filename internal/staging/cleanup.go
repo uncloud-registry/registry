@@ -12,31 +12,34 @@ import (
 
 // ---------------------------------------------------------------------------
 // Task 18: bounded, crash-safe cleanup of expired staging sessions and blobs
-// with eligible Bee unpinning.
+// with committed-state-gated removal.
 //
 // Cleanup reaps expired staging in deterministic, bounded batches. Every
-// expired ACTIVE session is removed (its staged file and metadata) with no Bee
-// side effect (an active session carries no content). Every expired FINALIZED
-// blob is removed AND its pinned Bee content is unpinned through the object
-// store — but ONLY when the blob is eligible, i.e. its Bee ref is NOT
-// referenced by authoritative committed repository state. A blob still
-// referenced by a committed publication (the crash window between a verified
-// feed commit and its staging consumption) is NEVER unpinned and NEVER
-// removed: deleting its pinned content would corrupt a live, verifiable
-// publication.
+// expired ACTIVE session is removed (its staged file and metadata) with no
+// object side effect (an active session carries no content). Every expired
+// FINALIZED blob is removed AND its object-store content is released through
+// the Unpinner — but ONLY when the blob is eligible, i.e. its ref is NOT
+// referenced by authoritative committed repository state. On the SOLE
+// production path (the chunk backend) the Unpinner is a no-op: chunk content is
+// not unpinned, because a chunk lives until its postage batch expires. The
+// committed-reference revalidation is what still gates the local staging
+// REMOVAL, and it is not optional: a blob still referenced by a committed
+// publication (the crash window between a verified feed commit and its staging
+// consumption) is NEVER removed — deleting its staged content would corrupt a
+// live, verifiable publication.
 //
 // Cleanup ownership is explicit and durable: before ANY irreversible side
-// effect (the Bee unpin and the final file/staged-metadata removal), an
+// effect (the unpin attempt and the final file/staged-metadata removal), an
 // eligible finalized blob is durably claimed through the `expiring` state —
 // a cleanup-OWNED tombstone distinct from the generic `deleting` tombstone
 // that Delete/Expire/startup produce. The expiring row RETAINS the blob's
 // metadata (digest, bee_ref, media type, size) and any deletion provenance
-// (cleanup_token), so a crash or an unpin failure NEVER loses the bee_ref: a
+// (cleanup_token), so a crash or an unpin failure NEVER loses the ref: a
 // later pass resumes ONLY cleanup-created expiring rows for the idempotent
 // unpin and finish. A generic `deleting` row — however it was tombstoned — is
 // NEVER inferred cleanup-eligible: in particular a deleting row that still
-// carries a bee_ref (e.g. a failed post-publication staging Delete) is left
-// untouched, so cleanup can never unpin content a generic Delete merely
+// carries a ref (e.g. a failed post-publication staging Delete) is left
+// untouched, so cleanup can never release content a generic Delete merely
 // staged for removal.
 //
 // Listing exclusion: only genuinely FINALIZED, non-expired, non-expiring
@@ -139,7 +142,7 @@ type CleanupResult struct {
 	Expired int
 	// Removed is the number of fully removed sessions/blobs.
 	Removed int
-	// Unpinned is the number of Bee refs this pass unpinned.
+	// Unpinned is the number of object refs this pass unpinned.
 	Unpinned int
 	// Failed is the number of candidates that errored (claim, unpin, or
 	// file-removal failure); their metadata is retained for a later pass.

@@ -4,42 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/ethersphere/bee/v2/pkg/crypto"
-
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/stamper"
 )
-
-// provisioningKeySource is FeedKeySource without the ready-state gate: it
-// signs with a registry's own stored feed key while the registry is still
-// 'provisioning'. The production ready gate (stamper_keys.go) would otherwise
-// deadlock chunk-mode bootstrap — a registry cannot become ready until its
-// bootstrap feed is signed, yet signing is refused until it is ready. The gate
-// itself is proven in stamper_keys_test.go; here the real key encryption,
-// decryption and signing are exercised end to end.
-type provisioningKeySource struct{ svc *Service }
-
-func (p provisioningKeySource) SignerFor(ctx context.Context, registryID int64) (crypto.Signer, error) {
-	var signer crypto.Signer
-	err := p.svc.WithDecryptedFeedKey(ctx, registryID, func(key []byte) error {
-		priv, err := crypto.DecodeSecp256k1PrivateKey(key)
-		if err != nil {
-			return err
-		}
-		signer = crypto.NewDefaultSigner(priv)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return signer, nil
-}
 
 // ---------------------------------------------------------------------------
 // Task 3.11 review round 1 (finding 3): the legacy Bee integration tests that
@@ -49,6 +23,15 @@ func (p provisioningKeySource) SignerFor(ctx context.Context, registryID int64) 
 // the real ChunkRegistryFeedUpdater (wrapped by BootstrapFeedUpdater), and the
 // real docstore.FeedReader resolves the feed body back — only then is a
 // registry 'ready'. No Bee node, no network: one shared chunkstore.Memory.
+//
+// Task 3.11 review round 2 (finding 3a): the stamper Service uses the EXACT
+// production key source, FeedKeySource, with its fail-closed ready gate. The
+// bootstrap path is allowed to stamp a still-provisioning registry only because
+// the reconciler carries the unexported bootstrapStampCapability around its own
+// publication. Before that capability existed this test could not pass with the
+// production key source (the ready gate deadlocked bootstrap); the round-1 test
+// hid that by substituting a gate-free provisioningKeySource. It no longer
+// does.
 // ---------------------------------------------------------------------------
 
 // chunkProvisioningHarness wires a real file-backed store, the real chunk
@@ -60,6 +43,7 @@ type chunkProvisioningHarness struct {
 	mem        *chunkstore.Memory
 	reader     *docstore.FeedReader
 	updater    *ChunkRegistryFeedUpdater
+	stampSvc   *stamper.Service
 	reconciler *Reconciler
 	ownerID    int64
 	batch      string
@@ -82,8 +66,9 @@ func newChunkProvisioningHarness(t *testing.T, path string) *chunkProvisioningHa
 		RegistryDomain: "uncloud-registry.com",
 		FeedKeys:       newTestFeedKeyCipher(t),
 	}
+	// EXACT production key source (with its ready gate), not a test stand-in.
 	stampSvc := stamper.NewService(store.DB, stamper.Options{
-		Keys:      provisioningKeySource{svc: service},
+		Keys:      &FeedKeySource{Service: service},
 		WriteGate: gate,
 	})
 	objects := NewChunkObjectStore(store, mem, stampSvc)
@@ -119,7 +104,7 @@ func newChunkProvisioningHarness(t *testing.T, path string) *chunkProvisioningHa
 
 	return &chunkProvisioningHarness{
 		store: store, service: service, mem: mem, reader: reader, updater: updater,
-		reconciler: reconciler, ownerID: owner.ID, batch: batch, batchID: batchID,
+		stampSvc: stampSvc, reconciler: reconciler, ownerID: owner.ID, batch: batch, batchID: batchID,
 	}
 }
 
@@ -211,13 +196,16 @@ func TestProvisioningChunkResolverCatchesMisdirectedFeed(t *testing.T) {
 	}
 
 	// Pre-seed the feeds the resolver reads with a WRONG (but valid 64-hex)
-	// ref, simulating a mis-directed feed.
+	// ref, simulating a mis-directed feed. Seeding is itself bootstrap-class
+	// stamping against a still-provisioning registry, so it carries the same
+	// narrowly scoped capability the reconciler uses; an ordinary request
+	// context could not (see TestBootstrapStampCapabilityIsScoped).
 	wrong := fmt.Sprintf("%064x", 999_999)
 	for _, feed := range []string{
 		authPolicyFeedRef(created.Registry),
 		stampPolicyFeedRef(created.Registry),
 	} {
-		if err := h.updater.UpdateRegistryFeed(ctx, created.Registry, feed, wrong, h.batch, true); err != nil {
+		if err := h.updater.UpdateRegistryFeed(withBootstrapStamp(ctx), created.Registry, feed, wrong, h.batch, true); err != nil {
 			t.Fatalf("seed mis-directed feed %s: %v", feed, err)
 		}
 	}
@@ -243,5 +231,49 @@ func TestProvisioningChunkResolverCatchesMisdirectedFeed(t *testing.T) {
 	}
 	if reg.ProvisioningState == ProvisioningStateReady {
 		t.Fatal("a mis-directed feed must never mark the registry ready")
+	}
+}
+
+// TestBootstrapStampCapabilityIsScoped proves the ready gate stays fail-closed
+// for every ordinary stamping request and opens ONLY for the control plane's own
+// bootstrap publication (the unexported bootstrapStampCapability). It exercises
+// the real stamper.Service with the production FeedKeySource, so it is the
+// negative half of finding 3a: an ordinary non-ready stamping request must still
+// fail with the data-free not-ready sentinel and burn no stamp slot.
+func TestBootstrapStampCapabilityIsScoped(t *testing.T) {
+	ctx := context.Background()
+	h := newChunkProvisioningHarness(t, t.TempDir()+"/chunk_cap.db")
+	created := h.createRegistry(t, "chunkcap")
+	item := stamper.Item{Addr: e32(11), ID: e32(22)}
+	src := &FeedKeySource{Service: h.service}
+
+	// 1. An ordinary (external-shaped) context keeps the gate closed at the key
+	//    source itself.
+	if _, err := src.SignerFor(ctx, created.Registry.ID); !errors.Is(err, errFeedKeySourceNotReady) {
+		t.Fatalf("ordinary non-ready SignerFor = %v, want the not-ready sentinel", err)
+	}
+
+	// 2. An ordinary stamping request fails closed and burns no stamp slot.
+	if _, err := h.stampSvc.StampMany(ctx, created.Registry.ID, h.batchID, []stamper.Item{item}); !errors.Is(err, errFeedKeySourceNotReady) {
+		t.Fatalf("ordinary non-ready StampMany = %v, want the not-ready sentinel", err)
+	}
+	if n := countStampItems(t, h.store.DB, h.batchID); n != 0 {
+		t.Fatalf("non-ready stamping reserved %d stamp_items, want 0", n)
+	}
+
+	// 3. The narrowly scoped bootstrap capability (unexported-typed, reachable
+	//    only from inside this package) opens the gate for the same registry.
+	if _, err := src.SignerFor(withBootstrapStamp(ctx), created.Registry.ID); err != nil {
+		t.Fatalf("bootstrap-capability SignerFor must succeed, got %v", err)
+	}
+	raws, err := h.stampSvc.StampMany(withBootstrapStamp(ctx), created.Registry.ID, h.batchID, []stamper.Item{item})
+	if err != nil {
+		t.Fatalf("bootstrap-capability StampMany must succeed, got %v", err)
+	}
+	if len(raws) != 1 {
+		t.Fatalf("bootstrap-capability StampMany returned %d stamps, want 1", len(raws))
+	}
+	if n := countStampItems(t, h.store.DB, h.batchID); n != 1 {
+		t.Fatalf("bootstrap-capability stamping reserved %d stamp_items, want 1", n)
 	}
 }
