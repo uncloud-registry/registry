@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -323,13 +324,13 @@ func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testin
 }
 
 // TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure pins the
-// FIRST material mid-flight window: the registry fails while stage 1 (upload +
-// object-ref persistence) is in flight. The upload and its ref persist, but a
+// FIRST material mid-flight window: the registry fails in the same transaction
+// that persists stage 1's object ref. The upload and its ref persist, but a
 // registry that has left provisioning must perform NO further network write —
 // the new stage-1/stage-2 lifecycle guard must stop BEFORE the feed publication
-// (and before any verification/completion). The failure is synchronised
-// deterministically by the instrumented object store's post-Put hook — no
-// production hook is added.
+// (and before any verification/completion). A test-only SQLite trigger performs
+// the state transition AFTER the object_ref UPDATE, proving the exact
+// post-persistence window without adding a production hook.
 func TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure(t *testing.T) {
 	h := newProvisioningHarness(t)
 	ctx := context.Background()
@@ -350,10 +351,18 @@ func TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure(t *testing.
 	h.reconciler.Documents = docs
 	h.reconciler.Feeds = feeds
 	h.reconciler.ResolveFeeds = resolver
-	// The registry fails WHILE the stage-1 upload is in flight: the upload
-	// still completes and its ref is persisted, so the failure is observed only
-	// AFTER the upload/ref persistence.
-	docs.onPut = func() { _ = h.store.MarkRegistryFailed(ctx, reg.ID) }
+	// Fail the registry only after SetPublicationObjectRef has durably updated
+	// this job. The trigger runs inside that write transaction, after the row
+	// update; the next lifecycle guard therefore observes an exact
+	// post-object-ref-persistence failure.
+	if _, err := h.store.DB.ExecContext(ctx, `create trigger fail_registry_after_object_ref
+		after update of object_ref on registry_publication_jobs
+		when new.id = `+fmt.Sprint(auth.ID)+` and old.object_ref = '' and new.object_ref <> ''
+		begin
+			update registries set provisioning_state = 'failed' where id = new.registry_id;
+		end`); err != nil {
+		t.Fatalf("install post-object-ref failure trigger: %v", err)
+	}
 
 	if err := h.reconciler.reconcileJob(ctx, auth, worker, h.now); err != nil {
 		t.Fatalf("reconcileJob must stop cleanly, got %v", err)
@@ -398,12 +407,12 @@ func TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure(t *testing.
 }
 
 // TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure pins
-// the SECOND material mid-flight window: the registry fails as the stage-2 feed
-// publication returns. The feed IS published and its ref IS persisted (so the
-// failure is observed only after the feed publication/ref persistence), but the
+// the SECOND material mid-flight window: the registry fails in the same
+// transaction that persists stage 2's feed ref. The feed IS published and its
+// ref IS persisted, but the
 // lifecycle guard immediately before the verified read-back path must prevent
-// ALL subsequent verification/completion work. Synchronised by the instrumented
-// feed updater's post-update hook.
+// ALL subsequent verification/completion work. A test-only SQLite trigger runs
+// AFTER the feed_ref UPDATE, proving the exact post-persistence window.
 func TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure(t *testing.T) {
 	h := newProvisioningHarness(t)
 	ctx := context.Background()
@@ -424,10 +433,17 @@ func TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure(t
 	h.reconciler.Documents = docs
 	h.reconciler.Feeds = feeds
 	h.reconciler.ResolveFeeds = resolver
-	// The registry fails as the stage-2 feed publication returns: the feed is
-	// already published, and its ref is persisted before the guard observes the
-	// failure.
-	feeds.onUpdate = func() { _ = h.store.MarkRegistryFailed(ctx, reg.ID) }
+	// Fail the registry only after SetPublicationFeedRef has durably updated this
+	// job. The next lifecycle guard therefore observes an exact
+	// post-feed-ref-persistence failure.
+	if _, err := h.store.DB.ExecContext(ctx, `create trigger fail_registry_after_feed_ref
+		after update of feed_ref on registry_publication_jobs
+		when new.id = `+fmt.Sprint(auth.ID)+` and old.feed_ref = '' and new.feed_ref <> ''
+		begin
+			update registries set provisioning_state = 'failed' where id = new.registry_id;
+		end`); err != nil {
+		t.Fatalf("install post-feed-ref failure trigger: %v", err)
+	}
 
 	if err := h.reconciler.reconcileJob(ctx, auth, worker, h.now); err != nil {
 		t.Fatalf("reconcileJob must stop cleanly, got %v", err)
