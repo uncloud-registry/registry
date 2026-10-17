@@ -102,6 +102,8 @@ Spec: controlplane-api. Depends on Phases 2 and 3.
 Detailed plan: `2026-10-17-phase-4-control-plane.md`.
 
 - 4.0 Reusable Bee-compatible chunk HTTP harness for deterministic local integration tests.
+- 4.0a Freeze the versioned OpenAPI contract and canonical JSON fixtures. This is the gate that
+  allows Phase 5 implementation to proceed against mocks while the remaining Phase 4 code is built.
 - 4.1 Chain configuration, pinned ABI codec and read client, with scripted-response tests.
 - 4.2 Local capacity simulation and quote engine (depth, balance, gas, redundancy overhead).
 - 4.3 Lifecycle, role, invite-delivery and chain-operation schema migration.
@@ -118,18 +120,23 @@ access, chain transaction or spending.
 
 ## Phase 5: Dashboard
 
-Spec: dashboard. API contracts from Phase 4.8 can be mocked, so UI work can start once 4.8's
-endpoint list is fixed.
+Spec: dashboard. UI work starts after Phase 4.0a freezes the OpenAPI contract and canonical
+fixtures; it does not wait for the Phase 4.9 server implementation.
 
-- 5.1 App scaffold, Tailwind, runtime chain config, API client, stores, Playwright harness.
+Detailed plan: `2026-10-17-phase-5-dashboard.md`. Phase 5 Tasks 5.0 through 5.7 may proceed after
+Phase 4.0a; they do not wait for the API implementation. Task 5.8 waits for Phase 4.9 and consumes
+the real server through the same contract tests.
+
+- 5.0 App scaffold, generated contract types, canonical mock API and Playwright harness.
+- 5.1 API client, session bootstrap, routing and stores.
 - 5.2 Wallet layer and fake provider; injected provider via EIP-6963.
 - 5.3 Auth screens and registry list.
 - 5.4 Wizard (name, storage quote, fund, buy progress).
-- 5.5 Registry shell, banner, Repositories, Storage and top-up.
-- 5.6 Members, invite dialog, accept page.
-- 5.7 Settings, design pass for empty, loading and error states.
-- 5.8 Decide dynamic-route mechanism and embed mode; Docker Node build stage; serve from the
-  control plane; remove the old Go UI and move its tests to API tests.
+- 5.5 Registry shell, banner, repositories, storage and top-up.
+- 5.6 Members, roles, invite dialog, accept page and settings.
+- 5.7 Visual/accessibility/resilience pass and complete mocked flow.
+- 5.8 Integrate the real API contract, embed the static shell with a pinned Docker Node build stage,
+  serve known dashboard routes from the control plane, and remove the old Go UI after parity.
 
 ## Phase 6: Release
 
@@ -142,9 +149,17 @@ endpoint list is fixed.
 
 - After 1.2: Phase 1 (1.3 to 1.6) and Phase 2 (2.1 to 2.5) can run in parallel; they share only the
   `Stamper` interface.
-- After 4.1 to 4.3: roles and invites (4.6, 4.7) are independent of the buy flow (4.4, 4.5).
-- Phase 5 can start after the endpoint list is fixed, with a mocked API; 5.2 is independent of
-  5.3.
+- After 4.1 to 4.3: roles and invites (4.7, 4.8) are independent of the buy flow (4.4, 4.5).
+- Phase 5 starts after 4.0a with the mocked contract; wallet Task 5.2 is independent of auth/list
+  Task 5.3 after the shared Task 5.1 boundaries exist.
+- The concrete gate is Phase 4.0a (`api/openapi-v1.json` plus canonical fixtures). After that gate,
+  alternate independently reviewable Phase 4 and Phase 5 tasks. Do not overlap OpenCode processes:
+  its shared session database can lock. "Parallel" means independent dependency tracks and
+  resumable worktrees, not unsafe simultaneous writers.
+- Each track owns a worktree, branch and SDD ledger. If a model/provider limit is hit, record the
+  exact task, commit, dirty state and last verified command in that track's ledger, leave the
+  worktree intact, and resume the same task after reset. Never restart a completed task or weaken a
+  gate to work around a limit.
 - Each task gets a fresh implementer plus a fresh reviewer; tasks that touch the registry handler
   or token flow (3.5, 3.6, 4.8) also get the existing suite as a regression gate.
 

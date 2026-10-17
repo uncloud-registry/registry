@@ -24,6 +24,8 @@
 - The current `/api` and `/ui` surfaces coexist with `/api/v1` until Phase 5 replaces the Go UI.
 - New behavior is TDD: demonstrate RED against old or deliberately mutated code, then GREEN. Run focused race tests, `go build ./...`, `go vet ./...`, and the full `go test ./... -race -count=1 -timeout 60m` gate alone before acceptance.
 - One task per branch/worktree under `.worktrees/`; implementation and review agents do not push. Merge locally by fast-forward only after independent review.
+- Phase 4.0a freezes `api/openapi-v1.json` and its canonical fixtures. Phase 5 Tasks 5.0–5.7 may run against that contract while Phase 4.1–4.8 are implemented; Phase 5.8 waits for the real API in Phase 4.9.
+- Do not overlap OpenCode processes. On a model/provider limit, record `PAUSED_LIMIT` with commit, dirty state and last verified command in the task ledger, preserve the worktree, and resume the same task after reset.
 
 ## Locked interfaces
 
@@ -149,6 +151,86 @@ Run:
 - `go test ./... -race -count=1 -timeout 60m`
 
 Commit: `test(phase4): add Bee-compatible chunk harness`
+
+---
+
+### Task 4.0a: Freeze the `/api/v1` contract for parallel dashboard work
+
+**Files:**
+- Create: `api/openapi-v1.json`
+- Create: `api/fixtures/session-authenticated.json`
+- Create: `api/fixtures/chain.json`
+- Create: `api/fixtures/registries.json`
+- Create: `api/fixtures/registry-lifecycle.json`
+- Create: `api/fixtures/quote.json`
+- Create: `api/fixtures/stamps.json`
+- Create: `api/fixtures/repositories.json`
+- Create: `api/fixtures/members-invites.json`
+- Create: `api/fixtures/errors.json`
+- Create: `internal/controlplane/openapi_contract_test.go`
+
+**Interfaces:** Produces the sole Phase 4/5 wire contract. Phase 4.9 implements it; Phase 5.0
+generates TypeScript types from it and runs mocked browser tests against its canonical fixtures.
+Later implementation findings may clarify descriptions but may not change a request, response,
+state, error code or amount representation without a separately reviewed contract amendment.
+
+- [ ] **Step 1: Write the contract test before the contract**
+
+The test parses OpenAPI JSON with `encoding/json`, requires OpenAPI 3.1, enumerates every route from
+Task 4.9, and verifies every operation has a stable `operationId`, explicit success/error responses,
+and a CSRF security declaration for cookie-authenticated mutations. It recursively rejects JSON
+schema `number`/`integer` for token/native amounts: those fields use decimal strings.
+
+- [ ] **Step 2: Run RED contract test**
+
+Run: `go test ./internal/controlplane -run TestOpenAPIV1Contract -count=1`
+Expected: FAIL because `api/openapi-v1.json` and fixtures do not exist.
+
+- [ ] **Step 3: Author the complete OpenAPI document**
+
+Define session bootstrap, chain configuration, registry list/create/detail/retry, quote, lifecycle,
+stamp inventory, top-up quote/start, repository create/list, membership role update, invite
+create/resend/accept, and the shared error envelope. Pin:
+
+```json
+{
+  "error": {
+    "code": "chain_unavailable",
+    "message": "chain service is unavailable",
+    "retryable": true
+  }
+}
+```
+
+All identifiers are strings or bounded integers as defined by persistence; all BZZ/native/price/gas
+amounts are base-unit decimal strings; lifecycle states are exactly
+`created|awaiting_funds|funded|buying|publishing|ready|failed`; roles are exactly
+`admin|maintainer|writer|reader`; delivery states are exactly `sent|failed|manual`.
+
+- [ ] **Step 4: Add canonical fixtures and fixture validation**
+
+Each fixture contains complete realistic values with no secrets. The Go test resolves local `$ref`
+entries, validates every fixture against its named response schema, and confirms examples contain no
+private key, session JWT, invite digest, raw transaction, RPC URL credentials, or internal chunk/feed
+reference.
+
+- [ ] **Step 5: Prove backward and forward consumers**
+
+Add a compile-free check that current legacy `/api`, `/ui`, `/token`, and `/internal/*` paths are not
+declared as aliases in the new contract. Record in the contract description that they coexist but
+are outside `/api/v1`.
+
+- [ ] **Step 6: Gate and commit**
+
+Run:
+- `go test ./internal/controlplane -run TestOpenAPIV1Contract -race -count=1`
+- `go build ./...`
+- `go vet ./...`
+- `go test ./... -race -count=1 -timeout 60m`
+
+Commit: `docs(phase4): freeze dashboard API contract`
+
+After this commit, Phase 5.0–5.7 are unblocked and may be interleaved with Phase 4.1–4.8.
 
 ---
 
@@ -436,7 +518,7 @@ Required routes:
 
 ## Phase exit criteria
 
-- All ten tasks are locally fast-forward merged and independently reviewed.
+- All eleven tasks (including the 4.0a contract gate) are locally fast-forward merged and independently reviewed.
 - A clean full race gate passes with the current expected package set and zero failures.
 - The versioned API supports Phase 5 without direct store or chain coupling.
 - The full local flow uses the real chunk HTTP adapter and no legacy Bee endpoints.

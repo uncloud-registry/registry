@@ -1,7 +1,11 @@
 # Subsystem 5: Dashboard (Next.js app)
 
-Status: draft for review. Calls the API in subsystem 4. Layouts follow the approved mockups in
+Status: approved for contract-first parallel implementation on 2026-10-17. Calls the API in subsystem 4. Layouts follow the approved mockups in
 `.superpowers/brainstorm/` (gitignored): dashboard layout C, funding flow A, roles A, invite flow.
+
+Implementation plan: `docs/superpowers/plans/2026-10-17-phase-5-dashboard.md`. Phase 5 Tasks 5.0
+through 5.7 consume `api/openapi-v1.json` and canonical fixtures after Phase 4.0a; they do not wait
+for the server implementation. Final integration and old-UI removal wait for Phase 4.9.
 
 ## Goal
 
@@ -68,8 +72,9 @@ interface WalletProvider {
 
 Static export and dynamic IDs: `[id]` routes cannot be pre-rendered per registry. Use one shell
 page and read the ID client-side from the URL (query string or a catch-all fallback served by the
-control plane). The exact mechanism is a plan item; Mendikot has a single page entry and does not
-show a precedent.
+control plane). The exported dashboard contains one shell entry; the control plane serves that
+entry for known client-side dashboard paths, and the shell parses the pathname. Direct navigation
+therefore keeps the human-readable routes above without asking Next.js to pre-render registry IDs.
 
 ## Screens
 
@@ -112,9 +117,9 @@ show a precedent.
 
 ## Delivery
 
-- The exported files are embedded in the control plane binary or mounted from a volume. Embedding
-  keeps one deployable artifact; a volume allows UI-only releases. Pick one in the plan. The
-  Docker build gets a Node build stage; the repo has none today.
+- The exported files are embedded in the control plane binary. This preserves one deployable
+  artifact and lockstep releases. The Docker build gets a pinned Node build stage; the repo has none
+  today.
 - The old Go templates and their handlers (`ui.go` and the `/ui/*` routes) are removed once the
   SPA covers login, registries, settings, invites and accept. Their tests (`ui_provisioning_test.go`
   and others) move to API-level tests. Until then, both can run side by side on different paths.
@@ -128,12 +133,14 @@ show a precedent.
 - One manual run against Sepolia with a real injected wallet before the first release (the same
   spike that validates the gateway). Browser wallets are not scriptable in CI here.
 
-## Open items to verify during the plan, not assumed here
+## Resolved implementation decisions
 
-1. Dynamic registry routes under static export (see Routes).
-2. Whether Mendikot's `apiClient.ts` and `stores.ts` are generic enough to lift, or only to imitate.
-   I listed their exports but did not read their bodies.
-3. Embedded files or a volume for the exported UI.
-4. Which injected wallets to test by hand (MetaMask and Rabby are the usual pair).
-5. Mockup fidelity: the approved mockups are rough HTML. A design pass on spacing, empty states,
-   loading and error states is needed before the build, and none of those states were mocked.
+1. Static dynamic routes use one exported shell served as the fallback for the known dashboard
+   route namespace. The client parses registry ID and tab from `window.location.pathname`.
+2. Mendikot is a pattern reference only. No Phase 5 task depends on copying its source or its game
+   assumptions.
+3. Dashboard files are embedded in the control-plane binary after the production build.
+4. The injected-provider unit suite uses a provider-agnostic fake. MetaMask and Rabby are the manual
+   Phase 6 browsers; no browser wallet is automated with stored credentials.
+5. Empty, loading, retryable error, terminal error, wrong-network, quote-expired and no-wallet
+   states are first-class acceptance cases in Task 5.7, not a post-build polish pass.
