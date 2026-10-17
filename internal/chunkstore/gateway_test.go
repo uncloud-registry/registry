@@ -16,11 +16,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
+	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+
+	"github.com/uncloud-registry/registry/internal/beeharness"
 )
 
 func testServer(t *testing.T, h http.HandlerFunc) (*httptest.Server, *Gateway) {
@@ -523,113 +527,116 @@ func TestGatewayReusesConnection(t *testing.T) {
 	}
 }
 
-// TestBeeContractCACPut mirrors Bee's POST /chunks: cac.NewWithDataSpan(body)
-// must yield the same address the caller put.
+// newBeeHarness starts the in-process Bee chunk harness with a deterministic
+// batch owned by a deterministic secp256k1 key, and returns the signer that
+// can produce valid stamps for it.
+func newBeeHarness(t *testing.T) (*beeharness.Server, crypto.Signer, [32]byte) {
+	t.Helper()
+	key, err := crypto.DecodeSecp256k1PrivateKey(bytes.Repeat([]byte{0x2b}, 32))
+	if err != nil {
+		t.Fatalf("decode secp256k1 key: %v", err)
+	}
+	owner, err := crypto.NewEthereumAddress(key.PublicKey)
+	if err != nil {
+		t.Fatalf("owner address: %v", err)
+	}
+	var batchID [32]byte
+	for i := range batchID {
+		batchID[i] = byte(0x30 + i)
+	}
+	h := beeharness.New(beeharness.Options{BatchID: batchID, BatchOwner: common.BytesToAddress(owner)})
+	t.Cleanup(h.Close)
+	return h, crypto.NewDefaultSigner(key), batchID
+}
+
+// harnessStamp signs a stamp the harness accepts for addr under batchID.
+func harnessStamp(t *testing.T, signer crypto.Signer, batchID [32]byte, addr swarm.Address) swarm.Stamp {
+	t.Helper()
+	index := make([]byte, 8)
+	ts := make([]byte, 8)
+	digest, err := postage.ToSignDigest(addr.Bytes(), batchID[:], index, ts)
+	if err != nil {
+		t.Fatalf("sign digest: %v", err)
+	}
+	sig, err := signer.Sign(digest)
+	if err != nil {
+		t.Fatalf("sign stamp: %v", err)
+	}
+	return postage.NewStamp(batchID[:], index, ts, sig)
+}
+
+// TestBeeContractCACPut puts a stamped CAC through the production Gateway
+// client at the Bee harness and reads it back: the harness parses POST /chunks
+// with cac.NewWithDataSpan exactly as Bee does, so a matching address proves the
+// client's request is Bee-shaped.
 func TestBeeContractCACPut(t *testing.T) {
-	ch := newStampedChunk(t, "bee-cac-contract")
-	addrCh := make(chan swarm.Address, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer w.WriteHeader(http.StatusCreated)
-		if r.Method != http.MethodPost || r.URL.Path != "/chunks" {
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		parsed, err := cac.NewWithDataSpan(body)
-		if err != nil {
-			return
-		}
-		addrCh <- parsed.Address()
-	}))
-	t.Cleanup(srv.Close)
-
-	g := NewGateway(srv.URL, srv.Client())
-	if err := g.Put(context.Background(), ch); err != nil {
-		t.Fatal(err)
-	}
-	got := <-addrCh
-	if !got.Equal(ch.Address()) {
-		t.Fatalf("Bee would compute address %s, but chunk address is %s", got, ch.Address())
-	}
-}
-
-type socObservation struct {
-	err  error
-	addr swarm.Address
-}
-
-// TestBeeContractSOCPut mirrors Bee's POST /soc: decode owner/id/sig, wrap the
-// body as a CAC, rebuild the SOC and require soc.Valid with the original address.
-func TestBeeContractSOCPut(t *testing.T) {
-	payload := bytes.Repeat([]byte("p"), 100)
-	put := signedSOCOf(t, payload).WithStamp(fixedStamp())
-	want, err := soc.FromChunk(put)
+	h, signer, batchID := newBeeHarness(t)
+	ch, err := cac.New([]byte("bee-cac-contract"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	obs := make(chan socObservation, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer w.WriteHeader(http.StatusCreated)
-		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/soc/") {
-			obs <- socObservation{err: fmt.Errorf("unexpected %s %s", r.Method, r.URL.Path)}
-			return
-		}
-		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/soc/"), "/")
-		if len(parts) != 2 {
-			obs <- socObservation{err: fmt.Errorf("bad soc path %q", r.URL.Path)}
-			return
-		}
-		owner, err := hex.DecodeString(parts[0])
-		if err != nil {
-			obs <- socObservation{err: err}
-			return
-		}
-		id, err := hex.DecodeString(parts[1])
-		if err != nil {
-			obs <- socObservation{err: err}
-			return
-		}
-		sig, err := hex.DecodeString(r.URL.Query().Get("sig"))
-		if err != nil {
-			obs <- socObservation{err: err}
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		wrapped, err := cac.NewWithDataSpan(body)
-		if err != nil {
-			obs <- socObservation{err: fmt.Errorf("bee cac: %w", err)}
-			return
-		}
-		ss, err := soc.NewSigned(soc.ID(id), wrapped, owner, sig)
-		if err != nil {
-			obs <- socObservation{err: fmt.Errorf("bee soc.NewSigned: %w", err)}
-			return
-		}
-		sch, err := ss.Chunk()
-		if err != nil {
-			obs <- socObservation{err: err}
-			return
-		}
-		if !soc.Valid(sch) {
-			obs <- socObservation{err: errors.New("bee would reject: soc.Valid false")}
-			return
-		}
-		obs <- socObservation{addr: sch.Address()}
-	}))
-	t.Cleanup(srv.Close)
+	put := ch.WithStamp(harnessStamp(t, signer, batchID, ch.Address()))
 
-	g := NewGateway(srv.URL, srv.Client())
+	g := NewGateway(h.URL(), nil)
 	if err := g.Put(context.Background(), put); err != nil {
+		t.Fatalf("harness rejected CAC: %v", err)
+	}
+	got, err := g.Get(context.Background(), ch.Address())
+	if err != nil {
+		t.Fatalf("get CAC back: %v", err)
+	}
+	if !got.Address().Equal(ch.Address()) {
+		t.Fatalf("Bee would compute address %s, but chunk address is %s", got.Address(), ch.Address())
+	}
+	if !bytes.Equal(got.Data(), ch.Data()) {
+		t.Fatal("returned CAC data differs from the uploaded chunk")
+	}
+	reqs := h.Requests()
+	if len(reqs) != 2 || reqs[0].Method != http.MethodPost || reqs[0].Path != "/chunks" {
+		t.Fatalf("harness requests = %+v, want POST /chunks then GET", reqs)
+	}
+}
+
+// TestBeeContractSOCPut mirrors Bee's POST /soc against the harness: the client
+// sends owner/id/sig and the wrapped body, the harness rebuilds the SOC with
+// soc.NewSigned, and reading it back yields the same valid SOC address.
+func TestBeeContractSOCPut(t *testing.T) {
+	h, signer, batchID := newBeeHarness(t)
+	payload := bytes.Repeat([]byte("p"), 100)
+	wrapped, err := cac.New(payload)
+	if err != nil {
 		t.Fatal(err)
 	}
-	o := <-obs
-	if o.err != nil {
-		t.Fatalf("Bee server rejected the request: %v", o.err)
+	id := bytes.Repeat([]byte{0x03}, swarm.HashSize)
+	sch, err := soc.New(soc.ID(id), wrapped).Sign(signer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !o.addr.Equal(put.Address()) {
-		t.Fatalf("Bee would compute address %s, but chunk address is %s", o.addr, put.Address())
+	if !soc.Valid(sch) {
+		t.Fatal("precondition: signed SOC is not valid")
 	}
-	if !o.addr.Equal(func() swarm.Address { a, _ := want.Address(); return a }()) {
-		t.Fatal("rebuilt SOC address differs from FromChunk address")
+	put := sch.WithStamp(harnessStamp(t, signer, batchID, sch.Address()))
+
+	g := NewGateway(h.URL(), nil)
+	if err := g.Put(context.Background(), put); err != nil {
+		t.Fatalf("harness rejected SOC: %v", err)
+	}
+	got, err := g.Get(context.Background(), sch.Address())
+	if err != nil {
+		t.Fatalf("get SOC back: %v", err)
+	}
+	if !got.Address().Equal(sch.Address()) {
+		t.Fatalf("Bee would compute address %s, but chunk address is %s", got.Address(), sch.Address())
+	}
+	if !bytes.Equal(got.Data(), sch.Data()) {
+		t.Fatal("returned SOC data differs from the uploaded chunk")
+	}
+	if !soc.Valid(got) {
+		t.Fatal("returned chunk is not a valid SOC")
+	}
+	reqs := h.Requests()
+	if len(reqs) != 2 || reqs[0].Method != http.MethodPost || !strings.HasPrefix(reqs[0].Path, "/soc/") {
+		t.Fatalf("harness requests = %+v, want POST /soc/... then GET", reqs)
 	}
 }
 

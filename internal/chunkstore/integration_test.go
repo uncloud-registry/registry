@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"os"
 	"regexp"
 	"strconv"
@@ -32,12 +33,15 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+
+	"github.com/uncloud-registry/registry/internal/beeharness"
 )
 
 // stampStore is a minimal in-memory storage.Store for the postage stamper's
@@ -252,6 +256,84 @@ func TestGatewayRoundTrip(t *testing.T) {
 	}
 	if _, err := gws.Get(ctx, absent.Address()); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("get unwritten address: want storage.ErrNotFound, got %s", redact(err.Error()))
+	}
+}
+
+// TestHarnessGatewayRoundTrip runs the same production path as
+// TestGatewayRoundTrip -- real postage.Stamper, NewGateways, NewStampingPutter
+// -- against the in-process Bee harness instead of a funded gateway. It needs
+// no network, secrets, or postage batch, so it is the local counterpart to the
+// real-gateway opt-in test and carries no Bee economics claims.
+func TestHarnessGatewayRoundTrip(t *testing.T) {
+	key, err := crypto.DecodeSecp256k1PrivateKey(bytes.Repeat([]byte{0x5a}, 32))
+	if err != nil {
+		t.Fatalf("decode secp256k1 key: %v", err)
+	}
+	owner, err := crypto.NewEthereumAddress(key.PublicKey)
+	if err != nil {
+		t.Fatalf("owner address: %v", err)
+	}
+	var batchID [32]byte
+	for i := range batchID {
+		batchID[i] = byte(i + 1)
+	}
+	h := beeharness.New(beeharness.Options{
+		BatchID:    batchID,
+		BatchOwner: common.BytesToAddress(owner),
+	})
+	defer h.Close()
+
+	signer := crypto.NewDefaultSigner(key)
+	issuer := postage.NewStampIssuer("harness-integration", "integration", batchID[:], new(big.Int), 20, 16, 0, true)
+	stamper := beeStampAdapter{inner: postage.NewStamper(newStampStore(), issuer, signer)}
+
+	gws := NewGateways([]*Gateway{NewGateway(h.URL(), nil)}, Config{})
+	putter := NewStampingPutter(gws, stamper)
+	ctx := context.Background()
+
+	// Content-addressed chunk.
+	ch, err := cac.New(randomBytes(t, 256))
+	if err != nil {
+		t.Fatalf("cac: %v", err)
+	}
+	if err := putter.Put(ctx, ch); err != nil {
+		t.Fatalf("put CAC through harness: %v", err)
+	}
+	got, err := gws.Get(ctx, ch.Address())
+	if err != nil {
+		t.Fatalf("get CAC through harness: %v", err)
+	}
+	if !got.Address().Equal(ch.Address()) || !bytes.Equal(got.Data(), ch.Data()) {
+		t.Fatal("CAC round trip through harness returned a different chunk")
+	}
+
+	// Signed single-owner chunk.
+	wrapped, err := cac.New(randomBytes(t, 128))
+	if err != nil {
+		t.Fatalf("soc wrapped chunk: %v", err)
+	}
+	sch, err := soc.New(soc.ID(randomBytes(t, swarm.HashSize)), wrapped).Sign(signer)
+	if err != nil {
+		t.Fatalf("soc sign: %v", err)
+	}
+	if err := putter.Put(ctx, sch); err != nil {
+		t.Fatalf("put SOC through harness: %v", err)
+	}
+	socGot, err := gws.Get(ctx, sch.Address())
+	if err != nil {
+		t.Fatalf("get SOC through harness: %v", err)
+	}
+	if !socGot.Address().Equal(sch.Address()) || !soc.Valid(socGot) {
+		t.Fatal("SOC round trip through harness returned a different chunk")
+	}
+
+	for i, r := range h.Requests() {
+		if r.Method != http.MethodPost {
+			continue
+		}
+		if r.DeferredUpload != "false" {
+			t.Fatalf("write %d (%s %s) deferred upload = %q, want false", i, r.Method, r.Path, r.DeferredUpload)
+		}
 	}
 }
 
