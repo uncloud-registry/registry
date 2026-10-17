@@ -1056,9 +1056,17 @@ func (s *Store) ClaimFeedSignerOperation(ctx context.Context, operationID string
 				and (state = 'pending' or (state = 'processing' and lease_until < ?))`,
 			claimToken, timeToNanos(leaseUntil), nowNanos, operationID, reqHash[:], nowNanos)
 		if err != nil {
-			// Includes the partial-unique-index violation when another
-			// operation holds a LIVE (registry_id, topic) processing claim:
-			// the caller is the loser and must NOT update.
+			// The partial-unique (registry_id, topic) processing index is the
+			// authority for "a DISTINCT operation already holds the LIVE
+			// repository-feed claim": classify that EXACT violation with the
+			// precise claim-busy sentinel (wrapping the driver error) so the
+			// caller is the loser and must NOT update, and so the contention
+			// branch is identifiable without inspecting a raw driver error.
+			// Every other failure stays a plain error and is classified by the
+			// caller as the generic backend class.
+			if isUniqueConstraintViolation(err) {
+				return fmt.Errorf("%w: %w", errFeedSignerClaimBusy, err)
+			}
 			return err
 		}
 		n, err := res.RowsAffected()

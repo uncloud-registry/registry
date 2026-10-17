@@ -230,6 +230,20 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		job.ObjectRef = ref
 	}
 
+	// Revalidate between stages 1 and 2: the registry may have failed while
+	// the upload/ref-persistence was in flight (a sibling's terminal failure
+	// atomically fails the registry and cancels this job). A registry that has
+	// left provisioning must not perform the feed-publication write either —
+	// the guard is placed BEFORE stage 2, so a failure observed after the
+	// upload/ref persistence still produces zero further network writes.
+	still, err := r.stillProvisioning(ctx, job.RegistryID)
+	if err != nil {
+		return err
+	}
+	if !still {
+		return nil
+	}
+
 	// Stage 2 — publish the feed pointing at the uploaded object. Skip when
 	// the feed ref is already persisted. The registry's default stamp batch is
 	// the exact postage batch that also stamped the uploaded object.

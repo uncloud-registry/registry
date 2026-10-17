@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,18 +20,90 @@ func jobByKind(t *testing.T, jobs []PublicationJob, kind string) PublicationJob 
 	return PublicationJob{}
 }
 
-func createCancellationRegistry(t *testing.T, store *Store, slug, feedOwner string) Registry {
-	t.Helper()
-	owner := seedProvisioningOwner(t, store)
-	reg, err := store.CreateProvisionedRegistry(context.Background(), Registry{
-		Slug: slug, Host: slug + ".registry.test", ENSName: slug + ".eth",
-		OwnerUserID: owner.ID, FeedOwnerAddress: feedOwner, DefaultStampBatchID: "batch-cancel",
-	}, newTestFeedKeyCipherForStore(t), []byte("01234567890123456789012345678901"),
-		[]byte(testAuthPayload), []byte(testStampPayload))
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
+// hookObjectStore wraps an ObjectStore, counting writes/reads and firing an
+// optional onPut AFTER a successful Put. It lets a test synchronise a registry
+// failure into an EXACT reconcile stage (the failure is observed by the next
+// lifecycle guard, never by a production hook).
+type hookObjectStore struct {
+	inner ObjectStore
+	onPut func()
+	mu    sync.Mutex
+	puts  int
+	gets  int
+}
+
+func (h *hookObjectStore) Put(ctx context.Context, data []byte, batchID string) (string, error) {
+	h.mu.Lock()
+	h.puts++
+	onPut := h.onPut
+	h.mu.Unlock()
+	ref, err := h.inner.Put(ctx, data, batchID)
+	if err == nil && onPut != nil {
+		onPut()
 	}
-	return reg
+	return ref, err
+}
+
+func (h *hookObjectStore) Get(ctx context.Context, ref string) ([]byte, error) {
+	h.mu.Lock()
+	h.gets++
+	h.mu.Unlock()
+	return h.inner.Get(ctx, ref)
+}
+
+func (h *hookObjectStore) counts() (puts, gets int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.puts, h.gets
+}
+
+// hookFeedUpdater wraps a RegistryFeedUpdater, counting updates and firing an
+// optional onUpdate AFTER the delegated update returns.
+type hookFeedUpdater struct {
+	inner    RegistryFeedUpdater
+	onUpdate func()
+	mu       sync.Mutex
+	calls    int
+}
+
+func (h *hookFeedUpdater) UpdateRegistryFeed(ctx context.Context, reg Registry, feed, ref, batchID string, createOnly bool) error {
+	h.mu.Lock()
+	h.calls++
+	onUpdate := h.onUpdate
+	h.mu.Unlock()
+	err := h.inner.UpdateRegistryFeed(ctx, reg, feed, ref, batchID, createOnly)
+	if err == nil && onUpdate != nil {
+		onUpdate()
+	}
+	return err
+}
+
+func (h *hookFeedUpdater) updateCalls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
+}
+
+// hookFeedResolver wraps a FeedResolver, counting resolution attempts. The
+// reconciler's verified read-back resolution MUST never be reached for a
+// failed registry.
+type hookFeedResolver struct {
+	inner FeedResolver
+	mu    sync.Mutex
+	calls int
+}
+
+func (h *hookFeedResolver) ResolveFeed(ctx context.Context, feed string) (string, error) {
+	h.mu.Lock()
+	h.calls++
+	h.mu.Unlock()
+	return h.inner.ResolveFeed(ctx, feed)
+}
+
+func (h *hookFeedResolver) resolveCalls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
 }
 
 // TestTerminalRegistryFailureCancelsPendingSibling proves that a job reaching
@@ -38,24 +111,40 @@ func createCancellationRegistry(t *testing.T, store *Store, slug, feedOwner stri
 // terminally cancels a still-PENDING sibling job in the same step, and that the
 // cancelled sibling is never reclaimed afterwards.
 func TestTerminalRegistryFailureCancelsPendingSibling(t *testing.T) {
-	store := newProvisioningStore(t)
+	h := newProvisioningHarness(t)
 	ctx := context.Background()
-	reg := createCancellationRegistry(t, store, "cancelpend", "0xcancelp")
+	reg := h.createRegistry(t).Registry
 
-	now := time.Now().UTC()
-	lease := 10 * time.Second
-	jobs, worker, err := store.ClaimStalePublicationJobs(ctx, now, lease, 10)
+	// Claim ONLY the one job that will terminally fail: a limit of 1 takes the
+	// lowest id (the auth job, inserted first by CreateProvisionedRegistry),
+	// so the sibling stamp job is genuinely left PENDING — not claimed.
+	jobs, worker, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 1)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected 2 claimed jobs, got %d", len(jobs))
+	if len(jobs) != 1 {
+		t.Fatalf("expected exactly 1 claimed job (the auth job), got %d", len(jobs))
 	}
-	auth := jobByKind(t, jobs, PublicationKindAuth)
-	stamp := jobByKind(t, jobs, PublicationKindStamp)
+	auth := jobs[0]
+	if auth.Kind != PublicationKindAuth {
+		t.Fatalf("expected the lowest-id auth job to be claimed first, got kind %q", auth.Kind)
+	}
+
+	// The sibling is untouched BEFORE the failure: still pending and unowned.
+	before, err := h.store.listJobsForRegistry(ctx, reg.ID)
+	if err != nil {
+		t.Fatalf("list jobs before failure: %v", err)
+	}
+	stamp := jobByKind(t, before, PublicationKindStamp)
+	if stamp.State != PublicationStatePending {
+		t.Fatalf("sibling must be pending before the auth failure, got %q", stamp.State)
+	}
+	if stamp.ClaimedBy != "" || stamp.ClaimedUntil != nil {
+		t.Fatalf("sibling must be unowned before the auth failure, got %q/%v", stamp.ClaimedBy, stamp.ClaimedUntil)
+	}
 
 	// Terminal failure on the auth job (maxAttempts=1). No sibling refs persisted.
-	terminal, err := store.FailPublicationJob(ctx, auth.ID, worker, now, 1, time.Second, time.Minute, "upload failed")
+	terminal, err := h.store.FailPublicationJob(ctx, auth.ID, worker, h.now, 1, time.Second, time.Minute, "upload failed")
 	if err != nil {
 		t.Fatalf("fail job: %v", err)
 	}
@@ -64,7 +153,7 @@ func TestTerminalRegistryFailureCancelsPendingSibling(t *testing.T) {
 	}
 
 	// The registry atomically transitions to failed.
-	registry, err := store.FindRegistryByID(ctx, reg.ID)
+	registry, err := h.store.FindRegistryByID(ctx, reg.ID)
 	if err != nil {
 		t.Fatalf("find registry: %v", err)
 	}
@@ -74,7 +163,7 @@ func TestTerminalRegistryFailureCancelsPendingSibling(t *testing.T) {
 
 	// The pending sibling is terminally cancelled with a data-free class and
 	// cleared ownership.
-	after, err := store.listJobsForRegistry(ctx, reg.ID)
+	after, err := h.store.listJobsForRegistry(ctx, reg.ID)
 	if err != nil {
 		t.Fatalf("list jobs: %v", err)
 	}
@@ -93,7 +182,8 @@ func TestTerminalRegistryFailureCancelsPendingSibling(t *testing.T) {
 	}
 
 	// No job of a failed registry is ever reclaimed, even long past its lease.
-	reclaimed, _, err := store.ClaimStalePublicationJobs(ctx, now.Add(lease+time.Hour), lease, 10)
+	h.advance(h.reconciler.Lease + time.Hour)
+	reclaimed, _, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 10)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
@@ -108,13 +198,11 @@ func TestTerminalRegistryFailureCancelsPendingSibling(t *testing.T) {
 // old worker can neither complete nor overwrite it (lost claim), it is never
 // reclaimed, and it never satisfies provisioning completion.
 func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testing.T) {
-	store := newProvisioningStore(t)
+	h := newProvisioningHarness(t)
 	ctx := context.Background()
-	reg := createCancellationRegistry(t, store, "cancelclaimed", "0xcancelc")
+	reg := h.createRegistry(t).Registry
 
-	now := time.Now().UTC()
-	lease := 10 * time.Second
-	jobs, worker, err := store.ClaimStalePublicationJobs(ctx, now, lease, 10)
+	jobs, worker, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 10)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -123,19 +211,19 @@ func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testin
 
 	// The stamp sibling has already completed its upload + feed stage and
 	// persisted both refs while still merely 'claimed'.
-	if err := store.SetPublicationObjectRef(ctx, stamp.ID, worker, "0xobjb"); err != nil {
+	if err := h.store.SetPublicationObjectRef(ctx, stamp.ID, worker, "0xobjb"); err != nil {
 		t.Fatalf("set sibling object ref: %v", err)
 	}
-	if err := store.SetPublicationFeedRef(ctx, stamp.ID, worker, "feed://0xowner/bb"); err != nil {
+	if err := h.store.SetPublicationFeedRef(ctx, stamp.ID, worker, "feed://0xowner/bb"); err != nil {
 		t.Fatalf("set sibling feed ref: %v", err)
 	}
 
 	// Auth hits the bounded terminal rule.
-	if _, err := store.FailPublicationJob(ctx, auth.ID, worker, now, 1, time.Second, time.Minute, "feed update failed"); err != nil {
+	if _, err := h.store.FailPublicationJob(ctx, auth.ID, worker, h.now, 1, time.Second, time.Minute, "feed update failed"); err != nil {
 		t.Fatalf("fail auth job: %v", err)
 	}
 
-	registry, err := store.FindRegistryByID(ctx, reg.ID)
+	registry, err := h.store.FindRegistryByID(ctx, reg.ID)
 	if err != nil {
 		t.Fatalf("find registry: %v", err)
 	}
@@ -143,7 +231,7 @@ func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testin
 		t.Fatalf("expected registry failed, got %q", registry.ProvisioningState)
 	}
 
-	after, err := store.listJobsForRegistry(ctx, reg.ID)
+	after, err := h.store.listJobsForRegistry(ctx, reg.ID)
 	if err != nil {
 		t.Fatalf("list jobs: %v", err)
 	}
@@ -164,15 +252,15 @@ func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testin
 	}
 
 	// The previous owner can no longer complete or overwrite the cancelled job.
-	if err := store.CompletePublicationJob(ctx, stamp.ID, worker, now); !errors.Is(err, errLostClaim) {
+	if err := h.store.CompletePublicationJob(ctx, stamp.ID, worker, h.now); !errors.Is(err, errLostClaim) {
 		t.Fatalf("cancelled sibling must reject old-owner completion, got %v", err)
 	}
-	if err := store.SetPublicationObjectRef(ctx, stamp.ID, worker, "0xnew"); !errors.Is(err, errLostClaim) {
+	if err := h.store.SetPublicationObjectRef(ctx, stamp.ID, worker, "0xnew"); !errors.Is(err, errLostClaim) {
 		t.Fatalf("cancelled sibling must reject old-owner ref write, got %v", err)
 	}
 
 	// Provisioning is NOT satisfied by a failed sibling.
-	done, err := store.RegistryProvisioningJobsComplete(ctx, reg.ID)
+	done, err := h.store.RegistryProvisioningJobsComplete(ctx, reg.ID)
 	if err != nil {
 		t.Fatalf("provisioning complete: %v", err)
 	}
@@ -180,7 +268,201 @@ func TestTerminalRegistryFailureCancelsClaimedSiblingWithPersistedRefs(t *testin
 		t.Fatal("a failed registry must never report provisioning complete")
 	}
 
-	reclaimed, _, err := store.ClaimStalePublicationJobs(ctx, now.Add(lease+time.Hour), lease, 10)
+	// Drive the REAL reconciliation path for the stale, already-claimed (and
+	// now terminally cancelled) sibling AFTER the sibling failure, with
+	// instrumented resolver/document deps. The persisted refs on the reloaded
+	// job mean stages 1-2 would be skipped, so if the early lifecycle guard did
+	// NOT stop first, the reconciler would proceed to the verified feed
+	// resolution and object read-back. The guard must instead prevent ALL
+	// network work — no feed write, no feed resolution, no object read-back —
+	// and the job must never complete.
+	docs := &hookObjectStore{inner: h.uploader}
+	feeds := &hookFeedUpdater{inner: h.feeds}
+	resolver := &hookFeedResolver{inner: h.feedStore}
+	h.reconciler.Documents = docs
+	h.reconciler.Feeds = feeds
+	h.reconciler.ResolveFeeds = resolver
+	// Make the stale sibling's stages 3-4 SUCCEED if (and only if) the guard is
+	// absent: the stamp feed resolves to the job's persisted OBJECT ref (so the
+	// verified resolution matches) and the object store returns exactly the job
+	// payload. With the guard present, NONE of these are ever consulted.
+	h.feedStore.Feeds[stampPolicyFeedRef(reg)] = cancelled.ObjectRef
+	h.uploader.inner.refs[cancelled.ObjectRef] = cancelled.PayloadJSON
+
+	if err := h.reconciler.reconcileJob(ctx, cancelled, worker, h.now); err != nil {
+		t.Fatalf("reconcileJob for a stale sibling of a failed registry must be a no-op, got %v", err)
+	}
+	if puts, gets := docs.counts(); puts != 0 || gets != 0 {
+		t.Fatalf("no object write/read may occur for the stale sibling, got puts=%d gets=%d", puts, gets)
+	}
+	if n := feeds.updateCalls(); n != 0 {
+		t.Fatalf("no feed write may occur for the stale sibling, got %d", n)
+	}
+	if n := resolver.resolveCalls(); n != 0 {
+		t.Fatalf("no feed resolution may occur for the stale sibling, got %d", n)
+	}
+	finalJobs, err := h.store.listJobsForRegistry(ctx, reg.ID)
+	if err != nil {
+		t.Fatalf("list jobs after reconcile: %v", err)
+	}
+	for _, j := range finalJobs {
+		if j.State == PublicationStateSucceeded {
+			t.Fatalf("no job of a failed registry may complete, got %+v", j)
+		}
+	}
+
+	// Even long past the lease, nothing is reclaimed.
+	h.advance(h.reconciler.Lease + time.Hour)
+	reclaimed, _, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 10)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if len(reclaimed) != 0 {
+		t.Fatalf("failed registry jobs must never be reclaimed, got %d", len(reclaimed))
+	}
+}
+
+// TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure pins the
+// FIRST material mid-flight window: the registry fails while stage 1 (upload +
+// object-ref persistence) is in flight. The upload and its ref persist, but a
+// registry that has left provisioning must perform NO further network write —
+// the new stage-1/stage-2 lifecycle guard must stop BEFORE the feed publication
+// (and before any verification/completion). The failure is synchronised
+// deterministically by the instrumented object store's post-Put hook — no
+// production hook is added.
+func TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure(t *testing.T) {
+	h := newProvisioningHarness(t)
+	ctx := context.Background()
+	reg := h.createRegistry(t).Registry
+
+	jobs, worker, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 1)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].Kind != PublicationKindAuth {
+		t.Fatalf("expected exactly the auth job, got %+v", jobs)
+	}
+	auth := jobs[0]
+
+	docs := &hookObjectStore{inner: h.uploader}
+	feeds := &hookFeedUpdater{inner: h.feeds}
+	resolver := &hookFeedResolver{inner: h.feedStore}
+	h.reconciler.Documents = docs
+	h.reconciler.Feeds = feeds
+	h.reconciler.ResolveFeeds = resolver
+	// The registry fails WHILE the stage-1 upload is in flight: the upload
+	// still completes and its ref is persisted, so the failure is observed only
+	// AFTER the upload/ref persistence.
+	docs.onPut = func() { _ = h.store.MarkRegistryFailed(ctx, reg.ID) }
+
+	if err := h.reconciler.reconcileJob(ctx, auth, worker, h.now); err != nil {
+		t.Fatalf("reconcileJob must stop cleanly, got %v", err)
+	}
+	puts, gets := docs.counts()
+	if puts != 1 {
+		t.Fatalf("stage 1 upload must have happened exactly once, got %d", puts)
+	}
+	if n := feeds.updateCalls(); n != 0 {
+		t.Fatalf("no feed write may follow a mid-flight registry failure, got %d", n)
+	}
+	if n := resolver.resolveCalls(); n != 0 {
+		t.Fatalf("no feed resolution may follow a mid-flight registry failure, got %d", n)
+	}
+	if gets != 0 {
+		t.Fatalf("no object read-back may follow a mid-flight registry failure, got %d", gets)
+	}
+
+	after, err := h.store.listJobsForRegistry(ctx, reg.ID)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	job := jobByKind(t, after, PublicationKindAuth)
+	if job.ObjectRef == "" {
+		t.Fatal("stage 1 must have persisted the object ref before the failure was observed")
+	}
+	if job.State == PublicationStateSucceeded {
+		t.Fatal("no job may complete after a mid-flight registry failure")
+	}
+	if registry, err := h.store.FindRegistryByID(ctx, reg.ID); err != nil || registry.ProvisioningState != ProvisioningStateFailed {
+		t.Fatalf("registry must be failed, got %+v err %v", registry, err)
+	}
+
+	h.advance(h.reconciler.Lease + time.Hour)
+	reclaimed, _, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 10)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if len(reclaimed) != 0 {
+		t.Fatalf("failed registry jobs must never be reclaimed, got %d", len(reclaimed))
+	}
+}
+
+// TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure pins
+// the SECOND material mid-flight window: the registry fails as the stage-2 feed
+// publication returns. The feed IS published and its ref IS persisted (so the
+// failure is observed only after the feed publication/ref persistence), but the
+// lifecycle guard immediately before the verified read-back path must prevent
+// ALL subsequent verification/completion work. Synchronised by the instrumented
+// feed updater's post-update hook.
+func TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure(t *testing.T) {
+	h := newProvisioningHarness(t)
+	ctx := context.Background()
+	reg := h.createRegistry(t).Registry
+
+	jobs, worker, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 1)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].Kind != PublicationKindAuth {
+		t.Fatalf("expected exactly the auth job, got %+v", jobs)
+	}
+	auth := jobs[0]
+
+	docs := &hookObjectStore{inner: h.uploader}
+	feeds := &hookFeedUpdater{inner: h.feeds}
+	resolver := &hookFeedResolver{inner: h.feedStore}
+	h.reconciler.Documents = docs
+	h.reconciler.Feeds = feeds
+	h.reconciler.ResolveFeeds = resolver
+	// The registry fails as the stage-2 feed publication returns: the feed is
+	// already published, and its ref is persisted before the guard observes the
+	// failure.
+	feeds.onUpdate = func() { _ = h.store.MarkRegistryFailed(ctx, reg.ID) }
+
+	if err := h.reconciler.reconcileJob(ctx, auth, worker, h.now); err != nil {
+		t.Fatalf("reconcileJob must stop cleanly, got %v", err)
+	}
+	puts, gets := docs.counts()
+	if puts != 1 {
+		t.Fatalf("stage 1 upload must have happened exactly once, got %d", puts)
+	}
+	if n := feeds.updateCalls(); n != 1 {
+		t.Fatalf("stage 2 feed publication must have happened exactly once, got %d", n)
+	}
+	if n := resolver.resolveCalls(); n != 0 {
+		t.Fatalf("no verified feed resolution may follow a mid-flight failure, got %d", n)
+	}
+	if gets != 0 {
+		t.Fatalf("no object read-back may follow a mid-flight failure, got %d", gets)
+	}
+
+	after, err := h.store.listJobsForRegistry(ctx, reg.ID)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	job := jobByKind(t, after, PublicationKindAuth)
+	if job.FeedRef == "" {
+		t.Fatal("stage 2 must have persisted the feed ref before the failure was observed")
+	}
+	if job.State == PublicationStateSucceeded {
+		t.Fatal("no job may complete after a mid-flight registry failure")
+	}
+	if registry, err := h.store.FindRegistryByID(ctx, reg.ID); err != nil || registry.ProvisioningState != ProvisioningStateFailed {
+		t.Fatalf("registry must be failed, got %+v err %v", registry, err)
+	}
+
+	h.advance(h.reconciler.Lease + time.Hour)
+	reclaimed, _, err := h.store.ClaimStalePublicationJobs(ctx, h.now, h.reconciler.Lease, 10)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}

@@ -109,6 +109,28 @@ func isBusyOrLocked(err error) bool {
 		strings.Contains(msg, "sqlite_locked")
 }
 
+// SQLite extended result code for a UNIQUE-constraint violation
+// (SQLITE_CONSTRAINT_UNIQUE). See modernc.org/sqlite Error.Code().
+const sqliteCodeConstraintUnique = 2067 // SQLITE_CONSTRAINT | (6 << 8)
+
+// isUniqueConstraintViolation reports whether err is a SQLite UNIQUE-constraint
+// violation. It classifies both the typed modernc.org/sqlite *Error (by the
+// extended result code) and a wrapped/stringified driver error (by the standard
+// "unique constraint" wording), so classification never depends on a single
+// error shape. It deliberately does NOT treat a bare SQLITE_CONSTRAINT (19) as
+// a unique violation: the generic code also covers CHECK/NOT NULL/FK, and only
+// a genuine uniqueness refusal may be classified as claim contention.
+func isUniqueConstraintViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) && se.Code() == sqliteCodeConstraintUnique {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+}
+
 // withWriteTx runs fn inside a SQLite write transaction on ONE pinned
 // connection. Unlike a deferred read→write transaction (which can hit
 // snapshot and lock-upgrade conflicts under concurrent acceptance/revocation),

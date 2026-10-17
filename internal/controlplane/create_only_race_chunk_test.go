@@ -49,6 +49,18 @@ import (
 // classification (ErrFeedAlreadyExists) remains covered, separately and
 // synthetically, by docstore's TestFeedWriterCreateOnlyRace — never claimed
 // here as gateway behaviour.
+//
+// Task 3.11 review round 5 (finding 2): both callers now use the PRODUCTION
+// PublicationID-bearing protocol (a non-empty PublicationID and the derived
+// attempt/operation ID via publish.ComputeCommitAttemptID), exactly as the
+// production internal commit endpoint requires — never the legacy
+// PublicationID-empty path the HTTP handler rejects before the signer is ever
+// reached. The loser is accepted ONLY when it is the precise claim-collision
+// identity (errFeedSignerClaimBusy) or a genuine generation conflict
+// (errFeedSignerGenerationConflict); a generic errFeedSignerBackend that is NOT
+// the precise claim-busy classification fails the test. Publication-execution
+// state is asserted for both callers alongside the signer-operation and
+// feed-created state.
 // ---------------------------------------------------------------------------
 
 // raceSeqIndex is a local copy of the sequence-feed index (8-byte big-endian
@@ -180,24 +192,32 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	})
 	reqA.RegistryID = w.registry.ID
 	reqA.Topic = w.repoTopic
+	// Production protocol: a non-empty PublicationID plus the derived attempt
+	// id. The world above seeded the target document's provenance entry and the
+	// preflight binding under reqA.OperationID ("op-1"), which is reused here as
+	// the stable PublicationID, exactly as the production internal commit
+	// endpoint requires.
+	reqA.PublicationID = reqA.OperationID
+	reqA.OperationID = publish.ComputeCommitAttemptID(reqA.PublicationID, reqA.RegistryID, reqA.Owner, reqA.Topic, reqA.Reference, reqA.ExpectedGeneration)
 
 	// Seed operation B's target on the SAME registry/store: its immutable doc,
 	// its artifact body, and its durable publication binding.
 	reqB := validCommitReq(w.registry.ID, batch)
 	reqB.Owner = "0x" + ownerHex
-	reqB.OperationID = "op-2"
 	reqB.Reference = refHex('d')
 	reqB.Topic = w.repoTopic
+	reqB.PublicationID = "op-2"
 	w.docs.Documents[refHex('d')] = transitionDoc(t, testRepo, 1,
 		map[string]string{"latest": fxB.digest},
-		map[string]spec.TagPublication{"latest": {OperationID: "op-2", Generation: 1, Digest: fxB.digest}},
+		map[string]spec.TagPublication{"latest": {OperationID: reqB.PublicationID, Generation: 1, Digest: fxB.digest}},
 		map[string]spec.ManifestDescriptor{fxB.digest: fxB.manifest},
 		fxB.blobDescs)
 	w.bytes.serve(fxB.manifest.SwarmRef, fxB.body)
-	if _, err := store.ReservePublicationBinding(ctx, "op-2", w.registry.ID,
+	if _, err := store.ReservePublicationBinding(ctx, reqB.PublicationID, w.registry.ID,
 		NormalizePublicationBindingHash(w.registry.ID, "0x"+ownerHex, testRepo, "latest", fxB.digest)); err != nil {
 		t.Fatalf("seed binding op-2: %v", err)
 	}
+	reqB.OperationID = publish.ComputeCommitAttemptID(reqB.PublicationID, reqB.RegistryID, reqB.Owner, reqB.Topic, reqB.Reference, reqB.ExpectedGeneration)
 
 	// The registry owns the postage batch it stamps with.
 	rawBat, err := hex.DecodeString(batch)
@@ -259,9 +279,10 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 
 	// Synchronise both callers before commit, then let the durable claim decide.
 	type outcome struct {
-		opID string
-		ref  string
-		err  error
+		pubID     string
+		attemptID string
+		ref       string
+		err       error
 	}
 	results := make([]outcome, 2)
 	var start sync.WaitGroup
@@ -272,17 +293,24 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 		defer done.Done()
 		start.Wait()
 		_, err := w.signer.Commit(ctx, req)
-		results[i] = outcome{opID: req.OperationID, ref: publish.CanonicalReference(req.Reference), err: err}
+		results[i] = outcome{
+			pubID:     req.PublicationID,
+			attemptID: req.OperationID,
+			ref:       publish.CanonicalReference(req.Reference),
+			err:       err,
+		}
 	}
 	go run(0, reqA)
 	go run(1, reqB)
 	start.Done()
 	done.Wait()
 
-	// Exactly one create succeeds; the other gets one of the two precise
-	// supported loser classes (a claim collision -> backend-retryable, or a
-	// genuine generation race) — never the unrelated permanent operation-ID
-	// errFeedSignerConflict class, never a success.
+	// Exactly one create succeeds; the other gets EXACTLY one of the two
+	// precise supported loser classes (the durable claim collision
+	// errFeedSignerClaimBusy, or a genuine generation race
+	// errFeedSignerGenerationConflict) — never the unrelated permanent
+	// operation-ID errFeedSignerConflict class, never a generic backend error,
+	// never a success.
 	successes := 0
 	var loser *outcome
 	for i := range results {
@@ -301,8 +329,12 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	if errors.Is(loser.err, errFeedSignerConflict) {
 		t.Fatalf("loser must not be the unrelated operation-ID conflict class, got %v", loser.err)
 	}
-	if !errors.Is(loser.err, errFeedSignerBackend) && !errors.Is(loser.err, errFeedSignerGenerationConflict) {
-		t.Fatalf("loser must be a claim collision (backend) or a generation race, got %v", loser.err)
+	// The loser must be EXACTLY one of the two precise supported classes: the
+	// durable claim collision (errFeedSignerClaimBusy) or a genuine generation
+	// conflict (errFeedSignerGenerationConflict). A generic backend error that
+	// is not the precise claim-busy classification must fail.
+	if !errors.Is(loser.err, errFeedSignerClaimBusy) && !errors.Is(loser.err, errFeedSignerGenerationConflict) {
+		t.Fatalf("loser must be the precise claim collision (errFeedSignerClaimBusy) or a generation race (errFeedSignerGenerationConflict), got %v", loser.err)
 	}
 
 	// The durable (registry, topic) claim admitted exactly ONE actual network
@@ -335,20 +367,39 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 
 	// Durable state agrees with the published winner: exactly one signer
 	// operation is succeeded (carrying the feed ref); the loser stays pending.
-	stateA, err := store.GetFeedSignerOperation(ctx, "op-1")
-	if err != nil {
-		t.Fatalf("load op-1: %v", err)
+	// Operations are keyed by the DERIVED attempt id (the production wire
+	// identity), not the PublicationID.
+	states := map[string]FeedSignerOperation{}
+	for _, o := range results {
+		state, err := store.GetFeedSignerOperation(ctx, o.attemptID)
+		if err != nil {
+			t.Fatalf("load operation %s: %v", o.attemptID, err)
+		}
+		states[o.attemptID] = state
 	}
-	stateB, err := store.GetFeedSignerOperation(ctx, "op-2")
-	if err != nil {
-		t.Fatalf("load op-2: %v", err)
+	if states[winner.attemptID].State != FeedSignerOpSucceeded {
+		t.Fatalf("winner operation %s must be succeeded, got %q", winner.attemptID, states[winner.attemptID].State)
 	}
-	ops := map[string]FeedSignerOperation{"op-1": stateA, "op-2": stateB}
-	if ops[winner.opID].State != FeedSignerOpSucceeded {
-		t.Fatalf("winner operation %s must be succeeded, got %q", winner.opID, ops[winner.opID].State)
+	if states[loser.attemptID].State != FeedSignerOpPending {
+		t.Fatalf("losing operation %s must stay pending, got %q", loser.attemptID, states[loser.attemptID].State)
 	}
-	if ops[loser.opID].State != FeedSignerOpPending {
-		t.Fatalf("losing operation %s must stay pending, got %q", loser.opID, ops[loser.opID].State)
+
+	// Publication-execution state agrees too: the winner's logical publication
+	// terminated succeeded under exactly its attempt id; the loser's did NOT.
+	execs := map[string]PublicationExecution{}
+	for _, o := range results {
+		exec, err := store.GetPublicationExecution(ctx, o.pubID)
+		if err != nil {
+			t.Fatalf("load publication execution %s: %v", o.pubID, err)
+		}
+		execs[o.pubID] = exec
+	}
+	winnerExec := execs[winner.pubID]
+	if winnerExec.State != PublicationExecutionSucceeded || winnerExec.AttemptID != winner.attemptID {
+		t.Fatalf("winner publication execution must be succeeded under attempt %s, got %+v", winner.attemptID, winnerExec)
+	}
+	if execs[loser.pubID].State == PublicationExecutionSucceeded {
+		t.Fatalf("losing publication execution must not be succeeded, got %+v", execs[loser.pubID])
 	}
 
 	// The durable create record is DONE at the winner's reference.

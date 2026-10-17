@@ -42,6 +42,19 @@ var (
 	errFeedSignerConflict = errors.New("feed commit operation conflict")
 	// errFeedSignerBackend: 503 (dependency/gateway/datastore failure).
 	errFeedSignerBackend = errors.New("feed signing service backend failure")
+	// errFeedSignerClaimBusy is an INTERNAL, precise classification of the
+	// durable (registry, topic) claim contention: a DISTINCT operation already
+	// holds the LIVE processing slot for this repository feed, so this caller
+	// lost the claim and must never perform the network/key work. It is
+	// DELIBERATELY absent from mapFeedSignerError, so it stays on the default
+	// data-free 503 backend class exactly as an unclassified backend error
+	// would — the external HTTP mapping and its generic body are UNCHANGED.
+	// It exists solely so an internal caller (or a test) can identify the
+	// contention branch deterministically instead of accepting any error that
+	// happens to wrap errFeedSignerBackend. It is wrapped ALONGSIDE (never
+	// instead of) errFeedSignerBackend, so errors.Is still reports the coarse
+	// backend class too.
+	errFeedSignerClaimBusy = errors.New("repository feed claim is held by another operation")
 	// errFeedSignerStampPolicyStale: retryable (falls through to the generic
 	// 503 backend mapping in mapFeedSignerError). Round 6A / Important 1: a
 	// fresh, authoritative reconciliation of the stamp policy — performed
@@ -316,8 +329,11 @@ func (s *FeedSigner) reserveAndRunClaim(ctx context.Context, req publish.FeedCom
 				// The partial-unique (registry, topic) gate refused this
 				// operation: a DISTINCT operation already owns the repository
 				// feed's processing slot (or a genuine DB failure). Either way
-				// we are the loser and must NEVER update. Retryable.
-				return publish.FeedCommitResult{}, fmt.Errorf("%w: claim: %v", errFeedSignerBackend, cerr)
+				// we are the loser and must NEVER update. Retryable. The
+				// precise claim-busy sentinel (when it is the contention cause)
+				// is preserved in the chain via %w, alongside the coarse
+				// backend class, so the contention branch is identifiable.
+				return publish.FeedCommitResult{}, fmt.Errorf("%w: claim: %w", errFeedSignerBackend, cerr)
 			}
 			if won {
 				return s.runSignedCommit(ctx, req, reqHash, token, signFn)
@@ -342,7 +358,7 @@ func (s *FeedSigner) reserveAndRunClaim(ctx context.Context, req publish.FeedCom
 			leaseUntil := time.Now().UTC().Add(feedSignerLeaseDuration)
 			won, cerr := s.Store.ClaimFeedSignerOperation(ctx, req.OperationID, reqHash, token, leaseUntil)
 			if cerr != nil {
-				return publish.FeedCommitResult{}, fmt.Errorf("%w: reclaim: %v", errFeedSignerBackend, cerr)
+				return publish.FeedCommitResult{}, fmt.Errorf("%w: reclaim: %w", errFeedSignerBackend, cerr)
 			}
 			if won {
 				return s.runSignedCommit(ctx, req, reqHash, token, signFn)
