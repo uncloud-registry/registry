@@ -1,7 +1,13 @@
 # Subsystem 4: Control plane API (registries, funding, batches, roles, invites)
 
-Status: draft for review. Depends on subsystems 1 to 3. UI behaviour follows the approved mockups
+Status: approved for implementation on 2026-10-17. Depends on subsystems 1 to 3. UI behaviour follows the approved mockups
 (`.superpowers/brainstorm/`, gitignored): dashboard layout C, funding flow A (presets), roles A.
+
+Implementation plan: `docs/superpowers/plans/2026-10-17-phase-4-control-plane.md`.
+
+Live Sepolia, funded Bee, deployment and spending checks are Phase 6 work. Phase 4 uses pinned
+contract ABIs, scripted JSON-RPC, a simulated backend and a local Bee-compatible chunk HTTP
+harness. None of those local tests are evidence of real postage economics, propagation or routing.
 
 ## Goal
 
@@ -45,7 +51,12 @@ and a retry action) from any step after `created`.
 6. `ready`.
 
 Each step is persisted before it runs and is idempotent on retry. The buy step records the
-transaction hash before waiting for the receipt, so a crash never buys twice.
+signed raw transaction, transaction hash and nonce before broadcast. A retry rebroadcasts the
+identical transaction and checks its receipt, so a crash never allocates a second nonce or buys
+twice.
+
+The existing encrypted feed-owner key is also the registry wallet and postage-batch owner. Phase 4
+does not introduce a second private key.
 
 ## Chain access
 
@@ -68,8 +79,9 @@ Inputs: size preset, duration preset, redundancy level (NONE or MEDIUM for v1).
   rule from subsystem 2 (fullest-bucket utilization, not 2^depth) and the redundancy overhead.
   The capacity rule needs a number the plan must fix: usable chunks per depth as a fraction of
   2^depth. It is not 100%, because buckets fill unevenly. I have not computed that fraction here.
-- `initialBalance` (per chunk) = `lastPrice * blocksForDuration`, never below the contract's
-  minimum (`lastPrice * minimumValidityBlocks`). `blocksForDuration = seconds / blockTime`.
+- `initialBalance` (per chunk) = `lastPrice * blocksForDuration`, and must be strictly greater than
+  the contract minimum (`lastPrice * minimumValidityBlocks`), matching Bee v2.8.2's create-batch
+  guard. `blocksForDuration = ceil(seconds / configuredBlockTime)`.
 - `totalBZZ = initialBalance * 2^depth`. Gas: two transactions (approve and createBatch); estimate
   with `eth_estimateGas` and a margin, quoted in the chain's native token.
 - The quote is valid for a short window, since `lastPrice` changes. The server recomputes before
@@ -112,8 +124,10 @@ Four roles per registry: `admin`, `maintainer`, `writer`, `reader`.
 | reader | yes | no | no | no | no |
 
 - The owner is the first admin and cannot be demoted or removed. An admin cannot demote the owner.
-- The role is the source of truth in the database; the signed auth policy document is derived
-  from it and republished on every role change (subsystem 3 write path, single writer).
+- The role is the source of truth in the database. Registry tokens use the stable `user:<id>`
+  subject. The signed auth and stamp policy documents list those user subjects according to their
+  current role and are republished on every membership or role change through the existing durable
+  single-writer publication path.
 - The existing `can_pull` and `can_push` columns map to roles for migration. `Create repo` is new
   and has no equivalent today.
 - A policy publish failure leaves the database role changed and the policy stale. The UI shows
@@ -141,8 +155,8 @@ Four roles per registry: `admin`, `maintainer`, `writer`, `reader`.
 ## Auth and API conventions
 
 - Dashboard API under `/api/v1` with the existing session cookie. CSRF protection on state
-  changes (the server-rendered UI has this today; the SPA needs it kept, for example a header
-  token tied to the session). Exact scheme is a plan item.
+  changes uses the existing session-bound CSRF claim and `X-CSRF-Token` header. A session bootstrap
+  endpoint returns the current public user and CSRF token to the same-origin SPA.
 - The registry-to-controlplane internal API (`/internal/v1`, subsystem 2) stays on its own
   credential and is never served on the public listener.
 - Authorization checks run server-side per endpoint against the role table above.
@@ -167,14 +181,17 @@ Four roles per registry: `admin`, `maintainer`, `writer`, `reader`.
   mailer test double and a TLS-required check mirroring Mendikot's tests.
 - Quote: depth and balance math against hand-computed cases, minimum-validity floor, stale quote.
 
-## Open items to verify during the plan, not assumed here
+## Resolved implementation decisions
 
-1. Contract read for a batch's remaining balance. Bee reads it from event-synced state, not a
-   contract getter I found in its source. The postage stamp contract may expose a getter
-   (`remainingBalance`); I have not checked the contract ABI at the deployed address.
-2. Whether `eth_estimateGas` for `createBatch` is stable enough to quote, or needs a fixed margin
-   from Bee's own gas limit config.
-3. Blocks per second on the target chain (Gnosis and Sepolia differ), needed for the duration to
-   blocks conversion. Should be config, not constants.
-4. Whether any step needs the key's nonce serialized across concurrent buy and top-up requests
-   on one registry. Assume one chain operation in flight per registry until checked.
+1. The pinned postage ABI exposes `batches(bytes32)`, returning owner, depth, bucket depth,
+   immutable flag, normalised balance and last-updated block. Remaining balance is calculated from
+   that result, current block and current price using Bee's event-state arithmetic.
+2. Gas is estimated separately for approve and create/top-up, then a configured basis-point margin
+   is applied. The estimate and margin are returned separately. Real-network adequacy is a Phase 6
+   acceptance check.
+3. Block time is required deployment configuration in seconds; it is never inferred from a chain
+   name or compiled as a network constant.
+4. One durable chain operation may be active per registry. Its nonce and signed raw transaction are
+   persisted before broadcast, serializing buys and top-ups and making retries byte-identical.
+5. Phase 4 performs no live Sepolia probe. Contract-address and RPC compatibility, real gas margins,
+   funded purchase/top-up and receipt behavior are verified in Phase 6 with explicit approval.

@@ -99,19 +99,22 @@ Spec: metadata-layer. Depends on Phases 1 and 2.1 to 2.5.
 
 Spec: controlplane-api. Depends on Phases 2 and 3.
 
-- 4.1 Chain client (balances, receipts, `lastPrice`, `minimumValidityBlocks`, event decode), with
-  recorded-response tests.
-- 4.2 Resolve spec open items 1 to 4 by probing Sepolia: remaining-balance getter, gas estimates,
-  block time, nonce handling. Record results in the spec before building the buy step.
-- 4.3 Quote function (depth, balance, gas, redundancy overhead). Needs the usable-capacity fraction
-  of 2^depth measured by simulation: fill a depth-20 issuer with random addresses until the first
-  bucket fills, repeat, record the distribution. The plan's number comes from that run.
-- 4.4 Lifecycle state machine and migration from the `provisioning` states, including moving the
-  bootstrap outbox jobs after the buy.
-- 4.5 Buy and top-up steps with the persisted-hash rule.
-- 4.6 Roles, derived auth policy, republish on change, pending-policy state.
-- 4.7 SMTP sender port, invite email, delivery status, resend, manual fallback.
-- 4.8 `/api/v1` endpoints, CSRF scheme, server-side authorization per role.
+Detailed plan: `2026-10-17-phase-4-control-plane.md`.
+
+- 4.0 Reusable Bee-compatible chunk HTTP harness for deterministic local integration tests.
+- 4.1 Chain configuration, pinned ABI codec and read client, with scripted-response tests.
+- 4.2 Local capacity simulation and quote engine (depth, balance, gas, redundancy overhead).
+- 4.3 Lifecycle, role, invite-delivery and chain-operation schema migration.
+- 4.4 Persisted signed-transaction executor: raw transaction, hash and nonce stored before broadcast.
+- 4.5 Funding, batch purchase and delayed bootstrap-publication lifecycle.
+- 4.6 Stamp inventory, expiry, top-up and explicit repository creation.
+- 4.7 Four-role matrix, user-subject policy derivation and durable republish-on-change.
+- 4.8 SMTP invite delivery, manual fallback and token-rotating resend.
+- 4.9 Versioned `/api/v1` endpoints, existing session-bound CSRF and server-side authorization.
+- 4.10 Full local control-plane/registry round trip through the chunk harness.
+
+The earlier live-Sepolia probe is moved to Phase 6. Phase 4 performs no deployment, funded-node
+access, chain transaction or spending.
 
 ## Phase 5: Dashboard
 
