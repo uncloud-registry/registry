@@ -410,9 +410,20 @@ func TestSOCStampValidatedAgainstSOCAddress(t *testing.T) {
 	}
 }
 
+// uppercaseHex returns s with every letter upper-cased, failing if s has no
+// lowercase letter (which would make the uppercase rejection test vacuous).
+func uppercaseHex(t *testing.T, name, s string) string {
+	t.Helper()
+	u := strings.ToUpper(s)
+	if u == s {
+		t.Fatalf("precondition: %s %q has no lowercase letter to upper-case", name, s)
+	}
+	return u
+}
+
 func TestSOCRouteRejected(t *testing.T) {
 	s, signer, opts := newHarness(t)
-	id := bytes.Repeat([]byte{0x09}, swarm.HashSize)
+	id := bytes.Repeat([]byte{0xab}, swarm.HashSize)
 	sch := signedSOC(t, signer, id, []byte("soc malformed route"))
 	validPath, body := socRequestParts(t, sch)
 	stamp := stampHeaderValue(t, stampFor(t, signer, opts.BatchID, sch.Address()))
@@ -423,13 +434,17 @@ func TestSOCRouteRejected(t *testing.T) {
 	sigHex := hex.EncodeToString(func() []byte { o, _ := soc.FromChunk(sch); return o.Signature() }())
 
 	cases := map[string]string{
-		"missing id":        base + "?sig=" + sigHex,
-		"extra segment":     base + "/" + idHex + "/extra?sig=" + sigHex,
-		"short owner":       "/soc/" + ownerHex[:38] + "/" + idHex + "?sig=" + sigHex,
-		"short id":          base + "/" + idHex[:62] + "?sig=" + sigHex,
-		"short signature":   "/soc/" + ownerHex + "/" + idHex + "?sig=" + sigHex[:128],
-		"missing signature": "/soc/" + ownerHex + "/" + idHex,
-		"repeated sig":      "/soc/" + ownerHex + "/" + idHex + "?sig=" + sigHex + "&sig=" + sigHex,
+		"missing id":            base + "?sig=" + sigHex,
+		"extra segment":         base + "/" + idHex + "/extra?sig=" + sigHex,
+		"short owner":           "/soc/" + ownerHex[:38] + "/" + idHex + "?sig=" + sigHex,
+		"short id":              base + "/" + idHex[:62] + "?sig=" + sigHex,
+		"short signature":       "/soc/" + ownerHex + "/" + idHex + "?sig=" + sigHex[:128],
+		"missing signature":     "/soc/" + ownerHex + "/" + idHex,
+		"repeated sig":          "/soc/" + ownerHex + "/" + idHex + "?sig=" + sigHex + "&sig=" + sigHex,
+		"uppercase owner":       "/soc/" + uppercaseHex(t, "owner", ownerHex) + "/" + idHex + "?sig=" + sigHex,
+		"uppercase id":          "/soc/" + ownerHex + "/" + uppercaseHex(t, "id", idHex) + "?sig=" + sigHex,
+		"uppercase signature":   "/soc/" + ownerHex + "/" + idHex + "?sig=" + uppercaseHex(t, "signature", sigHex),
+		"extra query parameter": "/soc/" + ownerHex + "/" + idHex + "?sig=" + sigHex + "&extra=1",
 	}
 	for name, path := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -526,6 +541,77 @@ func TestRequestRecording(t *testing.T) {
 	got[0].Path = "mutated"
 	if again := s.Requests(); again[0].Path != "/chunks" {
 		t.Fatal("Requests returned an aliased slice")
+	}
+}
+
+// waitForRequests polls until at least n requests are visible or d elapses.
+func waitForRequests(s *Server, n int, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for len(s.Requests()) < n {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return true
+}
+
+// TestRequestRecordingArrivalOrder proves Requests is ordered by arrival, not
+// completion: a slow first request reserves its slot on entry, well before the
+// slot's delay elapses, so it precedes a fast second request that finishes
+// first. Waiting for the reservation (not completion) makes the test fail when
+// recording happens only after handling.
+func TestRequestRecordingArrivalOrder(t *testing.T) {
+	s, signer, opts := newHarness(t)
+	s.SetFault(Fault{
+		Method:     http.MethodPost,
+		PathPrefix: "/chunks",
+		After:      0,
+		Delay:      2 * time.Second,
+		Status:     http.StatusServiceUnavailable,
+	})
+
+	ch := mustCAC(t, []byte("slow first"))
+	st := stampFor(t, signer, opts.BatchID, ch.Address())
+	slow := newRequest(t, http.MethodPost, s.URL()+"/chunks", ch.Data())
+	slow.Header.Set("Swarm-Postage-Stamp", stampHeaderValue(t, st))
+	slow.Header.Set("Swarm-Deferred-Upload", "false")
+
+	slowStatus := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(slow)
+		if err != nil {
+			slowStatus <- -1
+			return
+		}
+		resp.Body.Close()
+		slowStatus <- resp.StatusCode
+	}()
+
+	// The slow handler must reserve its arrival slot long before its 2s delay
+	// ends; 500ms is far above handler-entry latency and far below the delay.
+	if !waitForRequests(s, 1, 500*time.Millisecond) {
+		t.Fatal("in-flight request did not reserve a request-log slot on entry")
+	}
+
+	fastAddr := hex.EncodeToString(bytes.Repeat([]byte{0x0c}, swarm.HashSize))
+	fast := doRequest(t, newRequest(t, http.MethodGet, s.URL()+"/chunks/"+fastAddr, nil))
+	if fast.StatusCode != http.StatusNotFound {
+		t.Fatalf("fast GET status = %d, want 404", fast.StatusCode)
+	}
+	if got := <-slowStatus; got != http.StatusServiceUnavailable {
+		t.Fatalf("slow POST status = %d, want 503", got)
+	}
+
+	reqs := s.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("recorded %d requests, want 2", len(reqs))
+	}
+	if reqs[0].Method != http.MethodPost || reqs[0].Path != "/chunks" {
+		t.Fatalf("request 0 = %s %s, want the slow POST first (arrival order)", reqs[0].Method, reqs[0].Path)
+	}
+	if reqs[1].Method != http.MethodGet {
+		t.Fatalf("request 1 = %s %s, want the fast GET second", reqs[1].Method, reqs[1].Path)
 	}
 }
 

@@ -159,15 +159,12 @@ func (s *Server) applyFault(w http.ResponseWriter, r *http.Request) (int, bool) 
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	// Reserve the request-log slot on entry so Requests stays in arrival order
+	// even when a later request completes first.
+	idx := s.beginRequest(r)
+
 	body, tooLarge := readBody(r)
-	rec := Request{
-		Method:         r.Method,
-		Path:           r.URL.Path,
-		RawQuery:       r.URL.RawQuery,
-		DeferredUpload: r.Header.Get(deferredHeader),
-		StampHeader:    r.Header.Get(stampHeader),
-		BodyLength:     len(body),
-	}
+	s.setBodyLength(idx, len(body))
 
 	var status int
 	switch {
@@ -181,8 +178,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		status = writeStatus(w, http.StatusNotFound)
 	}
 
-	rec.Status = status
-	s.record(rec)
+	s.setStatus(idx, status)
 }
 
 // putCAC validates and persists a content-addressed chunk. Any rejection occurs
@@ -283,8 +279,31 @@ func (s *Server) store(ch swarm.Chunk) {
 	s.mu.Unlock()
 }
 
-func (s *Server) record(rec Request) {
+// beginRequest appends an arrival-ordered request-log entry and returns its
+// index for later BodyLength and Status updates.
+func (s *Server) beginRequest(r *http.Request) int {
+	rec := Request{
+		Method:         r.Method,
+		Path:           r.URL.Path,
+		RawQuery:       r.URL.RawQuery,
+		DeferredUpload: r.Header.Get(deferredHeader),
+		StampHeader:    r.Header.Get(stampHeader),
+	}
 	s.mu.Lock()
 	s.requests = append(s.requests, rec)
+	idx := len(s.requests) - 1
+	s.mu.Unlock()
+	return idx
+}
+
+func (s *Server) setBodyLength(idx, n int) {
+	s.mu.Lock()
+	s.requests[idx].BodyLength = n
+	s.mu.Unlock()
+}
+
+func (s *Server) setStatus(idx, status int) {
+	s.mu.Lock()
+	s.requests[idx].Status = status
 	s.mu.Unlock()
 }

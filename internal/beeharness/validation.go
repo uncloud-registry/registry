@@ -84,8 +84,9 @@ func (s *Server) validateStamp(raw []byte, addr swarm.Address) (*postage.Stamp, 
 	return &st, true
 }
 
-// parseSOCRoute requires /soc/{20-byte owner}/{32-byte id} with exactly one
-// sig query parameter of 65 bytes.
+// parseSOCRoute requires /soc/{20-byte owner}/{32-byte id} whose owner, id and
+// sig are canonical lowercase hex, and exactly one sig query parameter with
+// exactly one value and no other query keys.
 func parseSOCRoute(path string, q url.Values) (owner, id, sig []byte, ok bool) {
 	rest, found := strings.CutPrefix(path, socPath+"/")
 	if !found {
@@ -95,28 +96,28 @@ func parseSOCRoute(path string, q url.Values) (owner, id, sig []byte, ok bool) {
 	if len(parts) != 2 {
 		return nil, nil, nil, false
 	}
-	owner, err := hex.DecodeString(parts[0])
-	if err != nil || len(owner) != common.AddressLength {
+	if !isCanonicalHex(parts[0], common.AddressLength) || !isCanonicalHex(parts[1], swarm.HashSize) {
 		return nil, nil, nil, false
 	}
-	id, err = hex.DecodeString(parts[1])
-	if err != nil || len(id) != swarm.HashSize {
+	// Reject any query that is not exactly {sig: [one value]}: extra keys or a
+	// repeated sig must not be smuggled past the canonical single-signature
+	// contract.
+	if len(q) != 1 {
 		return nil, nil, nil, false
 	}
 	sigs := q["sig"]
-	if len(sigs) != 1 {
+	if len(sigs) != 1 || !isCanonicalHex(sigs[0], socSignatureSize) {
 		return nil, nil, nil, false
 	}
-	sig, err = hex.DecodeString(sigs[0])
-	if err != nil || len(sig) != socSignatureSize {
-		return nil, nil, nil, false
-	}
+	owner, _ = hex.DecodeString(parts[0])
+	id, _ = hex.DecodeString(parts[1])
+	sig, _ = hex.DecodeString(sigs[0])
 	return owner, id, sig, true
 }
 
-// isLowercaseHex64 reports whether s is exactly 64 lowercase hex characters.
-func isLowercaseHex64(s string) bool {
-	if len(s) != 64 {
+// isCanonicalHex reports whether s is exactly 2*n lowercase hex characters.
+func isCanonicalHex(s string, n int) bool {
+	if len(s) != 2*n {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -127,4 +128,9 @@ func isLowercaseHex64(s string) bool {
 		return false
 	}
 	return true
+}
+
+// isLowercaseHex64 reports whether s is exactly 64 lowercase hex characters.
+func isLowercaseHex64(s string) bool {
+	return isCanonicalHex(s, swarm.HashSize)
 }
