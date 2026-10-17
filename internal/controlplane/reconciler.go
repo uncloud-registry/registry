@@ -3,6 +3,7 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -192,6 +193,16 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return fmt.Errorf("reconcile: loaded registry %d does not match job registry %d", reg.ID, job.RegistryID)
 	}
 
+	// Lifecycle revalidation: this job may have been claimed BEFORE its registry
+	// failed (e.g. a sibling job hit the bounded terminal rule and atomically
+	// failed the registry). A registry that is no longer provisioning must never
+	// bootstrap, publish, or complete on behalf of this job: perform no network
+	// write and stop. Its job is terminally cancelled by the same atomic step
+	// (FailPublicationJob), so it is never reclaimed either.
+	if reg.ProvisioningState != ProvisioningStateProvisioning {
+		return nil
+	}
+
 	// Stages 1 and 2 are the control plane's OWN bootstrap publication. The
 	// registry is still 'provisioning' by construction here (it is marked ready
 	// only after BOTH jobs complete verified read-back, further below), so the
@@ -233,6 +244,18 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		job.FeedRef = feed
 	}
 
+	// Revalidate immediately before the verified read-back/completion path. The
+	// registry may have failed while stages 1-2 were in flight (a sibling's
+	// terminal failure atomically fails the registry and cancels this job). A
+	// non-provisioning registry must not verify or complete a job.
+	ok, err := r.stillProvisioning(ctx, job.RegistryID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
 	// Stage 3 — verified feed resolution: the feed MUST independently resolve
 	// to exactly the object ref the job uploaded. This is the explicit
 	// feed read-back that closes the no-op/wrong/overwritten-updater gap:
@@ -257,7 +280,23 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return r.failRetryable(ctx, job, worker, now, "read-back mismatch")
 	}
 
+	// Final revalidation immediately before completion: never complete a job
+	// whose registry has since left provisioning.
+	ok, err = r.stillProvisioning(ctx, job.RegistryID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
 	if err := r.Store.CompletePublicationJob(ctx, job.ID, worker, now); err != nil {
+		if errors.Is(err, errLostClaim) {
+			// The claim was legitimately lost: the job was terminally cancelled
+			// by its registry's failure, or reclaimed by a newer worker. Stop
+			// without reporting completion; this is not a fatal condition.
+			return nil
+		}
 		return fmt.Errorf("reconcile: complete job: %w", err)
 	}
 
@@ -274,21 +313,26 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	return nil
 }
 
+// stillProvisioning reports whether the registry is still in the provisioning
+// state, re-reading it fresh so a registry that failed mid-flight is observed.
+func (r *Reconciler) stillProvisioning(ctx context.Context, registryID int64) (bool, error) {
+	reg, err := r.Store.FindRegistryByID(ctx, registryID)
+	if err != nil {
+		return false, fmt.Errorf("reconcile: reload registry %d: %w", registryID, err)
+	}
+	return reg.ProvisioningState == ProvisioningStateProvisioning, nil
+}
+
 // failRetryable records a retryable failure with a sanitized LastError (a
-// fixed coarse class, never payload/secret/internal response body), applies the
-// bounded backoff, and marks the registry 'failed' only when the bounded
-// attempts rule is hit. It returns nil so a retryable failure is not a fatal
-// reconciler error.
+// fixed coarse class, never payload/secret/internal response body) and applies
+// the bounded backoff. When the bounded attempts rule is hit, FailPublicationJob
+// atomically fails the registry AND terminally cancels its still-open sibling
+// jobs in one transaction, so there is nothing left to do here. It returns nil
+// so a retryable failure is not a fatal reconciler error.
 func (r *Reconciler) failRetryable(ctx context.Context, job PublicationJob, worker string, now time.Time, class string) error {
 	safe := sanitizeFailureClass(class)
-	terminal, err := r.Store.FailPublicationJob(ctx, job.ID, worker, now, r.MaxAttempts, r.BackoffBase, r.BackoffMax, safe)
-	if err != nil {
+	if _, err := r.Store.FailPublicationJob(ctx, job.ID, worker, now, r.MaxAttempts, r.BackoffBase, r.BackoffMax, safe); err != nil {
 		return fmt.Errorf("reconcile: persist failure: %w", err)
-	}
-	if terminal {
-		if err := r.Store.MarkRegistryFailed(ctx, job.RegistryID); err != nil {
-			return err
-		}
 	}
 	return nil
 }

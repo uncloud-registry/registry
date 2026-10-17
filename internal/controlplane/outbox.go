@@ -74,6 +74,12 @@ var (
 	errReadBackMismatch = errors.New("publication read-back did not match expected content")
 )
 
+// siblingCancelledError is the fixed, data-free failure class persisted on a
+// sibling publication job that is terminally cancelled because its registry
+// provisioning failed (see FailPublicationJob). It carries no payload, secret,
+// or external response body.
+const siblingCancelledError = "registry provisioning failed"
+
 // errReconcilerNotConfigured is the data-free, fail-closed error returned by
 // RunOnce (and NewReconciler) when the reconciler is missing any dependency it
 // needs to publish and verify a job (store, documents, feeds, or feed
@@ -326,10 +332,17 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 
 	var claimed []PublicationJob
 	err = s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
-		rows, err := c.QueryContext(ctx, `select id from registry_publication_jobs
-			where (state = 'pending' and next_attempt_at <= ?)
-			   or (state = 'claimed' and claimed_until <= ?)
-			order by id asc limit ?`, nowText, nowText, limit)
+		// Only jobs belonging to a registry that is STILL provisioning are
+		// eligible. A registry whose provisioning failed has had its remaining
+		// jobs terminally cancelled by FailPublicationJob; the join here is the
+		// second line of defense so no non-provisioning registry's job is ever
+		// claimed or reclaimed, even if a stray pending/claimed row survives.
+		rows, err := c.QueryContext(ctx, `select j.id from registry_publication_jobs j
+			join registries r on r.id = j.registry_id
+			where r.provisioning_state = 'provisioning'
+			  and ((j.state = 'pending' and j.next_attempt_at <= ?)
+			    or (j.state = 'claimed' and j.claimed_until <= ?))
+			order by j.id asc limit ?`, nowText, nowText, limit)
 		if err != nil {
 			return err
 		}
@@ -350,8 +363,10 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 		for _, id := range ids {
 			res, err := c.ExecContext(ctx, `update registry_publication_jobs
 				set state = 'claimed', claimed_by = ?, claimed_until = ?, last_error = ''
-				where id = ? and ((state = 'pending' and next_attempt_at <= ?)
-				              or (state = 'claimed' and claimed_until <= ?))`,
+				where id = ?
+				  and registry_id in (select id from registries where provisioning_state = 'provisioning')
+				  and ((state = 'pending' and next_attempt_at <= ?)
+				    or (state = 'claimed' and claimed_until <= ?))`,
 				worker, untilText, id, nowText, nowText)
 			if err != nil {
 				return err
@@ -406,15 +421,22 @@ func (s *Store) CompletePublicationJob(ctx context.Context, jobID int64, worker 
 // increments the attempt count, schedules the next attempt with bounded
 // exponential backoff, and applies the terminal rule (state becomes 'failed'
 // once attempts reach maxAttempts). It is conditional on ownership. Returns
-// terminal=true when the job exhausts attempts, and the caller then marks the
-// registry 'failed' — the only explicit bounded path to terminal provisioning
-// failure. LastError holds only a sanitized class string (never payload,
-// secrets, or internal response body).
+// terminal=true when the job exhausts attempts.
+//
+// When the job reaches terminal failure the registry transition to 'failed'
+// AND the terminal cancellation of every still-open sibling job (pending or
+// claimed) for that registry happen in the SAME write transaction. That makes
+// registry provisioning failure a single atomic state-machine step: there is no
+// crash window in which the registry is failed but a sibling remains claimable
+// or able to publish/complete. Cancelled siblings are written with a fixed,
+// data-free failure class and cleared ownership (preserving the schema's
+// terminal-failed coherence).
 func (s *Store) FailPublicationJob(ctx context.Context, jobID int64, worker string, now time.Time, maxAttempts int, backoffBase, backoffMax time.Duration, safeErr string) (bool, error) {
 	var terminal bool
 	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		var attempts int
-		if err := c.QueryRowContext(ctx, `select attempts from registry_publication_jobs where id = ? and state = 'claimed' and claimed_by = ?`, jobID, worker).Scan(&attempts); err != nil {
+		var registryID int64
+		if err := c.QueryRowContext(ctx, `select attempts, registry_id from registry_publication_jobs where id = ? and state = 'claimed' and claimed_by = ?`, jobID, worker).Scan(&attempts, &registryID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return errLostClaim
 			}
@@ -440,6 +462,24 @@ func (s *Store) FailPublicationJob(ctx context.Context, jobID int64, worker stri
 		}
 		if n != 1 {
 			return errLostClaim
+		}
+		if !terminal {
+			return nil
+		}
+		// Terminal: atomically fail the registry (only from 'provisioning', so a
+		// registry that already reached a terminal state is left untouched) ...
+		if _, err := c.ExecContext(ctx, `update registries
+			set provisioning_state = 'failed'
+			where id = ? and provisioning_state = 'provisioning'`, registryID); err != nil {
+			return err
+		}
+		// ... and terminally cancel every other still-open sibling job for the
+		// registry in the same transaction. succeeded siblings are terminal and
+		// excluded; the just-failed current job is already 'failed' and excluded.
+		if _, err := c.ExecContext(ctx, `update registry_publication_jobs
+			set state = 'failed', last_error = ?, claimed_by = '', claimed_until = null, completed_at = null
+			where registry_id = ? and state in ('pending', 'claimed')`, siblingCancelledError, registryID); err != nil {
+			return err
 		}
 		return nil
 	})

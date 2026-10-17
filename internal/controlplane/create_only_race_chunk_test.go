@@ -2,14 +2,19 @@ package controlplane
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
+	"github.com/ethersphere/bee/v2/pkg/feeds"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
@@ -26,50 +31,122 @@ import (
 // the chunk backend (chunkstore.Memory), exercising the REAL FeedSigner and
 // the production ChunkRegistryFeedUpdater — no Bee node, no network.
 //
-// Task 3.11 review round 3 (finding 3): round 2's test fabricated first-wins
-// gateway semantics (a contested store that DROPS the second same-address SOC
-// write) and raced TWO independent databases — neither is a supported
-// production configuration (live gateways give no first-writer-wins slot for a
-// single-owner chunk, and production enforces one process/database). It did not
-// prove a real guarantee. This version exercises the SUPPORTED path instead:
-// ONE file-backed database with two independent Store handles (process-like),
-// driven by the ONE production-shared stamper/updater, with independent commit
-// callers synchronised before commit but not serialised by the test. A counting
-// wrapper BELOW the production updater proves the durable (registry, topic)
-// claim holds exactly one network feed write. The low-level lost-slot
+// Task 3.11 review round 3 (finding 3): round 2 fabricated first-wins gateway
+// semantics and raced two databases — neither is a supported production
+// configuration. That version used ONE file-backed database but TWO Store
+// handles (the second without the production shared WriteGate) and counted
+// attempted updater calls rather than actual chunk-store writes.
+//
+// Task 3.11 review round 4 (finding B): the fixture is now production-shaped:
+// ONE shared Store and ONE shared WriteGate for BOTH concurrent commit callers
+// (the production assembly is one process/database/gate). The counter is
+// installed BELOW ChunkRegistryFeedUpdater — on the chunk store itself — and
+// counts the actual repository-feed SOC Put boundary (the stamp-policy setup
+// write is excluded by resetting the counter after setup). The loser must be
+// one of the two precise supported classes (a claim collision → backend, or a
+// genuine generation race → generation conflict); the unrelated permanent
+// operation-ID errFeedSignerConflict class is rejected. The low-level lost-slot
 // classification (ErrFeedAlreadyExists) remains covered, separately and
 // synthetically, by docstore's TestFeedWriterCreateOnlyRace — never claimed
 // here as gateway behaviour.
 // ---------------------------------------------------------------------------
 
+// raceSeqIndex is a local copy of the sequence-feed index (8-byte big-endian
+// uint64) so this test can compute the exact SOC address of the repository
+// feed's index-0 update without importing docstore's unexported index type.
+type raceSeqIndex uint64
+
+func (i raceSeqIndex) MarshalBinary() ([]byte, error) {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, uint64(i))
+	return b, nil
+}
+
+func (i raceSeqIndex) Next(_ int64, _ uint64) feeds.Index { return i + 1 }
+
+func (i raceSeqIndex) String() string { return strconv.FormatUint(uint64(i), 10) }
+
+var _ feeds.Index = raceSeqIndex(0)
+
+// countingChunkStore sits BELOW ChunkRegistryFeedUpdater (it is the
+// chunkstore.Store the updater's stamping putter writes through) and records
+// every actual chunk Put by address. This counts the true network write
+// boundary, not attempted updater invocations.
+type countingChunkStore struct {
+	inner *chunkstore.Memory
+	mu    sync.Mutex
+	puts  map[string]int
+}
+
+var _ chunkstore.Store = (*countingChunkStore)(nil)
+
+func newCountingChunkStore(inner *chunkstore.Memory) *countingChunkStore {
+	return &countingChunkStore{inner: inner, puts: map[string]int{}}
+}
+
+func (c *countingChunkStore) Put(ctx context.Context, ch swarm.Chunk) error {
+	c.mu.Lock()
+	c.puts[ch.Address().String()]++
+	c.mu.Unlock()
+	return c.inner.Put(ctx, ch)
+}
+
+func (c *countingChunkStore) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	return c.inner.Get(ctx, a)
+}
+
+// putsAt returns how many Put calls landed at address a.
+func (c *countingChunkStore) putsAt(a swarm.Address) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.puts[a.String()]
+}
+
+// putsTotal returns the total number of Put calls recorded so far.
+func (c *countingChunkStore) putsTotal() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range c.puts {
+		n += v
+	}
+	return n
+}
+
+// reset clears the counter so setup writes (e.g. the stamp-policy feed) are
+// excluded from the measured boundary.
+func (c *countingChunkStore) reset() {
+	c.mu.Lock()
+	c.puts = map[string]int{}
+	c.mu.Unlock()
+}
+
 // TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite proves the SUPPORTED
-// chunk concurrency contract end to end: two independent commit callers
-// (distinct operations, same ready registry, absent repository feed, both
-// expecting generation zero) race over ONE file-backed database and the ONE
-// production ChunkRegistryFeedUpdater. The durable per-(registry, topic) claim
-// admits exactly one network feed write; exactly one create succeeds; the other
-// receives the production conflict/backoff result; the feed stays at sequence
-// zero carrying the winner's reference; and the durable feed-created record and
-// signer operations agree with the published winner.
+// chunk concurrency contract end to end over the production-shaped assembly:
+// ONE shared Store and ONE shared WriteGate, driven by the ONE production
+// ChunkRegistryFeedUpdater. Two independent commit callers (distinct
+// operations, same ready registry, absent repository feed, both expecting
+// generation zero) race concurrently. The durable per-(registry, topic) claim
+// admits exactly one actual network feed write; exactly one create succeeds;
+// the other receives one of the two precise supported loser classes; the feed
+// stays at sequence zero carrying the winner's reference; and the durable
+// feed-created record and signer operations agree with the published winner.
 func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// ONE file-backed database, TWO independent Store handles (process-like).
+	// ONE production-shaped shared Store and ONE shared WriteGate for both
+	// callers (the production assembly is one process/database/gate).
 	dbPath := filepath.Join(t.TempDir(), "chunk-race.db")
-	storeA, err := OpenSQLite(dbPath)
+	store, err := OpenSQLite(dbPath)
 	if err != nil {
-		t.Fatalf("open store A: %v", err)
+		t.Fatalf("open store: %v", err)
 	}
-	storeB, err := OpenSQLite(dbPath)
-	if err != nil {
-		t.Fatalf("open store B: %v", err)
+	if _, err := store.DB.ExecContext(ctx, `pragma busy_timeout = 10000`); err != nil {
+		t.Fatalf("busy_timeout: %v", err)
 	}
-	for i, s := range []*Store{storeA, storeB} {
-		if _, err := s.DB.ExecContext(ctx, `pragma busy_timeout = 10000`); err != nil {
-			t.Fatalf("busy_timeout %d: %v", i, err)
-		}
-	}
+	writeGate := &sync.Mutex{}
+	store.WriteGate = writeGate
 
 	// The chunk feed updater authenticates the feed owner against the registry
 	// key's derived Ethereum address, so derive the owner from the key.
@@ -91,12 +168,13 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	fxA := simpleArtifact(t, '1', '2', '3', 100, 100)
 	fxB := simpleArtifact(t, '4', '5', '6', 200, 200)
 
-	// Build the world for operation A over storeA: ONE ready registry, the
-	// current repo doc, op A's target doc/artifact, and the stamp policy doc.
+	// Build the world for operation A over the shared store: ONE ready
+	// registry, the current repo doc, op A's target doc/artifact, and the
+	// stamp policy doc.
 	reqA := validCommitReq(1, batch)
 	reqA.Owner = "0x" + ownerHex
 	reqA.Reference = refHex('a')
-	w := newFeedTestWorldWithKey(t, storeA, ownerHex, keyBytes, reqA, feedDocSet{
+	w := newFeedTestWorldWithKey(t, store, ownerHex, keyBytes, reqA, feedDocSet{
 		currentRef: refHex('b'), currentGen: 0, targetRef: refHex('a'), targetGen: 1, stampRef: batch,
 		targetTags: map[string]string{"latest": "sha256:" + refHex('a')}, artifact: &fxA,
 	})
@@ -116,7 +194,7 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 		map[string]spec.ManifestDescriptor{fxB.digest: fxB.manifest},
 		fxB.blobDescs)
 	w.bytes.serve(fxB.manifest.SwarmRef, fxB.body)
-	if _, err := storeA.ReservePublicationBinding(ctx, "op-2", w.registry.ID,
+	if _, err := store.ReservePublicationBinding(ctx, "op-2", w.registry.ID,
 		NormalizePublicationBindingHash(w.registry.ID, "0x"+ownerHex, testRepo, "latest", fxB.digest)); err != nil {
 		t.Fatalf("seed binding op-2: %v", err)
 	}
@@ -129,34 +207,30 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	var batchID [32]byte
 	copy(batchID[:], rawBat)
 	exp := time.Now().Add(24 * time.Hour)
-	insertStampBatch(t, storeA.DB, batchID, w.registry.ID, 20, &exp)
+	insertStampBatch(t, store.DB, batchID, w.registry.ID, 20, &exp)
 
-	// The production shared feed backend: ONE chunk store (no fabrication),
-	// ONE ChunkRegistryFeedUpdater over the shared database.
+	// The production feed backend: ONE chunk store (instrumented BELOW the
+	// updater), ONE ChunkRegistryFeedUpdater over the shared database, ONE
+	// shared WriteGate.
 	chunks := chunkstore.NewMemory()
-	reader := &docstore.FeedReader{Store: chunks, LookupTimeout: 10 * time.Second}
-	writeGate := &sync.Mutex{}
-	storeA.WriteGate = writeGate
-	svc := &Service{Store: storeA, FeedKeys: newTestFeedKeyCipherForStore(t)}
-	st := stamper.NewService(storeA.DB, stamper.Options{
+	counting := newCountingChunkStore(chunks)
+	reader := &docstore.FeedReader{Store: counting, LookupTimeout: 10 * time.Second}
+	svc := &Service{Store: store, FeedKeys: newTestFeedKeyCipherForStore(t)}
+	st := stamper.NewService(store.DB, stamper.Options{
 		Keys:      &FeedKeySource{Service: svc},
 		WriteGate: writeGate,
 	})
-	upd := &ChunkRegistryFeedUpdater{Keys: svc, Store: storeA, Chunks: chunks, Stamps: st, Reader: reader}
+	upd := &ChunkRegistryFeedUpdater{Keys: svc, Store: store, Chunks: counting, Stamps: st, Reader: reader}
 
 	// Seed the stamp policy feed via the REAL updater (a create) so batch
-	// validation resolves. It is a create-only write; the repo feed stays absent.
+	// validation resolves. It is a create-only write; the repo feed stays
+	// absent.
 	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.stampFeed, batch, batch, true); err != nil {
 		t.Fatalf("seed stamp policy feed: %v", err)
 	}
-
-	// Instrument BELOW the updater: every actual network feed write goes through
-	// this counter, shared by both callers.
-	counting := &countingFeedUpdater{inner: upd}
-
-	w.signer.Feeds = counting
-	w.signer.ResolveFeeds = reader
-	signerB := &FeedSigner{Store: storeB, Feeds: counting, ResolveFeeds: reader, Docs: w.docs, Bytes: w.bytes}
+	// Exclude the stamp-policy setup write: from here on, the ONLY chunk Put
+	// that may occur is the repository-feed write under test.
+	counting.reset()
 
 	// The repository feed must be absent before the race.
 	_, topicHex, err := publish.ParseCanonicalFeed(w.repoTopic)
@@ -166,6 +240,22 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	if _, err := reader.ResolveFeed(ctx, w.repoTopic); !errors.Is(err, resolve.ErrFeedNotFound) {
 		t.Fatalf("repo feed must be absent before the race, got %v", err)
 	}
+
+	// The exact SOC address of the repository feed's index-0 update: the
+	// actual network write boundary this test counts.
+	topicBytes, err := hex.DecodeString(topicHex)
+	if err != nil {
+		t.Fatalf("decode topic: %v", err)
+	}
+	repoIdx0, err := feeds.New(topicBytes, common.HexToAddress(ownerHex)).Update(raceSeqIndex(0)).Address()
+	if err != nil {
+		t.Fatalf("repo feed index-0 address: %v", err)
+	}
+
+	// Both callers share the ONE production-shaped FeedSigner over the shared
+	// store/updater (one service, two concurrent commit callers).
+	w.signer.Feeds = upd
+	w.signer.ResolveFeeds = reader
 
 	// Synchronise both callers before commit, then let the durable claim decide.
 	type outcome struct {
@@ -178,20 +268,21 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	start.Add(1)
 	var done sync.WaitGroup
 	done.Add(2)
-	run := func(i int, s *FeedSigner, req publish.FeedCommitRequest) {
+	run := func(i int, req publish.FeedCommitRequest) {
 		defer done.Done()
 		start.Wait()
-		_, err := s.Commit(ctx, req)
+		_, err := w.signer.Commit(ctx, req)
 		results[i] = outcome{opID: req.OperationID, ref: publish.CanonicalReference(req.Reference), err: err}
 	}
-	go run(0, w.signer, reqA)
-	go run(1, signerB, reqB)
+	go run(0, reqA)
+	go run(1, reqB)
 	start.Done()
 	done.Wait()
 
-	// Exactly one create succeeds; the other gets a production conflict/backoff
-	// class (a distinct-operation claim collision -> backend-retryable, or a lost
-	// race observed as a generation conflict) — never a success, never malformed.
+	// Exactly one create succeeds; the other gets one of the two precise
+	// supported loser classes (a claim collision -> backend-retryable, or a
+	// genuine generation race) — never the unrelated permanent operation-ID
+	// errFeedSignerConflict class, never a success.
 	successes := 0
 	var loser *outcome
 	for i := range results {
@@ -207,15 +298,20 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	if loser == nil {
 		t.Fatal("the other concurrent first push must not also succeed")
 	}
-	if !errors.Is(loser.err, errFeedSignerGenerationConflict) &&
-		!errors.Is(loser.err, errFeedSignerBackend) &&
-		!errors.Is(loser.err, errFeedSignerConflict) {
-		t.Fatalf("the losing push must fail with a production conflict/backoff class, got %v", loser.err)
+	if errors.Is(loser.err, errFeedSignerConflict) {
+		t.Fatalf("loser must not be the unrelated operation-ID conflict class, got %v", loser.err)
+	}
+	if !errors.Is(loser.err, errFeedSignerBackend) && !errors.Is(loser.err, errFeedSignerGenerationConflict) {
+		t.Fatalf("loser must be a claim collision (backend) or a generation race, got %v", loser.err)
 	}
 
-	// The durable (registry, topic) claim admitted exactly ONE network write.
-	if got := counting.count(); got != 1 {
-		t.Fatalf("exactly one network feed write must occur, got %d", got)
+	// The durable (registry, topic) claim admitted exactly ONE actual network
+	// write, and it landed at the repository feed's index-0 SOC boundary.
+	if got := counting.putsTotal(); got != 1 {
+		t.Fatalf("exactly one network feed write must occur after setup, got %d", got)
+	}
+	if got := counting.putsAt(repoIdx0); got != 1 {
+		t.Fatalf("exactly one write must land at the repository feed index-0 address, got %d", got)
 	}
 
 	// The feed stays at sequence zero carrying the winner's reference.
@@ -239,11 +335,11 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 
 	// Durable state agrees with the published winner: exactly one signer
 	// operation is succeeded (carrying the feed ref); the loser stays pending.
-	stateA, err := storeA.GetFeedSignerOperation(ctx, "op-1")
+	stateA, err := store.GetFeedSignerOperation(ctx, "op-1")
 	if err != nil {
 		t.Fatalf("load op-1: %v", err)
 	}
-	stateB, err := storeA.GetFeedSignerOperation(ctx, "op-2")
+	stateB, err := store.GetFeedSignerOperation(ctx, "op-2")
 	if err != nil {
 		t.Fatalf("load op-2: %v", err)
 	}
@@ -256,7 +352,7 @@ func TestFeedSignerChunkConcurrentFirstPushesOneNetworkWrite(t *testing.T) {
 	}
 
 	// The durable create record is DONE at the winner's reference.
-	state, ref, found, err := storeA.FeedCreated(ctx, w.registry.ID, topicHex)
+	state, ref, found, err := store.FeedCreated(ctx, w.registry.ID, topicHex)
 	if err != nil {
 		t.Fatalf("read feed-created: %v", err)
 	}
