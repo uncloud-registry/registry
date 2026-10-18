@@ -13,7 +13,9 @@ import {
   ApiError,
   ApiNetworkError,
   ApiProtocolError,
+  ApiSerializationError,
   ApiUsageError,
+  MAX_RESPONSE_BYTES,
 } from "../lib/api/errors";
 import { FetchApiClient } from "../lib/api/client";
 import type { ApiClient } from "../lib/api/client";
@@ -101,7 +103,7 @@ describe("FetchApiClient request safety", () => {
   });
 
   it("omits the CSRF header when no token is held, even for a mutation", async () => {
-    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(sentInvite));
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(sentInvite, 201));
     const client = new FetchApiClient({ fetch: fetchImpl, getCsrfToken: () => null });
 
     await client.call("createInvite", {
@@ -359,5 +361,280 @@ describe("ApiClient surface", () => {
       call: vi.fn(async () => authenticatedSession),
     } as unknown as ApiClient;
     expect(typeof fake.call).toBe("function");
+  });
+});
+
+describe("FetchApiClient contract-exact status and schema validation", () => {
+  it("rejects an unexpected 2xx success status", async () => {
+    const { fetchImpl } = recordingFetch(() => jsonResponse(authenticatedSession, 201));
+    const client = new FetchApiClient({ fetch: fetchImpl });
+
+    await expect(client.call("getSession")).rejects.toBeInstanceOf(ApiProtocolError);
+  });
+
+  it("rejects an error status outside the operation's generated errorStatuses", async () => {
+    const { fetchImpl } = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "conflict", message: "exists", retryable: false } },
+        409,
+      ),
+    );
+    const client = new FetchApiClient({ fetch: fetchImpl });
+
+    await expect(client.call("getSession")).rejects.toBeInstanceOf(ApiProtocolError);
+  });
+
+  it("rejects an error code that does not match the status-specific schema", async () => {
+    const { fetchImpl } = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "not_found", message: "nope", retryable: false } },
+        401,
+      ),
+    );
+    const client = new FetchApiClient({ fetch: fetchImpl });
+
+    await expect(client.call("getSession")).rejects.toBeInstanceOf(ApiProtocolError);
+  });
+
+  it("parses the full closed status-specific error schema and rejects extra fields", async () => {
+    const extra = recordingFetch(() =>
+      jsonResponse(
+        {
+          error: {
+            code: "validation_failed",
+            message: "bad",
+            retryable: false,
+            detail: "leak",
+          },
+        },
+        400,
+      ),
+    );
+    await expect(
+      new FetchApiClient({ fetch: extra.fetchImpl }).call("createRegistry", {
+        body: { slug: "team", host: "h", ensName: "e" },
+      }),
+    ).rejects.toBeInstanceOf(ApiProtocolError);
+
+    const valid = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "conflict", message: "exists", retryable: false } },
+        409,
+      ),
+    );
+    const error = await capture(
+      new FetchApiClient({ fetch: valid.fetchImpl }).call("createRegistry", {
+        body: { slug: "team", host: "h", ensName: "e" },
+      }),
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe("conflict");
+    expect((error as ApiError).status).toBe(409);
+    expect((error as ApiError).retryable).toBe(false);
+  });
+
+  it("pins the status-specific fixed retryability", async () => {
+    const wrong = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "insufficient_funds", message: "fund", retryable: false } },
+        402,
+      ),
+    );
+    await expect(
+      new FetchApiClient({ fetch: wrong.fetchImpl }).call("startTopUp", {
+        pathParams: { registryId: 1, batchId: BATCH_ID },
+        body: { days: 30 },
+      }),
+    ).rejects.toBeInstanceOf(ApiProtocolError);
+
+    const valid = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "insufficient_funds", message: "fund", retryable: true } },
+        402,
+      ),
+    );
+    const error = await capture(
+      new FetchApiClient({ fetch: valid.fetchImpl }).call("startTopUp", {
+        pathParams: { registryId: 1, batchId: BATCH_ID },
+        body: { days: 30 },
+      }),
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(402);
+    expect((error as ApiError).retryable).toBe(true);
+  });
+
+  it("enforces the error message bounds of the status-specific schema", async () => {
+    const empty = recordingFetch(() =>
+      jsonResponse({ error: { code: "not_found", message: "", retryable: false } }, 404),
+    );
+    await expect(
+      new FetchApiClient({ fetch: empty.fetchImpl }).call("getRegistry", {
+        pathParams: { registryId: 1 },
+      }),
+    ).rejects.toBeInstanceOf(ApiProtocolError);
+
+    const enormous = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "not_found", message: "x".repeat(2000), retryable: false } },
+        404,
+      ),
+    );
+    await expect(
+      new FetchApiClient({ fetch: enormous.fetchImpl }).call("getRegistry", {
+        pathParams: { registryId: 1 },
+      }),
+    ).rejects.toBeInstanceOf(ApiProtocolError);
+  });
+
+  it("enforces the closed success schema including extra fields", async () => {
+    const { fetchImpl } = recordingFetch(() =>
+      jsonResponse({ ...authenticatedSession, extra: true }, 200),
+    );
+    const client = new FetchApiClient({ fetch: fetchImpl });
+
+    await expect(client.call("getSession")).rejects.toBeInstanceOf(ApiProtocolError);
+  });
+});
+
+describe("FetchApiClient unauthorized hook", () => {
+  it("invokes the hook for every contract-valid 401 before throwing", async () => {
+    const onUnauthorized = vi.fn();
+    const { fetchImpl } = recordingFetch(() =>
+      jsonResponse(
+        { error: { code: "unauthenticated", message: "no session", retryable: false } },
+        401,
+      ),
+    );
+    const client = new FetchApiClient({ fetch: fetchImpl, onUnauthorized });
+
+    const error = await capture(client.call("listRegistries"));
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(401);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not invoke the hook on success, non-401 errors, invalid envelopes, or network failure", async () => {
+    const onUnauthorized = vi.fn();
+
+    const ok = recordingFetch(() => jsonResponse(authenticatedSession, 200));
+    await new FetchApiClient({ fetch: ok.fetchImpl, onUnauthorized }).call("getSession");
+
+    const notFound = recordingFetch(() =>
+      jsonResponse({ error: { code: "not_found", message: "no", retryable: false } }, 404),
+    );
+    await capture(
+      new FetchApiClient({ fetch: notFound.fetchImpl, onUnauthorized }).call("getRegistry", {
+        pathParams: { registryId: 1 },
+      }),
+    );
+
+    const invalid = recordingFetch(() =>
+      jsonResponse({ error: { code: "not_found", message: "no", retryable: false } }, 401),
+    );
+    await capture(new FetchApiClient({ fetch: invalid.fetchImpl, onUnauthorized }).call("getSession"));
+
+    const network = recordingFetch(() => {
+      throw new TypeError("down");
+    });
+    await capture(new FetchApiClient({ fetch: network.fetchImpl, onUnauthorized }).call("getSession"));
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+});
+
+describe("FetchApiClient fixed serialization and stream errors", () => {
+  it("normalizes a JSON.stringify failure into a data-free serialization error", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(topUpOperation, 202));
+    const client = new FetchApiClient({ fetch: fetchImpl });
+    const raw = rawClient(client);
+
+    const circular: Record<string, unknown> = { days: 30, secret: TOKEN };
+    circular.self = circular;
+    const circularError = await capture(
+      raw("startTopUp", {
+        pathParams: { registryId: 1, batchId: BATCH_ID },
+        body: circular,
+      }),
+    );
+    expect(circularError).toBeInstanceOf(ApiSerializationError);
+    expect(circularError.message).not.toContain(TOKEN);
+
+    const bigintError = await capture(
+      raw("startTopUp", {
+        pathParams: { registryId: 1, batchId: BATCH_ID },
+        body: { days: 30n },
+      }),
+    );
+    expect(bigintError).toBeInstanceOf(ApiSerializationError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("normalizes stream acquisition and read failures into fixed protocol errors", async () => {
+    const acquire = {
+      status: 200,
+      headers: { get: () => null },
+      get body() {
+        return {
+          getReader() {
+            throw new Error(`boom ${TOKEN}`);
+          },
+        };
+      },
+    } as unknown as Response;
+    const acquireError = await capture(
+      new FetchApiClient({
+        fetch: (() => Promise.resolve(acquire)) as typeof globalThis.fetch,
+      }).call("getSession"),
+    );
+    expect(acquireError).toBeInstanceOf(ApiProtocolError);
+    expect(acquireError.message).not.toContain(TOKEN);
+
+    const readFail = {
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: () => Promise.reject(new Error(`boom ${TOKEN}`)),
+          cancel: async () => undefined,
+        }),
+      },
+    } as unknown as Response;
+    const readError = await capture(
+      new FetchApiClient({
+        fetch: (() => Promise.resolve(readFail)) as typeof globalThis.fetch,
+      }).call("getSession"),
+    );
+    expect(readError).toBeInstanceOf(ApiProtocolError);
+    expect(readError.message).not.toContain(TOKEN);
+  });
+
+  it("preserves an intentional abort raised during the body read", async () => {
+    const aborting = {
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: () => Promise.reject(new DOMException("aborted", "AbortError")),
+          cancel: async () => undefined,
+        }),
+      },
+    } as unknown as Response;
+    const error = await capture(
+      new FetchApiClient({
+        fetch: (() => Promise.resolve(aborting)) as typeof globalThis.fetch,
+      }).call("getSession"),
+    );
+    expect(error).toBeInstanceOf(ApiAbortError);
+  });
+});
+
+describe("FetchApiClient response cap", () => {
+  it("rejects any configured cap outside a positive integer up to 1 MiB", () => {
+    for (const cap of [0, -1, MAX_RESPONSE_BYTES + 1, Number.NaN, Infinity, -Infinity, 1.5]) {
+      expect(() => new FetchApiClient({ maxResponseBytes: cap })).toThrow(ApiUsageError);
+    }
+    expect(() => new FetchApiClient({ maxResponseBytes: MAX_RESPONSE_BYTES })).not.toThrow();
+    expect(() => new FetchApiClient({ maxResponseBytes: 1 })).not.toThrow();
   });
 });

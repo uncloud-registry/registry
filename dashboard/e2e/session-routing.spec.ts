@@ -10,6 +10,27 @@ const sessionFixture = JSON.parse(
   ),
 ) as { authenticatedSession: unknown };
 
+const registriesFixture = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL("../../api/fixtures/registries.json", import.meta.url)),
+    "utf8",
+  ),
+) as { registryDetail: Record<string, unknown> };
+
+function registryDetailFor(registryId: number): Record<string, unknown> {
+  return {
+    ...registriesFixture.registryDetail,
+    registry: { ...(registriesFixture.registryDetail.registry as object), id: registryId },
+    lifecycle: {
+      ...(registriesFixture.registryDetail.lifecycle as object),
+      registryId,
+      state: "ready",
+      operationState: "succeeded",
+    },
+    operation: null,
+  };
+}
+
 function sameOriginOnly(requests: string[]): string[] {
   return requests.filter((url) => {
     if (url.startsWith("data:") || url.startsWith("blob:")) return false;
@@ -38,6 +59,16 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
     }),
   );
 
+  let registryFetches = 0;
+  await page.route("**/api/v1/registries/7", (route) => {
+    registryFetches += 1;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(registryDetailFor(7)),
+    });
+  });
+
   await page.goto("/");
   await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
   await expect(page.getByTestId("route-not-found")).toBeVisible();
@@ -54,6 +85,7 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
 
   await navigate("/registries/7/members");
   await expect(page.getByTestId("route-registry-members")).toContainText("7");
+  await expect.poll(() => registryFetches).toBe(1);
 
   await navigate("/accept?token=top-secret-invite");
   await expect(page.getByTestId("route-accept")).toBeVisible();

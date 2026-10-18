@@ -23,6 +23,7 @@ export function getDefaultClient(): ApiClient {
   if (defaultClient === null) {
     defaultClient = new FetchApiClient({
       getCsrfToken: () => useSessionStore.getState().csrfToken,
+      onUnauthorized: () => useSessionStore.getState().reset(),
     });
   }
   return defaultClient;

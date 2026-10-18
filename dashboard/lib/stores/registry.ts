@@ -1,8 +1,8 @@
 import { create } from "zustand";
-import { isApiAbortError, isApiError } from "../api/errors";
+import { ApiUsageError, isApiAbortError, isApiError } from "../api/errors";
 import { ERROR_STATUS } from "../api/types";
 import type { ApiClient } from "../api/client";
-import type { LifecycleState, RegistryDetail } from "../api/types";
+import type { LifecycleState, OperationState, RegistryDetail } from "../api/types";
 import { getDefaultClient } from "./session";
 
 export const MIN_POLL_INTERVAL_MS = 3000;
@@ -16,8 +16,26 @@ const TERMINAL_LIFECYCLE_STATES: ReadonlySet<LifecycleState> = new Set<Lifecycle
   "failed",
 ]);
 
+const NONTERMINAL_OPERATION_STATES: ReadonlySet<OperationState> = new Set<OperationState>([
+  "pending",
+  "running",
+]);
+
 export function isTerminalLifecycle(state: LifecycleState): boolean {
   return TERMINAL_LIFECYCLE_STATES.has(state);
+}
+
+export function isNonterminalOperation(state: OperationState): boolean {
+  return NONTERMINAL_OPERATION_STATES.has(state);
+}
+
+export function isValidPollInterval(intervalMs: number): boolean {
+  return (
+    Number.isInteger(intervalMs) &&
+    Number.isFinite(intervalMs) &&
+    intervalMs >= MIN_POLL_INTERVAL_MS &&
+    intervalMs <= MAX_POLL_INTERVAL_MS
+  );
 }
 
 export interface RegistryRuntime {
@@ -115,15 +133,17 @@ export function createRegistryStore() {
           pathParams: { registryId: activeRegistryId },
           signal: activeController.signal,
         });
-        if (expected !== generation || !active) return;
+        if (expected !== generation || !active || hidden) return;
         set({ detail, lastError: "none" });
-        if (isTerminalLifecycle(detail.lifecycle.state)) {
+        const operationActive =
+          detail.operation !== null && isNonterminalOperation(detail.operation.state);
+        if (isTerminalLifecycle(detail.lifecycle.state) && !operationActive) {
           stopInternal();
           return;
         }
         schedule(intervalMs);
       } catch (error) {
-        if (expected !== generation || !active) return;
+        if (expected !== generation || !active || hidden) return;
         if (isApiAbortError(error)) {
           if (!hidden) schedule(intervalMs);
           return;
@@ -146,12 +166,14 @@ export function createRegistryStore() {
       polling: false,
       lastError: "none",
       start(options) {
+        const nextInterval = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+        if (!isValidPollInterval(nextInterval)) throw new ApiUsageError();
         cancel();
         generation += 1;
         active = true;
         hidden = false;
         registryId = options.registryId;
-        intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+        intervalMs = nextInterval;
         client = options.client ?? getDefaultClient();
         runtime = options.runtime ?? defaultRuntime;
         set({
@@ -169,6 +191,7 @@ export function createRegistryStore() {
         if (hidden === next) return;
         hidden = next;
         if (next) {
+          generation += 1;
           cancel();
           if (active) set({ polling: false });
         } else if (active) {

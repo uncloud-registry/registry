@@ -1,24 +1,29 @@
 import {
   ERROR_STATUS,
+  OPERATION_ERRORS,
   OPERATIONS,
+  SCHEMAS,
   isSchema,
   parseSchema,
 } from "./types";
 import type {
   BatchId,
+  ErrorCode,
   OperationId,
   OperationResponseMap,
   RequestOperationId,
   RequestTypeMap,
+  SchemaName,
+  SchemaSpec,
 } from "./types";
 import {
   ApiAbortError,
   ApiError,
   ApiNetworkError,
   ApiProtocolError,
+  ApiSerializationError,
   ApiUsageError,
   MAX_RESPONSE_BYTES,
-  isKnownErrorCode,
 } from "./errors";
 
 /** Closed map of operations to the named placeholders in their templates. */
@@ -61,10 +66,29 @@ export interface ApiClient {
 export interface FetchApiClientOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly getCsrfToken?: () => string | null | undefined;
+  readonly onUnauthorized?: () => void;
   readonly maxResponseBytes?: number;
 }
 
 const PLACEHOLDER_PATTERN = /\{([a-zA-Z][a-zA-Z0-9]*)\}/g;
+const UNAUTHENTICATED_STATUS = ERROR_STATUS.unauthenticated;
+
+function buildErrorSchemaByCode(): Partial<Record<ErrorCode, SchemaName>> {
+  const map: Partial<Record<ErrorCode, SchemaName>> = {};
+  for (const name of Object.keys(SCHEMAS) as SchemaName[]) {
+    const spec: SchemaSpec = SCHEMAS[name];
+    if (spec.kind !== "object") continue;
+    const errorSpec = spec.properties["error"];
+    if (!errorSpec || errorSpec.kind !== "object") continue;
+    const codeSpec = errorSpec.properties["code"];
+    if (codeSpec && codeSpec.kind === "string" && typeof codeSpec.const === "string") {
+      map[codeSpec.const as ErrorCode] = name;
+    }
+  }
+  return map;
+}
+
+const ERROR_SCHEMA_BY_CODE = buildErrorSchemaByCode();
 
 function placeholderNames(template: string): string[] {
   return [...template.matchAll(PLACEHOLDER_PATTERN)].map((match) => match[1]);
@@ -117,22 +141,59 @@ function decodeChunks(chunks: Uint8Array[]): string {
   return new TextDecoder().decode(merged);
 }
 
-async function readBoundedBody(response: Response, maxBytes: number): Promise<string> {
-  const declared = response.headers.get("content-length");
+function isAbortName(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function asAbortOrProtocol(error: unknown, status: number, signal?: AbortSignal): never {
+  if (signal?.aborted || isAbortName(error)) throw new ApiAbortError();
+  throw new ApiProtocolError(status);
+}
+
+async function readBoundedBody(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  let declared: string | null;
+  try {
+    declared = response.headers.get("content-length");
+  } catch {
+    throw new ApiProtocolError(response.status);
+  }
   if (declared !== null) {
     const parsed = Number(declared);
     if (Number.isFinite(parsed) && parsed > maxBytes) {
       throw new ApiProtocolError(response.status);
     }
   }
-  const body = response.body;
+
+  let body: ReadableStream<Uint8Array> | null;
+  try {
+    body = response.body;
+  } catch {
+    throw new ApiProtocolError(response.status);
+  }
   if (body === null) return "";
-  const reader = body.getReader();
+
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = body.getReader();
+  } catch (error) {
+    asAbortOrProtocol(error, response.status, signal);
+  }
+
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
+    let result: ReadableStreamReadResult<Uint8Array>;
+    try {
+      result = await reader.read();
+    } catch (error) {
+      asAbortOrProtocol(error, response.status, signal);
+    }
+    if (result.done) break;
+    const value = result.value;
     if (!value) continue;
     total += value.byteLength;
     if (total > maxBytes) {
@@ -144,23 +205,6 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<st
   return decodeChunks(chunks);
 }
 
-function toApiError(json: unknown, status: number): ApiError {
-  if (typeof json !== "object" || json === null || Array.isArray(json)) {
-    throw new ApiProtocolError(status);
-  }
-  const envelope = json as Record<string, unknown>;
-  const inner = envelope.error;
-  if (typeof inner !== "object" || inner === null || Array.isArray(inner)) {
-    throw new ApiProtocolError(status);
-  }
-  const error = inner as Record<string, unknown>;
-  if (!isKnownErrorCode(error.code)) throw new ApiProtocolError(status);
-  if (typeof error.retryable !== "boolean") throw new ApiProtocolError(status);
-  if (typeof error.message !== "string") throw new ApiProtocolError(status);
-  if (ERROR_STATUS[error.code] !== status) throw new ApiProtocolError(status);
-  return new ApiError(error.code, status, error.retryable);
-}
-
 function parseJson(text: string, status: number): unknown {
   try {
     return JSON.parse(text) as unknown;
@@ -169,8 +213,24 @@ function parseJson(text: string, status: number): unknown {
   }
 }
 
-function isAbortName(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
+function toApiError(json: unknown, status: number, operationId: OperationId): ApiError {
+  const expectedCode = (OPERATION_ERRORS[operationId] as Record<string, string | undefined>)[
+    String(status)
+  ];
+  if (expectedCode === undefined) throw new ApiProtocolError(status);
+  if (ERROR_STATUS[expectedCode as ErrorCode] !== status) {
+    throw new ApiProtocolError(status);
+  }
+  const schemaName = ERROR_SCHEMA_BY_CODE[expectedCode as ErrorCode];
+  if (!schemaName) throw new ApiProtocolError(status);
+  let parsed: { error: { code: ErrorCode; retryable: boolean } };
+  try {
+    parsed = parseSchema(schemaName, json) as { error: { code: ErrorCode; retryable: boolean } };
+  } catch {
+    throw new ApiProtocolError(status);
+  }
+  if (parsed.error.code !== expectedCode) throw new ApiProtocolError(status);
+  return new ApiError(parsed.error.code, status, parsed.error.retryable);
 }
 
 interface ResolvedRequestOptions {
@@ -182,19 +242,34 @@ interface ResolvedRequestOptions {
 /**
  * Same-origin typed API client built exclusively from the generated OPERATIONS
  * metadata. It never constructs a path from user strings, always sends
- * `credentials: "same-origin"`, and maps failures to fixed, data-free errors.
+ * `credentials: "same-origin"`, validates success and error responses against
+ * the exact generated contract, and maps failures to fixed, data-free errors.
  */
 export class FetchApiClient implements ApiClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly getCsrfToken: () => string | null | undefined;
+  private readonly onUnauthorized: (() => void) | undefined;
   private readonly maxResponseBytes: number;
 
   constructor(options: FetchApiClientOptions = {}) {
+    const max = options.maxResponseBytes;
+    if (max !== undefined) {
+      if (
+        typeof max !== "number" ||
+        !Number.isInteger(max) ||
+        !Number.isFinite(max) ||
+        max <= 0 ||
+        max > MAX_RESPONSE_BYTES
+      ) {
+        throw new ApiUsageError();
+      }
+    }
     this.fetchImpl =
       options.fetch ??
       ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args));
     this.getCsrfToken = options.getCsrfToken ?? (() => null);
-    this.maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+    this.onUnauthorized = options.onUnauthorized;
+    this.maxResponseBytes = max ?? MAX_RESPONSE_BYTES;
   }
 
   async call<K extends OperationId>(
@@ -212,7 +287,15 @@ export class FetchApiClient implements ApiClient {
     const hasBody = request.body !== undefined;
     if (meta.requestSchema === null && hasBody) throw new ApiUsageError();
     if (meta.requestSchema !== null && !hasBody) throw new ApiUsageError();
-    const serializedBody = hasBody ? JSON.stringify(request.body) : undefined;
+
+    let serializedBody: string | undefined;
+    if (hasBody) {
+      try {
+        serializedBody = JSON.stringify(request.body);
+      } catch {
+        throw new ApiSerializationError();
+      }
+    }
 
     const isMutation = meta.method !== "get";
     const headers: Record<string, string> = {};
@@ -239,8 +322,9 @@ export class FetchApiClient implements ApiClient {
     }
 
     const status = response.status;
-    if (status >= 200 && status < 300) {
-      const text = await readBoundedBody(response, this.maxResponseBytes);
+
+    if (status === meta.successStatus) {
+      const text = await readBoundedBody(response, this.maxResponseBytes, signal);
       const json = parseJson(text, status);
       try {
         return parseSchema(meta.successSchema, json) as OperationResponseMap[K];
@@ -249,8 +333,14 @@ export class FetchApiClient implements ApiClient {
       }
     }
 
-    const text = await readBoundedBody(response, this.maxResponseBytes);
-    const json = parseJson(text, status);
-    throw toApiError(json, status);
+    if ((meta.errorStatuses as readonly number[]).includes(status)) {
+      const text = await readBoundedBody(response, this.maxResponseBytes, signal);
+      const json = parseJson(text, status);
+      const error = toApiError(json, status, operationId);
+      if (status === UNAUTHENTICATED_STATUS) this.onUnauthorized?.();
+      throw error;
+    }
+
+    throw new ApiProtocolError(status);
   }
 }

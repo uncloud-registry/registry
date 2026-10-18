@@ -90,3 +90,19 @@ export function parseRoute(input: string): Route {
   if (registryId === null) return NOT_FOUND;
   return { kind, registryId } as Route;
 }
+
+/**
+ * Returns the registry id for registry detail routes, or null for every other
+ * route. Used to decide whether the dashboard shell should run a poller.
+ */
+export function registryIdForRoute(route: Route): number | null {
+  switch (route.kind) {
+    case "registry-repositories":
+    case "registry-members":
+    case "registry-storage":
+    case "registry-settings":
+      return route.registryId;
+    default:
+      return null;
+  }
+}

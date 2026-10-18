@@ -62,6 +62,16 @@ export class ApiAbortError extends Error {
   }
 }
 
+/** The request body could not be serialized to JSON. */
+export class ApiSerializationError extends Error {
+  readonly kind = "serialization-error" as const;
+
+  constructor() {
+    super("request body could not be serialized");
+    this.name = "ApiSerializationError";
+  }
+}
+
 /** The caller supplied parameters that cannot form a contract request. */
 export class ApiUsageError extends Error {
   readonly kind = "usage-error" as const;

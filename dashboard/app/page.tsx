@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { parseRoute } from "../lib/routing";
 import type { Route } from "../lib/routing";
+import { useRegistryStore } from "../lib/stores/registry";
+import { attachRegistryPoller } from "../lib/stores/registry-lifecycle";
 import { useSessionStore } from "../lib/stores/session";
 
 function RouteView({ route }: { route: Route | null }) {
@@ -64,6 +66,21 @@ export default function Home() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    if (route === null) return;
+    const handle = attachRegistryPoller({
+      store: useRegistryStore,
+      route,
+      authenticated: status === "authenticated",
+      target: {
+        addEventListener: (type, listener) => window.addEventListener(type, listener),
+        removeEventListener: (type, listener) => window.removeEventListener(type, listener),
+      },
+      isHidden: () => document.visibilityState === "hidden",
+    });
+    return () => handle.dispose();
+  }, [route, status]);
 
   return (
     <main>

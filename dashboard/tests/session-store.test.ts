@@ -1,8 +1,24 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedSession, sessionUser } from "../lib/api/fixtures";
 import { ApiError, ApiNetworkError } from "../lib/api/errors";
-import { useSessionStore } from "../lib/stores/session";
+import { getDefaultClient, setDefaultClient, useSessionStore } from "../lib/stores/session";
 import type { ApiClient } from "../lib/api/client";
+
+function jsonResponseLike(body: unknown, status: number): Response {
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  let done = false;
+  return {
+    status,
+    headers: { get: () => String(bytes.byteLength) },
+    body: {
+      getReader: () => ({
+        read: async () =>
+          done ? { done: true, value: undefined } : ((done = true), { done: false, value: bytes }),
+        cancel: async () => undefined,
+      }),
+    },
+  } as unknown as Response;
+}
 
 function successClient(): ApiClient {
   return { call: vi.fn(async () => authenticatedSession) } as unknown as ApiClient;
@@ -25,7 +41,13 @@ function watchStorage(): StorageWatch {
 
 describe("session store (memory only)", () => {
   beforeEach(() => {
+    setDefaultClient(null);
     useSessionStore.getState().reset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setDefaultClient(null);
   });
 
   it("bootstraps the user and CSRF token into memory without touching storage", async () => {
@@ -94,6 +116,42 @@ describe("session store (memory only)", () => {
 
     expect(useSessionStore.getState().csrfToken).toBeNull();
     expect(useSessionStore.getState().user).toBeNull();
+    expect(storage.calls).toEqual([]);
+  });
+});
+
+describe("default client global session reset", () => {
+  beforeEach(() => {
+    setDefaultClient(null);
+    useSessionStore.getState().reset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setDefaultClient(null);
+  });
+
+  it("clears the in-memory session on a contract-valid 401 from any operation", async () => {
+    await useSessionStore.getState().bootstrap(successClient());
+    expect(useSessionStore.getState().csrfToken).not.toBeNull();
+
+    const storage = watchStorage();
+    const fetchMock = vi.fn(async () =>
+      jsonResponseLike(
+        { error: { code: "unauthenticated", message: "no session", retryable: false } },
+        401,
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = getDefaultClient();
+    await expect(client.call("listRegistries")).rejects.toBeInstanceOf(ApiError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const state = useSessionStore.getState();
+    expect(state.status).toBe("anonymous");
+    expect(state.user).toBeNull();
+    expect(state.csrfToken).toBeNull();
     expect(storage.calls).toEqual([]);
   });
 });
