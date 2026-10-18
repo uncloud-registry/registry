@@ -638,3 +638,93 @@ describe("FetchApiClient response cap", () => {
     expect(() => new FetchApiClient({ maxResponseBytes: 1 })).not.toThrow();
   });
 });
+
+describe("FetchApiClient domain-error preservation at normalization boundaries", () => {
+  function clientDomainErrors(): Error[] {
+    return [
+      new ApiAbortError(),
+      new ApiProtocolError(200),
+      new ApiError("unauthenticated", 401, false),
+    ];
+  }
+
+  it("preserves a client-domain error thrown from a caller toJSON by identity", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(topUpOperation, 202));
+    const raw = rawClient(new FetchApiClient({ fetch: fetchImpl }));
+
+    for (const thrown of clientDomainErrors()) {
+      const body = {
+        toJSON() {
+          throw thrown;
+        },
+      };
+      const error = await capture(
+        raw("startTopUp", { pathParams: { registryId: 1, batchId: BATCH_ID }, body }),
+      );
+      expect(error).toBe(thrown);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("still replaces a secret-bearing failure from a caller toJSON", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(topUpOperation, 202));
+    const raw = rawClient(new FetchApiClient({ fetch: fetchImpl }));
+    const body = {
+      toJSON() {
+        throw new Error(`boom ${TOKEN}`);
+      },
+    };
+
+    const error = await capture(
+      raw("startTopUp", { pathParams: { registryId: 1, batchId: BATCH_ID }, body }),
+    );
+    expect(error).toBeInstanceOf(ApiSerializationError);
+    expect(error.message).not.toContain(TOKEN);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("preserves a client-domain error thrown from response.body.getReader by identity", async () => {
+    for (const thrown of clientDomainErrors()) {
+      const response = {
+        status: 200,
+        headers: { get: () => null },
+        get body() {
+          return {
+            getReader() {
+              throw thrown;
+            },
+          };
+        },
+      } as unknown as Response;
+
+      const error = await capture(
+        new FetchApiClient({
+          fetch: (() => Promise.resolve(response)) as typeof globalThis.fetch,
+        }).call("getSession"),
+      );
+      expect(error).toBe(thrown);
+    }
+  });
+
+  it("preserves a client-domain error rejected from reader.read by identity", async () => {
+    for (const thrown of clientDomainErrors()) {
+      const response = {
+        status: 200,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: () => Promise.reject(thrown),
+            cancel: async () => undefined,
+          }),
+        },
+      } as unknown as Response;
+
+      const error = await capture(
+        new FetchApiClient({
+          fetch: (() => Promise.resolve(response)) as typeof globalThis.fetch,
+        }).call("getSession"),
+      );
+      expect(error).toBe(thrown);
+    }
+  });
+});

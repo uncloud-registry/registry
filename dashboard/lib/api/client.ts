@@ -24,6 +24,7 @@ import {
   ApiSerializationError,
   ApiUsageError,
   MAX_RESPONSE_BYTES,
+  isClientDomainError,
 } from "./errors";
 
 /** Closed map of operations to the named placeholders in their templates. */
@@ -145,7 +146,8 @@ function isAbortName(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-function asAbortOrProtocol(error: unknown, status: number, signal?: AbortSignal): never {
+function normalizeStreamFailure(error: unknown, status: number, signal?: AbortSignal): never {
+  if (isClientDomainError(error)) throw error;
   if (signal?.aborted || isAbortName(error)) throw new ApiAbortError();
   throw new ApiProtocolError(status);
 }
@@ -171,8 +173,8 @@ async function readBoundedBody(
   let body: ReadableStream<Uint8Array> | null;
   try {
     body = response.body;
-  } catch {
-    throw new ApiProtocolError(response.status);
+  } catch (error) {
+    normalizeStreamFailure(error, response.status, signal);
   }
   if (body === null) return "";
 
@@ -180,7 +182,7 @@ async function readBoundedBody(
   try {
     reader = body.getReader();
   } catch (error) {
-    asAbortOrProtocol(error, response.status, signal);
+    normalizeStreamFailure(error, response.status, signal);
   }
 
   const chunks: Uint8Array[] = [];
@@ -190,7 +192,7 @@ async function readBoundedBody(
     try {
       result = await reader.read();
     } catch (error) {
-      asAbortOrProtocol(error, response.status, signal);
+      normalizeStreamFailure(error, response.status, signal);
     }
     if (result.done) break;
     const value = result.value;
@@ -292,7 +294,8 @@ export class FetchApiClient implements ApiClient {
     if (hasBody) {
       try {
         serializedBody = JSON.stringify(request.body);
-      } catch {
+      } catch (error) {
+        if (isClientDomainError(error)) throw error;
         throw new ApiSerializationError();
       }
     }

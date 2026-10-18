@@ -89,3 +89,19 @@ export function isApiError(value: unknown): value is ApiError {
 export function isApiAbortError(value: unknown): value is ApiAbortError {
   return value instanceof ApiAbortError;
 }
+
+/**
+ * True for the intentional client-domain error classes that normalization
+ * boundaries must rethrow unchanged: `ApiAbortError`, `ApiProtocolError`, and
+ * `ApiError`. Every other exception is caller/library-originated and gets
+ * replaced by a fixed, data-free boundary error.
+ */
+export function isClientDomainError(
+  value: unknown,
+): value is ApiAbortError | ApiProtocolError | ApiError {
+  return (
+    value instanceof ApiAbortError ||
+    value instanceof ApiProtocolError ||
+    value instanceof ApiError
+  );
+}
