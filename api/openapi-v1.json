@@ -1,0 +1,2031 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "uncloud-registry dashboard API",
+    "version": "1.0.0",
+    "description": "Frozen Phase 4/5 wire contract for the uncloud-registry control plane under /api/v1. The legacy /api, /ui, /token, and /internal/* surfaces coexist with this API but are outside /api/v1 and are intentionally not declared here. Session-cookie authentication (CookieSession) protects every operation; state-changing methods also require the session-bound X-CSRF-Token header (CSRFToken). All token, native, price and balance values are canonical base-unit decimal strings, never JSON numbers."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "session"
+    },
+    {
+      "name": "chain"
+    },
+    {
+      "name": "registries"
+    },
+    {
+      "name": "registry-lifecycle"
+    },
+    {
+      "name": "storage"
+    },
+    {
+      "name": "repositories"
+    },
+    {
+      "name": "members"
+    },
+    {
+      "name": "invites"
+    }
+  ],
+  "security": [
+    {
+      "CookieSession": []
+    }
+  ],
+  "paths": {
+    "/api/v1/session": {
+      "get": {
+        "tags": [
+          "session"
+        ],
+        "operationId": "getSession",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current session user and CSRF token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          }
+        }
+      }
+    },
+    "/api/v1/chain": {
+      "get": {
+        "tags": [
+          "chain"
+        ],
+        "operationId": "getChain",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deployment chain configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chain"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/registries": {
+      "get": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "listRegistries",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registries visible to the session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "createRegistry",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Registry created with its initial quote.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistryCreateRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}": {
+      "get": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "getRegistry",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registry detail with current quote.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "updateRegistrySettings",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated registry settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrySummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrySettingsUpdate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}/quote": {
+      "get": {
+        "tags": [
+          "registry-lifecycle"
+        ],
+        "operationId": "getRegistryQuote",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fresh registry purchase quote.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryQuote"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      }
+    },
+    "/api/v1/registries/{registryId}/retry": {
+      "post": {
+        "tags": [
+          "registry-lifecycle"
+        ],
+        "operationId": "retryRegistry",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Retry accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryRetryResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      }
+    },
+    "/api/v1/registries/{registryId}/stamps": {
+      "get": {
+        "tags": [
+          "storage"
+        ],
+        "operationId": "listStamps",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stamp inventory for the registry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StampList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      }
+    },
+    "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote": {
+      "get": {
+        "tags": [
+          "storage"
+        ],
+        "operationId": "getTopUpQuote",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Itemized top-up quote.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopUpQuote"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          },
+          {
+            "$ref": "#/components/parameters/BatchId"
+          },
+          {
+            "$ref": "#/components/parameters/TopUpDays"
+          }
+        ]
+      }
+    },
+    "/api/v1/registries/{registryId}/stamps/{batchId}/topup": {
+      "post": {
+        "tags": [
+          "storage"
+        ],
+        "operationId": "startTopUp",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Top-up operation accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "402": {
+            "$ref": "#/components/responses/PaymentRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/QuoteExpired"
+          },
+          "423": {
+            "$ref": "#/components/responses/Locked"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          },
+          {
+            "$ref": "#/components/parameters/BatchId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TopUpStartRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}/repos": {
+      "get": {
+        "tags": [
+          "repositories"
+        ],
+        "operationId": "listRepositories",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Repositories for the registry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "repositories"
+        ],
+        "operationId": "createRepository",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Repository created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Repository"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryCreateRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}/members": {
+      "get": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "listMembers",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Members of the registry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ]
+      }
+    },
+    "/api/v1/registries/{registryId}/members/{memberId}": {
+      "patch": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "updateMemberRole",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated member.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          },
+          {
+            "$ref": "#/components/parameters/MemberId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberRoleUpdateRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}/invites": {
+      "post": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "createInvite",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Invite created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Invite"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteCreateRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/registries/{registryId}/invites/{inviteId}/resend": {
+      "post": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "resendInvite",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Invite resent with a fresh token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Invite"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RegistryId"
+          },
+          {
+            "$ref": "#/components/parameters/InviteId"
+          }
+        ]
+      }
+    },
+    "/api/v1/invites/accept": {
+      "post": {
+        "tags": [
+          "invites"
+        ],
+        "operationId": "acceptInvite",
+        "security": [
+          {
+            "CookieSession": [],
+            "CSRFToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Invite accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteAcceptResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteAcceptRequest"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "CookieSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "uncloud_session"
+      },
+      "CSRFToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token"
+      }
+    },
+    "parameters": {
+      "RegistryId": {
+        "name": "registryId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
+        }
+      },
+      "BatchId": {
+        "name": "batchId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/BatchId"
+        }
+      },
+      "MemberId": {
+        "name": "memberId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
+        }
+      },
+      "InviteId": {
+        "name": "inviteId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
+        }
+      },
+      "TopUpDays": {
+        "name": "days",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "validation_failed: request did not validate.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Unauthenticated": {
+        "description": "unauthenticated: no valid session cookie.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "PaymentRequired": {
+        "description": "insufficient_funds: the funding address lacks the quoted balance.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "csrf_invalid: missing or invalid X-CSRF-Token.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "not_found: resource does not exist or is not visible.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "conflict: duplicate or concurrent change.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "QuoteExpired": {
+        "description": "quote_expired: recompute and retry.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Locked": {
+        "description": "operation_in_progress: another operation is active.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "BadGateway": {
+        "description": "transaction_failed: the chain transaction reverted.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "chain_unavailable: the chain service is unavailable.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "DecimalString": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]*)$",
+        "description": "Canonical non-negative base-unit decimal string. Token, native, price and balance amounts NEVER use JSON numbers."
+      },
+      "BatchId": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "64 lowercase hex characters (32 bytes)."
+      },
+      "LifecycleState": {
+        "type": "string",
+        "enum": [
+          "created",
+          "awaiting_funds",
+          "funded",
+          "buying",
+          "publishing",
+          "ready",
+          "failed"
+        ]
+      },
+      "OperationState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "failed"
+        ]
+      },
+      "Role": {
+        "type": "string",
+        "enum": [
+          "admin",
+          "maintainer",
+          "writer",
+          "reader"
+        ]
+      },
+      "DeliveryState": {
+        "type": "string",
+        "enum": [
+          "sent",
+          "failed",
+          "manual"
+        ]
+      },
+      "StampStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "expiring",
+          "expired"
+        ]
+      },
+      "Redundancy": {
+        "type": "string",
+        "enum": [
+          "none",
+          "medium"
+        ]
+      },
+      "PolicyState": {
+        "type": "string",
+        "enum": [
+          "current",
+          "pending"
+        ]
+      },
+      "RepositoryMode": {
+        "type": "string",
+        "enum": [
+          "management",
+          "dedicated"
+        ]
+      },
+      "User": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "createdAt"
+        ],
+        "additionalProperties": false,
+        "description": "Public session user. Never carries credentials."
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/User"
+          },
+          "csrfToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Session-bound CSRF token for the X-CSRF-Token header. Public to the same-origin SPA."
+          }
+        },
+        "required": [
+          "user",
+          "csrfToken"
+        ],
+        "additionalProperties": false,
+        "description": "Session bootstrap response."
+      },
+      "Chain": {
+        "type": "object",
+        "properties": {
+          "chainId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "chainName": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "rpcUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Public read RPC URL. Must never contain credentials."
+          },
+          "explorerUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "bzzContractAddress": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          },
+          "postageContractAddress": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          },
+          "blockTimeSeconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minValidityBlocks": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "chainId",
+          "chainName",
+          "rpcUrl",
+          "bzzContractAddress",
+          "postageContractAddress",
+          "blockTimeSeconds"
+        ],
+        "additionalProperties": false,
+        "description": "Deployment chain configuration."
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "canPull": {
+            "type": "boolean"
+          },
+          "canPush": {
+            "type": "boolean"
+          },
+          "canCreateRepo": {
+            "type": "boolean"
+          },
+          "canManageMembers": {
+            "type": "boolean"
+          },
+          "canTopUp": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "canPull",
+          "canPush",
+          "canCreateRepo",
+          "canManageMembers",
+          "canTopUp"
+        ],
+        "additionalProperties": false
+      },
+      "Member": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "userId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "isOwner": {
+            "type": "boolean",
+            "description": "Immutable owner flag. The owner is the first admin and cannot be demoted."
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "policyState": {
+            "$ref": "#/components/schemas/PolicyState"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "userId",
+          "email",
+          "role",
+          "isOwner",
+          "capabilities",
+          "policyState",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "MemberList": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            }
+          }
+        },
+        "required": [
+          "registryId",
+          "members"
+        ],
+        "additionalProperties": false
+      },
+      "MemberRoleUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "Invite": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/DeliveryState"
+          },
+          "manualUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "description": "One-time manual accept link. Present only when delivery is manual."
+          },
+          "invitedBy": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "registryId",
+          "email",
+          "role",
+          "delivery",
+          "expiresAt",
+          "createdAt"
+        ],
+        "additionalProperties": false,
+        "description": "Invite view. The raw invite token is never returned separately."
+      },
+      "InviteCreateRequest": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "email",
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "InviteAcceptRequest": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 512,
+            "description": "One-time invite token from the emailed link."
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "additionalProperties": false
+      },
+      "InviteAcceptResult": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "memberId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "registryId",
+          "memberId",
+          "role",
+          "accepted"
+        ],
+        "additionalProperties": false
+      },
+      "RegistrySummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "maxLength": 63
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "ensName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "feedOwnerAddress": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$"
+          },
+          "fundingAddress": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$",
+            "description": "Public funding address. The key itself is never exposed."
+          },
+          "anonymousPull": {
+            "type": "boolean"
+          },
+          "lifecycleState": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "defaultBatchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "host",
+          "ensName",
+          "feedOwnerAddress",
+          "fundingAddress",
+          "anonymousPull",
+          "lifecycleState",
+          "defaultBatchId",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "RegistryQuote": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "durationDays": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "redundancy": {
+            "$ref": "#/components/schemas/Redundancy"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bucketDepth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pricePerChunk": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "bzzPerChunk": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "totalBzz": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "nativeGasCost": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "validForSeconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "registryId",
+          "sizeBytes",
+          "durationDays",
+          "redundancy",
+          "depth",
+          "bucketDepth",
+          "blocks",
+          "pricePerChunk",
+          "bzzPerChunk",
+          "totalBzz",
+          "nativeGasCost",
+          "validForSeconds",
+          "expiresAt"
+        ],
+        "additionalProperties": false,
+        "description": "Itemized registry purchase quote with a fixed validity window."
+      },
+      "RegistryDetail": {
+        "type": "object",
+        "properties": {
+          "registry": {
+            "$ref": "#/components/schemas/RegistrySummary"
+          },
+          "quote": {
+            "$ref": "#/components/schemas/RegistryQuote"
+          }
+        },
+        "required": [
+          "registry",
+          "quote"
+        ],
+        "additionalProperties": false
+      },
+      "RegistryList": {
+        "type": "object",
+        "properties": {
+          "registries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegistrySummary"
+            }
+          }
+        },
+        "required": [
+          "registries"
+        ],
+        "additionalProperties": false
+      },
+      "RegistryCreateRequest": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "maxLength": 63
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "ensName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "anonymousPull": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "slug",
+          "host",
+          "ensName"
+        ],
+        "additionalProperties": false
+      },
+      "RegistrySettingsUpdate": {
+        "type": "object",
+        "properties": {
+          "anonymousPull": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "anonymousPull"
+        ],
+        "additionalProperties": false
+      },
+      "Operation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "state": {
+            "$ref": "#/components/schemas/OperationState"
+          },
+          "transactionHash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^0x[0-9a-fA-F]{64}$"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "registryId",
+          "kind",
+          "state",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "RegistryLifecycle": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "operationState": {
+            "$ref": "#/components/schemas/OperationState"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "transactionHash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^0x[0-9a-fA-F]{64}$"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "registryId",
+          "state",
+          "operationState",
+          "retryable",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "RegistryRetryResult": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "accepted": {
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/Operation"
+          }
+        },
+        "required": [
+          "registryId",
+          "accepted",
+          "state",
+          "operation"
+        ],
+        "additionalProperties": false
+      },
+      "Stamp": {
+        "type": "object",
+        "properties": {
+          "batchId": {
+            "$ref": "#/components/schemas/BatchId"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "management": {
+            "type": "boolean"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bucketDepth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "utilizationBps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "capacityBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remainingBalance": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "lastPrice": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "estimatedExpiryAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresInSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/StampStatus"
+          }
+        },
+        "required": [
+          "batchId",
+          "label",
+          "management",
+          "depth",
+          "bucketDepth",
+          "utilizationBps",
+          "capacityBytes",
+          "remainingBalance",
+          "lastPrice",
+          "estimatedExpiryAt",
+          "expiresInSeconds",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "StampList": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "stamps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Stamp"
+            }
+          }
+        },
+        "required": [
+          "registryId",
+          "stamps"
+        ],
+        "additionalProperties": false
+      },
+      "TopUpQuote": {
+        "type": "object",
+        "properties": {
+          "batchId": {
+            "$ref": "#/components/schemas/BatchId"
+          },
+          "days": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "topUpAmount": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "nativeGasCost": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "lastPrice": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "validForSeconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "batchId",
+          "days",
+          "topUpAmount",
+          "nativeGasCost",
+          "lastPrice",
+          "validForSeconds",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      },
+      "TopUpStartRequest": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "days"
+        ],
+        "additionalProperties": false
+      },
+      "Repository": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,100}$",
+            "maxLength": 100
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RepositoryMode"
+          },
+          "batchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "tagCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lastPushAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "name",
+          "mode",
+          "batchId",
+          "tagCount",
+          "lastPushAt",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "RepositoryList": {
+        "type": "object",
+        "properties": {
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Repository"
+            }
+          }
+        },
+        "required": [
+          "registryId",
+          "repositories"
+        ],
+        "additionalProperties": false
+      },
+      "RepositoryCreateRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,100}$",
+            "maxLength": 100
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RepositoryMode"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "Required when mode is dedicated."
+          },
+          "durationDays": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Required when mode is dedicated."
+          },
+          "redundancy": {
+            "$ref": "#/components/schemas/Redundancy"
+          }
+        },
+        "required": [
+          "name",
+          "mode"
+        ],
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "validation_failed",
+              "unauthenticated",
+              "csrf_invalid",
+              "not_found",
+              "conflict",
+              "chain_unavailable",
+              "quote_expired",
+              "operation_in_progress",
+              "insufficient_funds",
+              "transaction_failed"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "additionalProperties": false
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Fixed error envelope: {error:{code,message,retryable}}. No dependency detail."
+      }
+    }
+  }
+}

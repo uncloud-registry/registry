@@ -1,0 +1,108 @@
+{
+  "adminMember": {
+    "id": 7,
+    "userId": 3,
+    "email": "alice@example.com",
+    "role": "admin",
+    "isOwner": true,
+    "capabilities": {
+      "canPull": true,
+      "canPush": true,
+      "canCreateRepo": true,
+      "canManageMembers": true,
+      "canTopUp": true
+    },
+    "policyState": "current",
+    "createdAt": "2026-10-10T08:15:00Z"
+  },
+  "writerMember": {
+    "id": 8,
+    "userId": 4,
+    "email": "bob@example.com",
+    "role": "writer",
+    "isOwner": false,
+    "capabilities": {
+      "canPull": true,
+      "canPush": true,
+      "canCreateRepo": false,
+      "canManageMembers": false,
+      "canTopUp": false
+    },
+    "policyState": "pending",
+    "createdAt": "2026-10-12T14:30:00Z"
+  },
+  "memberList": {
+    "registryId": 42,
+    "members": [
+      {
+        "id": 7,
+        "userId": 3,
+        "email": "alice@example.com",
+        "role": "admin",
+        "isOwner": true,
+        "capabilities": {
+          "canPull": true,
+          "canPush": true,
+          "canCreateRepo": true,
+          "canManageMembers": true,
+          "canTopUp": true
+        },
+        "policyState": "current",
+        "createdAt": "2026-10-10T08:15:00Z"
+      },
+      {
+        "id": 8,
+        "userId": 4,
+        "email": "bob@example.com",
+        "role": "writer",
+        "isOwner": false,
+        "capabilities": {
+          "canPull": true,
+          "canPush": true,
+          "canCreateRepo": false,
+          "canManageMembers": false,
+          "canTopUp": false
+        },
+        "policyState": "pending",
+        "createdAt": "2026-10-12T14:30:00Z"
+      }
+    ]
+  },
+  "updateMemberRoleRequest": {
+    "role": "reader"
+  },
+  "sentInvite": {
+    "id": 501,
+    "registryId": 42,
+    "email": "carol@example.com",
+    "role": "writer",
+    "delivery": "sent",
+    "invitedBy": "alice@example.com",
+    "expiresAt": "2026-10-24T09:30:00Z",
+    "createdAt": "2026-10-17T09:30:00Z"
+  },
+  "manualInvite": {
+    "id": 502,
+    "registryId": 42,
+    "email": "dave@example.com",
+    "role": "reader",
+    "delivery": "manual",
+    "manualUrl": "https://registry.example.com/accept?token=manual-placeholder",
+    "invitedBy": "alice@example.com",
+    "expiresAt": "2026-10-24T09:31:00Z",
+    "createdAt": "2026-10-17T09:31:00Z"
+  },
+  "inviteCreateRequest": {
+    "email": "carol@example.com",
+    "role": "writer"
+  },
+  "inviteAcceptRequest": {
+    "token": "accept-token-placeholder"
+  },
+  "inviteAcceptResult": {
+    "registryId": 42,
+    "memberId": 9,
+    "role": "writer",
+    "accepted": true
+  }
+}

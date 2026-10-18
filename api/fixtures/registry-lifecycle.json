@@ -1,0 +1,43 @@
+{
+  "lifecycleCreated": {
+    "registryId": 42,
+    "state": "created",
+    "operationState": "pending",
+    "retryable": false,
+    "updatedAt": "2026-10-17T09:30:00Z"
+  },
+  "lifecycleReady": {
+    "registryId": 42,
+    "state": "ready",
+    "operationState": "succeeded",
+    "retryable": false,
+    "transactionHash": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+    "updatedAt": "2026-10-17T09:34:00Z"
+  },
+  "lifecycleFailed": {
+    "registryId": 42,
+    "state": "failed",
+    "operationState": "failed",
+    "retryable": true,
+    "failureReason": "transaction reverted: insufficient allowance",
+    "transactionHash": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+    "updatedAt": "2026-10-17T09:33:00Z"
+  },
+  "updateSettingsRequest": {
+    "anonymousPull": false
+  },
+  "retryResult": {
+    "registryId": 42,
+    "accepted": true,
+    "state": "buying",
+    "operation": {
+      "id": 9001,
+      "registryId": 42,
+      "kind": "buy_batch",
+      "state": "running",
+      "transactionHash": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
+      "createdAt": "2026-10-17T09:31:00Z",
+      "updatedAt": "2026-10-17T09:33:00Z"
+    }
+  }
+}

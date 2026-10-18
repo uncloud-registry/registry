@@ -1,0 +1,75 @@
+{
+  "managementStamp": {
+    "batchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+    "label": "management",
+    "management": true,
+    "depth": 21,
+    "bucketDepth": 16,
+    "utilizationBps": 1250,
+    "capacityBytes": 4294967296,
+    "remainingBalance": "3399000000000000000000",
+    "lastPrice": "3125000000",
+    "estimatedExpiryAt": "2026-11-16T09:30:00Z",
+    "expiresInSeconds": 2592000,
+    "status": "active"
+  },
+  "expiringStamp": {
+    "batchId": "0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c",
+    "label": "repo/media",
+    "management": false,
+    "depth": 20,
+    "bucketDepth": 16,
+    "utilizationBps": 9820,
+    "capacityBytes": 2147483648,
+    "remainingBalance": "52000000000000",
+    "lastPrice": "3125000000",
+    "estimatedExpiryAt": "2026-10-20T09:30:00Z",
+    "expiresInSeconds": 259200,
+    "status": "expiring"
+  },
+  "stampList": {
+    "registryId": 42,
+    "stamps": [
+      {
+        "batchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "label": "management",
+        "management": true,
+        "depth": 21,
+        "bucketDepth": 16,
+        "utilizationBps": 1250,
+        "capacityBytes": 4294967296,
+        "remainingBalance": "3399000000000000000000",
+        "lastPrice": "3125000000",
+        "estimatedExpiryAt": "2026-11-16T09:30:00Z",
+        "expiresInSeconds": 2592000,
+        "status": "active"
+      },
+      {
+        "batchId": "0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c",
+        "label": "repo/media",
+        "management": false,
+        "depth": 20,
+        "bucketDepth": 16,
+        "utilizationBps": 9820,
+        "capacityBytes": 2147483648,
+        "remainingBalance": "52000000000000",
+        "lastPrice": "3125000000",
+        "estimatedExpiryAt": "2026-10-20T09:30:00Z",
+        "expiresInSeconds": 259200,
+        "status": "expiring"
+      }
+    ]
+  },
+  "topUpStartRequest": {
+    "days": 30
+  },
+  "topUpOperation": {
+    "id": 9002,
+    "registryId": 42,
+    "kind": "top_up",
+    "state": "pending",
+    "transactionHash": null,
+    "createdAt": "2026-10-17T09:36:00Z",
+    "updatedAt": "2026-10-17T09:36:00Z"
+  }
+}

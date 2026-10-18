@@ -1,0 +1,46 @@
+{
+  "managementRepository": {
+    "name": "site",
+    "mode": "management",
+    "batchId": null,
+    "tagCount": 12,
+    "lastPushAt": "2026-10-16T18:00:00Z",
+    "createdAt": "2026-10-11T10:00:00Z"
+  },
+  "dedicatedRepository": {
+    "name": "media",
+    "mode": "dedicated",
+    "batchId": "0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c",
+    "tagCount": 4,
+    "lastPushAt": null,
+    "createdAt": "2026-10-12T10:00:00Z"
+  },
+  "repositoryList": {
+    "registryId": 42,
+    "repositories": [
+      {
+        "name": "site",
+        "mode": "management",
+        "batchId": null,
+        "tagCount": 12,
+        "lastPushAt": "2026-10-16T18:00:00Z",
+        "createdAt": "2026-10-11T10:00:00Z"
+      },
+      {
+        "name": "media",
+        "mode": "dedicated",
+        "batchId": "0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c",
+        "tagCount": 4,
+        "lastPushAt": null,
+        "createdAt": "2026-10-12T10:00:00Z"
+      }
+    ]
+  },
+  "repositoryCreateRequest": {
+    "name": "media",
+    "mode": "dedicated",
+    "sizeBytes": 1073741824,
+    "durationDays": 30,
+    "redundancy": "medium"
+  }
+}

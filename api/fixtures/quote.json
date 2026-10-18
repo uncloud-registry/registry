@@ -1,0 +1,26 @@
+{
+  "registryQuote": {
+    "registryId": 42,
+    "sizeBytes": 1073741824,
+    "durationDays": 30,
+    "redundancy": "medium",
+    "depth": 21,
+    "bucketDepth": 16,
+    "blocks": 518400,
+    "pricePerChunk": "3125000000",
+    "bzzPerChunk": "1620000000000000",
+    "totalBzz": "3400000000000000000000",
+    "nativeGasCost": "4200000000000000",
+    "validForSeconds": 300,
+    "expiresAt": "2026-10-17T09:35:00Z"
+  },
+  "topUpQuote": {
+    "batchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+    "days": 30,
+    "topUpAmount": "1620000000000000",
+    "nativeGasCost": "2100000000000000",
+    "lastPrice": "3125000000",
+    "validForSeconds": 300,
+    "expiresAt": "2026-10-17T09:35:00Z"
+  }
+}

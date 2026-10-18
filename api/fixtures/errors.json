@@ -1,0 +1,72 @@
+{
+  "validationFailed": {
+    "error": {
+      "code": "validation_failed",
+      "message": "duration must be a positive number of days",
+      "retryable": false
+    }
+  },
+  "unauthenticated": {
+    "error": {
+      "code": "unauthenticated",
+      "message": "a valid session is required",
+      "retryable": false
+    }
+  },
+  "csrfInvalid": {
+    "error": {
+      "code": "csrf_invalid",
+      "message": "missing or invalid CSRF token",
+      "retryable": false
+    }
+  },
+  "notFound": {
+    "error": {
+      "code": "not_found",
+      "message": "registry not found",
+      "retryable": false
+    }
+  },
+  "conflict": {
+    "error": {
+      "code": "conflict",
+      "message": "repository already exists",
+      "retryable": false
+    }
+  },
+  "chainUnavailable": {
+    "error": {
+      "code": "chain_unavailable",
+      "message": "chain service is unavailable",
+      "retryable": true
+    }
+  },
+  "quoteExpired": {
+    "error": {
+      "code": "quote_expired",
+      "message": "the quote has expired; recompute and retry",
+      "retryable": true
+    }
+  },
+  "operationInProgress": {
+    "error": {
+      "code": "operation_in_progress",
+      "message": "another operation is already in progress",
+      "retryable": true
+    }
+  },
+  "insufficientFunds": {
+    "error": {
+      "code": "insufficient_funds",
+      "message": "the funding address does not cover the quoted amount",
+      "retryable": true
+    }
+  },
+  "transactionFailed": {
+    "error": {
+      "code": "transaction_failed",
+      "message": "the chain transaction reverted",
+      "retryable": true
+    }
+  }
+}

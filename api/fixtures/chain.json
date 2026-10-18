@@ -1,0 +1,22 @@
+{
+  "mainnetChain": {
+    "chainId": 1,
+    "chainName": "mainnet",
+    "rpcUrl": "https://rpc.gnosischain.com",
+    "explorerUrl": "https://gnosisscan.io",
+    "bzzContractAddress": "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da",
+    "postageContractAddress": "0x45a1502382541cd610cc9068e88727426b696293",
+    "blockTimeSeconds": 5,
+    "minValidityBlocks": 24
+  },
+  "sepoliaChain": {
+    "chainId": 11155111,
+    "chainName": "sepolia",
+    "rpcUrl": "https://rpc.sepolia.example.org",
+    "explorerUrl": "https://explorer.sepolia.example.org",
+    "bzzContractAddress": "0x1234567890abcdef1234567890abcdef12345678",
+    "postageContractAddress": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+    "blockTimeSeconds": 12,
+    "minValidityBlocks": 12
+  }
+}

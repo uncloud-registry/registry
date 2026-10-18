@@ -1,0 +1,65 @@
+{
+  "registrySummary": {
+    "id": 42,
+    "slug": "team-docs",
+    "host": "docs.example.com",
+    "ensName": "team-docs.eth",
+    "feedOwnerAddress": "0x1234567890abcdef1234567890abcdef12345678",
+    "fundingAddress": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+    "anonymousPull": true,
+    "lifecycleState": "ready",
+    "defaultBatchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+    "createdAt": "2026-10-10T08:15:00Z"
+  },
+  "registryDetail": {
+    "registry": {
+      "id": 42,
+      "slug": "team-docs",
+      "host": "docs.example.com",
+      "ensName": "team-docs.eth",
+      "feedOwnerAddress": "0x1234567890abcdef1234567890abcdef12345678",
+      "fundingAddress": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+      "anonymousPull": true,
+      "lifecycleState": "ready",
+      "defaultBatchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+      "createdAt": "2026-10-10T08:15:00Z"
+    },
+    "quote": {
+      "registryId": 42,
+      "sizeBytes": 1073741824,
+      "durationDays": 30,
+      "redundancy": "medium",
+      "depth": 21,
+      "bucketDepth": 16,
+      "blocks": 518400,
+      "pricePerChunk": "3125000000",
+      "bzzPerChunk": "1620000000000000",
+      "totalBzz": "3400000000000000000000",
+      "nativeGasCost": "4200000000000000",
+      "validForSeconds": 300,
+      "expiresAt": "2026-10-17T09:35:00Z"
+    }
+  },
+  "registryList": {
+    "registries": [
+      {
+        "id": 42,
+        "slug": "team-docs",
+        "host": "docs.example.com",
+        "ensName": "team-docs.eth",
+        "feedOwnerAddress": "0x1234567890abcdef1234567890abcdef12345678",
+        "fundingAddress": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+        "anonymousPull": true,
+        "lifecycleState": "ready",
+        "defaultBatchId": "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "createdAt": "2026-10-10T08:15:00Z"
+      }
+    ]
+  },
+  "registryCreateRequest": {
+    "slug": "team-docs",
+    "host": "docs.example.com",
+    "ensName": "team-docs.eth",
+    "anonymousPull": true
+  }
+}
