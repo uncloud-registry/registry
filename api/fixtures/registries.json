@@ -38,7 +38,15 @@
       "nativeGasCost": "4200000000000000",
       "validForSeconds": 300,
       "expiresAt": "2026-10-17T09:35:00Z"
-    }
+    },
+    "lifecycle": {
+      "registryId": 42,
+      "state": "ready",
+      "operationState": "succeeded",
+      "retryable": false,
+      "updatedAt": "2026-10-17T09:30:00Z"
+    },
+    "operation": null
   },
   "registryList": {
     "registries": [

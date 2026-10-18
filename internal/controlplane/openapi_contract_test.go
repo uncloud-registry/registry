@@ -3,18 +3,22 @@ package controlplane
 // TestOpenAPIV1Contract freezes the sole Phase 4/5 wire contract in
 // api/openapi-v1.json. It is intentionally standard-library-only: it parses the
 // OpenAPI 3.1 document, enforces the frozen route/operationId/security surface,
-// rejects JSON number/integer declarations for token amounts, and validates
-// every canonical fixture against its named component schema. It fails before
-// api/openapi-v1.json exists so the contract is authored against a real RED.
+// recursively resolves every local $ref, pins enums and per-operation
+// request/response refs, rejects JSON number/integer declarations for token
+// amounts, and validates every canonical fixture against its named component
+// schema. It fails before api/openapi-v1.json exists so the contract is authored
+// against a real RED.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,35 +29,86 @@ const (
 	oapiFixtureRel   = "../../api/fixtures"
 	// oapiDecimalAmount is the canonical base-unit decimal string pattern.
 	oapiDecimalAmount = `^(0|[1-9][0-9]*)$`
+	// oapiIntegerSyntax is the only accepted JSON integer syntax (no leading
+	// zeros, no decimal point, no exponent, optional minus).
+	oapiIntegerSyntax = `^-?(0|[1-9][0-9]*)$`
+	// Field-scoped placeholder values. No other placeholder form is allowed.
+	oapiCSRFPlaceholder      = "csrfToken-placeholder"
+	oapiManualURLPlaceholder = "https://registry.example.com/accept?token=manual_url-placeholder"
 )
 
-// oapiOperation is one frozen method/path/operationId triple.
+// oapiOperation is one frozen method/path/operationId plus the pinned request
+// and success response schema component names.
 type oapiOperation struct {
-	Method string
-	Path   string
-	ID     string
+	Method        string
+	Path          string
+	ID            string
+	Request       string // "" means the operation must not declare a request body
+	SuccessStatus string
+	SuccessSchema string
 }
 
 // oapiExpectedOperations is the exact Task 4.0a route and operation ID freeze.
 var oapiExpectedOperations = []oapiOperation{
-	{"GET", "/api/v1/session", "getSession"},
-	{"GET", "/api/v1/chain", "getChain"},
-	{"GET", "/api/v1/registries", "listRegistries"},
-	{"POST", "/api/v1/registries", "createRegistry"},
-	{"GET", "/api/v1/registries/{registryId}", "getRegistry"},
-	{"PATCH", "/api/v1/registries/{registryId}", "updateRegistrySettings"},
-	{"GET", "/api/v1/registries/{registryId}/quote", "getRegistryQuote"},
-	{"POST", "/api/v1/registries/{registryId}/retry", "retryRegistry"},
-	{"GET", "/api/v1/registries/{registryId}/stamps", "listStamps"},
-	{"GET", "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote", "getTopUpQuote"},
-	{"POST", "/api/v1/registries/{registryId}/stamps/{batchId}/topup", "startTopUp"},
-	{"GET", "/api/v1/registries/{registryId}/repos", "listRepositories"},
-	{"POST", "/api/v1/registries/{registryId}/repos", "createRepository"},
-	{"GET", "/api/v1/registries/{registryId}/members", "listMembers"},
-	{"PATCH", "/api/v1/registries/{registryId}/members/{memberId}", "updateMemberRole"},
-	{"POST", "/api/v1/registries/{registryId}/invites", "createInvite"},
-	{"POST", "/api/v1/registries/{registryId}/invites/{inviteId}/resend", "resendInvite"},
-	{"POST", "/api/v1/invites/accept", "acceptInvite"},
+	{"GET", "/api/v1/session", "getSession", "", "200", "Session"},
+	{"GET", "/api/v1/chain", "getChain", "", "200", "Chain"},
+	{"GET", "/api/v1/registries", "listRegistries", "", "200", "RegistryList"},
+	{"POST", "/api/v1/registries", "createRegistry", "RegistryCreateRequest", "201", "RegistryDetail"},
+	{"GET", "/api/v1/registries/{registryId}", "getRegistry", "", "200", "RegistryDetail"},
+	{"PATCH", "/api/v1/registries/{registryId}", "updateRegistrySettings", "RegistrySettingsUpdate", "200", "RegistrySummary"},
+	{"GET", "/api/v1/registries/{registryId}/quote", "getRegistryQuote", "", "200", "RegistryQuote"},
+	{"POST", "/api/v1/registries/{registryId}/retry", "retryRegistry", "", "202", "RegistryRetryResult"},
+	{"GET", "/api/v1/registries/{registryId}/stamps", "listStamps", "", "200", "StampList"},
+	{"GET", "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote", "getTopUpQuote", "", "200", "TopUpQuote"},
+	{"POST", "/api/v1/registries/{registryId}/stamps/{batchId}/topup", "startTopUp", "TopUpStartRequest", "202", "Operation"},
+	{"GET", "/api/v1/registries/{registryId}/repos", "listRepositories", "", "200", "RepositoryList"},
+	{"POST", "/api/v1/registries/{registryId}/repos", "createRepository", "RepositoryCreateRequest", "201", "Repository"},
+	{"GET", "/api/v1/registries/{registryId}/members", "listMembers", "", "200", "MemberList"},
+	{"PATCH", "/api/v1/registries/{registryId}/members/{memberId}", "updateMemberRole", "MemberRoleUpdateRequest", "200", "Member"},
+	{"POST", "/api/v1/registries/{registryId}/invites", "createInvite", "InviteCreateRequest", "201", "Invite"},
+	{"POST", "/api/v1/registries/{registryId}/invites/{inviteId}/resend", "resendInvite", "", "200", "Invite"},
+	{"POST", "/api/v1/invites/accept", "acceptInvite", "InviteAcceptRequest", "200", "InviteAcceptResult"},
+}
+
+// oapiExpectedResponses pins each reusable error response to its HTTP status and
+// its fixed error code.
+var oapiExpectedResponses = []struct {
+	Name   string
+	Status string
+	Code   string
+}{
+	{"BadRequest", "400", "validation_failed"},
+	{"Unauthenticated", "401", "unauthenticated"},
+	{"PaymentRequired", "402", "insufficient_funds"},
+	{"Forbidden", "403", "csrf_invalid"},
+	{"NotFound", "404", "not_found"},
+	{"Conflict", "409", "conflict"},
+	{"QuoteExpired", "410", "quote_expired"},
+	{"Locked", "423", "operation_in_progress"},
+	{"BadGateway", "502", "transaction_failed"},
+	{"ServiceUnavailable", "503", "chain_unavailable"},
+}
+
+// oapiExpectedEnums pins the exact enum sets.
+var oapiExpectedEnums = map[string][]string{
+	"LifecycleState": {"created", "awaiting_funds", "funded", "buying", "publishing", "ready", "failed"},
+	"OperationState": {"pending", "running", "succeeded", "failed"},
+	"Role":           {"admin", "maintainer", "writer", "reader"},
+	"DeliveryState":  {"sent", "failed", "manual"},
+	"StampStatus":    {"active", "expiring", "expired"},
+	"Redundancy":     {"none", "medium"},
+	"PolicyState":    {"current", "pending"},
+	"RepositoryMode": {"management", "dedicated"},
+	"Error":          {"validation_failed", "unauthenticated", "csrf_invalid", "not_found", "conflict", "chain_unavailable", "quote_expired", "operation_in_progress", "insufficient_funds", "transaction_failed"},
+}
+
+// oapiImplementedFormats is every string/integer format the validator supports;
+// the contract must not use a format outside this set.
+var oapiImplementedFormats = map[string]bool{
+	"date-time": true,
+	"email":     true,
+	"uri":       true,
+	"int64":     true,
 }
 
 // oapiFixtureFiles is the complete set of canonical fixture files.
@@ -108,6 +163,7 @@ var oapiFixtureManifest = []oapiFixtureEntry{
 	{"repositories.json", "managementRepository", "Repository"},
 	{"repositories.json", "dedicatedRepository", "Repository"},
 	{"repositories.json", "repositoryList", "RepositoryList"},
+	{"repositories.json", "repositoryCreateManagementRequest", "RepositoryCreateRequest"},
 	{"repositories.json", "repositoryCreateRequest", "RepositoryCreateRequest"},
 
 	{"members-invites.json", "adminMember", "Member"},
@@ -115,6 +171,7 @@ var oapiFixtureManifest = []oapiFixtureEntry{
 	{"members-invites.json", "memberList", "MemberList"},
 	{"members-invites.json", "updateMemberRoleRequest", "MemberRoleUpdateRequest"},
 	{"members-invites.json", "sentInvite", "Invite"},
+	{"members-invites.json", "failedInvite", "Invite"},
 	{"members-invites.json", "manualInvite", "Invite"},
 	{"members-invites.json", "inviteCreateRequest", "InviteCreateRequest"},
 	{"members-invites.json", "inviteAcceptRequest", "InviteAcceptRequest"},
@@ -246,30 +303,26 @@ func TestOpenAPIV1Contract(t *testing.T) {
 				}
 				op, _ := raw.(map[string]any)
 				secs, _ := op["security"].([]any)
-				if len(secs) == 0 {
-					t.Errorf("%s %s: missing security requirement", strings.ToUpper(m), path)
+				if len(secs) != 1 {
+					t.Errorf("%s %s: must declare exactly one security requirement object, got %d", strings.ToUpper(m), path, len(secs))
 					continue
 				}
-				var hasCookie, csrfWithCookie, csrfAnywhere bool
-				for _, s := range secs {
-					req, _ := s.(map[string]any)
-					_, cookie := req["CookieSession"]
-					_, csrf := req["CSRFToken"]
-					hasCookie = hasCookie || cookie
-					csrfAnywhere = csrfAnywhere || csrf
-					csrfWithCookie = csrfWithCookie || (cookie && csrf)
+				req, _ := secs[0].(map[string]any)
+				wantKeys := map[string]bool{"CookieSession": true}
+				if m == "post" || m == "patch" {
+					wantKeys = map[string]bool{"CookieSession": true, "CSRFToken": true}
 				}
-				if !hasCookie {
-					t.Errorf("%s %s: must require CookieSession", strings.ToUpper(m), path)
+				if len(req) != len(wantKeys) {
+					t.Errorf("%s %s: security requirement keys = %v, want exactly %v", strings.ToUpper(m), path, oapiKeys(req), wantKeys)
 				}
-				switch m {
-				case "post", "patch":
-					if !csrfWithCookie {
-						t.Errorf("%s %s: mutation must require CookieSession AND CSRFToken together", strings.ToUpper(m), path)
+				for k := range wantKeys {
+					if _, ok := req[k]; !ok {
+						t.Errorf("%s %s: security requirement missing %s", strings.ToUpper(m), path, k)
 					}
-				case "get":
-					if csrfAnywhere {
-						t.Errorf("%s %s: GET must not require CSRFToken", strings.ToUpper(m), path)
+				}
+				for k := range req {
+					if !wantKeys[k] {
+						t.Errorf("%s %s: security requirement has unexpected scheme %s", strings.ToUpper(m), path, k)
 					}
 				}
 			}
@@ -290,8 +343,187 @@ func TestOpenAPIV1Contract(t *testing.T) {
 		}
 	})
 
+	t.Run("refs are local and resolvable", func(t *testing.T) {
+		refs := oapiCollectRefs(doc)
+		v := &oapiValidator{root: doc}
+		for _, site := range refs {
+			if !strings.HasPrefix(site.Ref, "#/") {
+				t.Errorf("%s: external $ref %q is not allowed", site.Path, site.Ref)
+				continue
+			}
+			if _, err := v.resolve(site.Ref); err != nil {
+				t.Errorf("%s: dangling $ref: %v", site.Path, err)
+			}
+		}
+	})
+
+	t.Run("operation media and schema refs", func(t *testing.T) {
+		ops := oapiOperationsByID(doc)
+		schemas := oapiComponentMap(t, doc, "schemas")
+		errResponses := oapiResponseIndex()
+		for _, spec := range oapiExpectedOperations {
+			op, ok := ops[spec.ID]
+			if !ok {
+				t.Errorf("operation %s not found", spec.ID)
+				continue
+			}
+			rb, hasBody := op["requestBody"].(map[string]any)
+			if spec.Request == "" {
+				if hasBody {
+					t.Errorf("%s: must not declare a request body", spec.ID)
+				}
+			} else {
+				if !hasBody {
+					t.Errorf("%s: missing request body", spec.ID)
+				} else if got := oapiMediaSchemaRef(t, spec.ID+" request", rb); got != "#/components/schemas/"+spec.Request {
+					t.Errorf("%s request schema = %q, want %q", spec.ID, got, "#/components/schemas/"+spec.Request)
+				}
+			}
+			responses, _ := op["responses"].(map[string]any)
+			success, ok := responses[spec.SuccessStatus].(map[string]any)
+			if !ok {
+				t.Errorf("%s: missing %s success response", spec.ID, spec.SuccessStatus)
+			} else if got := oapiMediaSchemaRef(t, spec.ID+" "+spec.SuccessStatus, success); got != "#/components/schemas/"+spec.SuccessSchema {
+				t.Errorf("%s %s schema = %q, want %q", spec.ID, spec.SuccessStatus, got, "#/components/schemas/"+spec.SuccessSchema)
+			}
+			for status, raw := range responses {
+				if status[0] != '4' && status[0] != '5' {
+					continue
+				}
+				refResp, ok := raw.(map[string]any)
+				if !ok {
+					t.Errorf("%s %s: error response must be a $ref", spec.ID, status)
+					continue
+				}
+				ref, _ := refResp["$ref"].(string)
+				name, ok := errResponses[ref]
+				if !ok {
+					t.Errorf("%s %s: error response ref %q is not a reusable component response", spec.ID, status, ref)
+					continue
+				}
+				if name != status {
+					t.Errorf("%s: error response %s references component for status %s", spec.ID, status, name)
+				}
+			}
+			if !oapiKeyPresent(schemas, spec.SuccessSchema) {
+				t.Errorf("%s: success schema %q is not a declared component schema", spec.ID, spec.SuccessSchema)
+			}
+		}
+		if !oapiHasStatus(ops["acceptInvite"], "403") {
+			t.Errorf("acceptInvite: missing reusable 403 csrf_invalid response")
+		}
+	})
+
+	t.Run("enum sets", func(t *testing.T) {
+		schemas := oapiComponentMap(t, doc, "schemas")
+		for name, want := range oapiExpectedEnums {
+			var enumRaw any
+			if name == "Error" {
+				errSchema, _ := schemas["Error"].(map[string]any)
+				props, _ := errSchema["properties"].(map[string]any)
+				if code, ok := props["code"].(map[string]any); ok {
+					enumRaw = code["enum"]
+				}
+			} else if schema, ok := schemas[name].(map[string]any); ok {
+				enumRaw = schema["enum"]
+			} else {
+				t.Errorf("enum schema %s missing", name)
+				continue
+			}
+			got := oapiStringSet(enumRaw)
+			if !oapiSameSet(got, want) {
+				t.Errorf("%s enum = %v, want exactly %v", name, got, want)
+			}
+		}
+	})
+
+	t.Run("closed and required object schemas", func(t *testing.T) {
+		schemas := oapiComponentMap(t, doc, "schemas")
+		names := make([]string, 0, len(schemas))
+		for name := range schemas {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			schema, _ := schemas[name].(map[string]any)
+			if schema == nil {
+				continue
+			}
+			if _, hasProps := schema["properties"].(map[string]any); !hasProps {
+				continue
+			}
+			if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+				t.Errorf("%s: object schema must set additionalProperties:false", name)
+			}
+			req, ok := schema["required"].([]any)
+			if !ok || len(req) == 0 {
+				t.Errorf("%s: object schema must declare a non-empty required list", name)
+			}
+		}
+	})
+
+	t.Run("known string and integer formats", func(t *testing.T) {
+		schemas := oapiComponentMap(t, doc, "schemas")
+		var walk func(any, string)
+		walk = func(node any, path string) {
+			switch n := node.(type) {
+			case map[string]any:
+				if f, ok := n["format"].(string); ok {
+					if !oapiImplementedFormats[f] {
+						t.Errorf("%s: format %q has no validator", path, f)
+					}
+				}
+				keys := make([]string, 0, len(n))
+				for k := range n {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					walk(n[k], path+"/"+k)
+				}
+			case []any:
+				for i, item := range n {
+					walk(item, fmt.Sprintf("%s/%d", path, i))
+				}
+			}
+		}
+		walk(schemas, "#/components/schemas")
+	})
+
+	t.Run("per-status error code mapping", func(t *testing.T) {
+		responses := oapiComponentMap(t, doc, "responses")
+		for _, want := range oapiExpectedResponses {
+			resp, ok := responses[want.Name].(map[string]any)
+			if !ok {
+				t.Errorf("missing reusable response %s", want.Name)
+				continue
+			}
+			env, _ := resp["content"].(map[string]any)
+			media, _ := env["application/json"].(map[string]any)
+			example, _ := media["example"].(map[string]any)
+			errObj, _ := example["error"].(map[string]any)
+			if code, _ := errObj["code"].(string); code != want.Code {
+				t.Errorf("%s (%s) example error code = %q, want %q", want.Name, want.Status, code, want.Code)
+			}
+		}
+	})
+
+	t.Run("chain_unavailable fixture is exact", func(t *testing.T) {
+		got := fixtures["errors.json"]["chainUnavailable"]
+		want := map[string]any{
+			"error": map[string]any{
+				"code":      "chain_unavailable",
+				"message":   "chain service is unavailable",
+				"retryable": true,
+			},
+		}
+		if !oapiEqual(got, want) {
+			t.Errorf("chainUnavailable fixture = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("monetary fields are decimal strings", func(t *testing.T) {
-		v := &oapiValidator{root: doc, refStack: map[string]bool{}}
+		v := &oapiValidator{root: doc}
 		var problems []string
 		v.scanMonetary(doc["components"], "#/components", &problems)
 		sort.Strings(problems)
@@ -319,7 +551,7 @@ func TestOpenAPIV1Contract(t *testing.T) {
 				t.Errorf("manifest references unknown schema %q", entry.Schema)
 				continue
 			}
-			v := &oapiValidator{root: doc, refStack: map[string]bool{}}
+			v := &oapiValidator{root: doc}
 			v.validate(schema, value, entry.File+"#"+entry.Entry)
 			sort.Strings(v.errs)
 			for _, e := range v.errs {
@@ -339,8 +571,53 @@ func TestOpenAPIV1Contract(t *testing.T) {
 		}
 	})
 
-	t.Run("invite manual link exposure", func(t *testing.T) {
+	t.Run("closed variant unions and registry detail", func(t *testing.T) {
+		schemas := oapiComponentMap(t, doc, "schemas")
+		union := func(name string) []string {
+			s, _ := schemas[name].(map[string]any)
+			var refs []string
+			for _, branch := range oapiSlice(s["oneOf"]) {
+				if m, ok := branch.(map[string]any); ok {
+					if ref, ok := m["$ref"].(string); ok {
+						refs = append(refs, strings.TrimPrefix(ref, "#/components/schemas/"))
+					}
+				}
+			}
+			sort.Strings(refs)
+			return refs
+		}
+		if got := union("Invite"); !oapiSameSet(got, []string{"InviteFailed", "InviteManual", "InviteSent"}) {
+			t.Errorf("Invite oneOf = %v, want exactly [InviteFailed InviteManual InviteSent]", got)
+		}
+		if got := union("RepositoryCreateRequest"); !oapiSameSet(got, []string{"RepositoryCreateDedicated", "RepositoryCreateManagement"}) {
+			t.Errorf("RepositoryCreateRequest oneOf = %v, want exactly [RepositoryCreateDedicated RepositoryCreateManagement]", got)
+		}
+		detail, _ := schemas["RegistryDetail"].(map[string]any)
+		if req := oapiStringSet(detail["required"]); !oapiSameSet(req, []string{"lifecycle", "operation", "quote", "registry"}) {
+			t.Errorf("RegistryDetail required = %v, want exactly [lifecycle operation quote registry]", req)
+		}
+		props, _ := detail["properties"].(map[string]any)
+		if lc, ok := props["lifecycle"].(map[string]any); !ok || lc["$ref"] != "#/components/schemas/RegistryLifecycle" {
+			t.Errorf("RegistryDetail.lifecycle must $ref RegistryLifecycle, got %v", props["lifecycle"])
+		}
+		if op, ok := props["operation"].(map[string]any); !ok || op["$ref"] != "#/components/schemas/Operation" {
+			if _, has := op["anyOf"]; !has {
+				t.Errorf("RegistryDetail.operation must be a nullable Operation, got %v", props["operation"])
+			}
+		}
+	})
+
+	t.Run("invite manual_url exposure", func(t *testing.T) {
 		file := fixtures["members-invites.json"]
+		for name, raw := range file {
+			if _, hasCamel := raw.(map[string]any); hasCamel {
+				if inv, ok := raw.(map[string]any); ok {
+					if _, bad := inv["manualUrl"]; bad {
+						t.Errorf("members-invites.json#%s: wire field is manual_url, not manualUrl", name)
+					}
+				}
+			}
+		}
 		for _, entry := range oapiFixtureManifest {
 			if entry.Schema != "Invite" {
 				continue
@@ -349,13 +626,13 @@ func TestOpenAPIV1Contract(t *testing.T) {
 			if !ok {
 				continue
 			}
-			_, hasManual := inv["manualUrl"]
+			_, hasManual := inv["manual_url"]
 			isManual := inv["delivery"] == "manual"
-			if isManual && (!hasManual || inv["manualUrl"] == nil) {
-				t.Errorf("%s#%s: manual delivery must expose manualUrl", entry.File, entry.Entry)
+			if isManual && (!hasManual || inv["manual_url"] == nil) {
+				t.Errorf("%s#%s: manual delivery must expose manual_url", entry.File, entry.Entry)
 			}
-			if !isManual && hasManual && inv["manualUrl"] != nil {
-				t.Errorf("%s#%s: %v delivery must not expose manualUrl", entry.File, entry.Entry, inv["delivery"])
+			if !isManual && hasManual && inv["manual_url"] != nil {
+				t.Errorf("%s#%s: %v delivery must not expose manual_url", entry.File, entry.Entry, inv["delivery"])
 			}
 		}
 	})
@@ -382,11 +659,7 @@ func oapiLoadDoc(t *testing.T) map[string]any {
 	if err != nil {
 		t.Fatalf("api/openapi-v1.json is not readable (contract not yet authored): %v", err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("parse api/openapi-v1.json: %v", err)
-	}
-	return doc
+	return oapiDecode(t, raw, "api/openapi-v1.json")
 }
 
 func oapiLoadFixtures(t *testing.T) map[string]map[string]any {
@@ -402,12 +675,29 @@ func oapiLoadFixtures(t *testing.T) map[string]map[string]any {
 			t.Fatalf("fixture %s is not readable: %v", name, err)
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(raw, &obj); err != nil {
+		if err := oapiDecoder(bytes.NewReader(raw)).Decode(&obj); err != nil {
 			t.Fatalf("parse fixture %s: %v", name, err)
 		}
 		out[name] = obj
 	}
 	return out
+}
+
+func oapiDecode(t *testing.T, raw []byte, label string) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	if err := oapiDecoder(bytes.NewReader(raw)).Decode(&doc); err != nil {
+		t.Fatalf("parse %s: %v", label, err)
+	}
+	return doc
+}
+
+// oapiDecoder is the ONE decoder shape used for the contract and fixtures:
+// UseNumber preserves exact integer syntax and int64 range checking.
+func oapiDecoder(r *bytes.Reader) *json.Decoder {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	return dec
 }
 
 func oapiComponentMap(t *testing.T, doc map[string]any, key string) map[string]any {
@@ -451,12 +741,118 @@ func oapiRouteIndex(t *testing.T, doc map[string]any) map[string]string {
 	return out
 }
 
+// oapiOperationsByID indexes every declared operation by its operationId.
+func oapiOperationsByID(doc map[string]any) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	paths, _ := doc["paths"].(map[string]any)
+	for _, item := range paths {
+		opMap, _ := item.(map[string]any)
+		for method, raw := range opMap {
+			if !oapiIsMethod(strings.ToLower(method)) {
+				continue
+			}
+			op, _ := raw.(map[string]any)
+			if id, _ := op["operationId"].(string); id != "" {
+				out[id] = op
+			}
+		}
+	}
+	return out
+}
+
+// oapiResponseIndex maps "#/components/responses/<Name>" to the HTTP status that
+// reusable response is pinned to.
+func oapiResponseIndex() map[string]string {
+	out := map[string]string{}
+	for _, r := range oapiExpectedResponses {
+		out["#/components/responses/"+r.Name] = r.Status
+	}
+	return out
+}
+
+func oapiMediaSchemaRef(t *testing.T, label string, node map[string]any) string {
+	t.Helper()
+	content, ok := node["content"].(map[string]any)
+	if !ok {
+		t.Errorf("%s: missing content", label)
+		return ""
+	}
+	if len(content) != 1 {
+		t.Errorf("%s: content must be exactly application/json, got %v", label, oapiKeys(content))
+	}
+	media, ok := content["application/json"].(map[string]any)
+	if !ok {
+		t.Errorf("%s: missing application/json media type", label)
+		return ""
+	}
+	schema, ok := media["schema"].(map[string]any)
+	if !ok {
+		t.Errorf("%s: missing schema", label)
+		return ""
+	}
+	ref, _ := schema["$ref"].(string)
+	return ref
+}
+
+func oapiHasStatus(op map[string]any, status string) bool {
+	responses, _ := op["responses"].(map[string]any)
+	_, ok := responses[status]
+	return ok
+}
+
+func oapiKeyPresent(m map[string]any, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
+// oapiRefSite is one $ref occurrence and its document path.
+type oapiRefSite struct {
+	Path string
+	Ref  string
+}
+
+func oapiCollectRefs(node any) []oapiRefSite {
+	var out []oapiRefSite
+	var walk func(any, string)
+	walk = func(n any, path string) {
+		switch v := n.(type) {
+		case map[string]any:
+			if ref, ok := v["$ref"].(string); ok {
+				out = append(out, oapiRefSite{Path: path, Ref: ref})
+			}
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(v[k], path+"/"+k)
+			}
+		case []any:
+			for i, item := range v {
+				walk(item, fmt.Sprintf("%s/%d", path, i))
+			}
+		}
+	}
+	walk(node, "#")
+	return out
+}
+
 func oapiIsMethod(m string) bool {
 	switch m {
 	case "get", "post", "put", "patch", "delete", "head", "options", "trace":
 		return true
 	}
 	return false
+}
+
+func oapiKeys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -493,23 +889,30 @@ func (v *oapiValidator) resolve(ref string) (any, error) {
 	return cur, nil
 }
 
-func (v *oapiValidator) deref(schema any) any {
+// resolveSchema follows a local $ref chain and fails on an unresolved or cyclic
+// ref rather than silently returning the ref node.
+func (v *oapiValidator) resolveSchema(schema any) (any, error) {
+	seen := map[string]bool{}
 	for i := 0; i < 32; i++ {
 		m, ok := schema.(map[string]any)
 		if !ok {
-			return schema
+			return schema, nil
 		}
 		ref, ok := m["$ref"].(string)
 		if !ok {
-			return schema
+			return schema, nil
 		}
+		if seen[ref] {
+			return nil, fmt.Errorf("cyclic $ref %q", ref)
+		}
+		seen[ref] = true
 		next, err := v.resolve(ref)
 		if err != nil {
-			return schema
+			return nil, err
 		}
 		schema = next
 	}
-	return schema
+	return nil, fmt.Errorf("$ref chain too deep")
 }
 
 func (v *oapiValidator) validate(schema any, value any, path string) {
@@ -527,6 +930,9 @@ func (v *oapiValidator) validate(schema any, value any, path string) {
 
 func (v *oapiValidator) validateMap(s map[string]any, value any, path string) {
 	if ref, ok := s["$ref"].(string); ok {
+		if v.refStack == nil {
+			v.refStack = map[string]bool{}
+		}
 		if v.refStack[ref] {
 			return
 		}
@@ -569,6 +975,12 @@ func (v *oapiValidator) validateMap(s map[string]any, value any, path string) {
 	if len(types) > 0 && !oapiTypeMatches(types, value) {
 		v.addf("%s: type mismatch (want %v, got %T)", path, types, value)
 		return
+	}
+	if oapiHasType(types, "integer") {
+		if n, ok := value.(json.Number); ok && !oapiIntegerOK(n) {
+			v.addf("%s: %q is not a valid int64 integer", path, n.String())
+			return
+		}
 	}
 
 	switch val := value.(type) {
@@ -628,12 +1040,14 @@ func (v *oapiValidator) validateMap(s map[string]any, value any, path string) {
 		if f, ok := s["format"].(string); ok {
 			v.checkFormat(f, val, path)
 		}
-	case float64:
-		if mn, ok := oapiNumber(s["minimum"]); ok && val < mn {
-			v.addf("%s: %v below minimum %v", path, val, mn)
-		}
-		if mx, ok := oapiNumber(s["maximum"]); ok && val > mx {
-			v.addf("%s: %v above maximum %v", path, val, mx)
+	case json.Number:
+		if f, err := val.Float64(); err == nil {
+			if mn, ok := oapiNumber(s["minimum"]); ok && f < mn {
+				v.addf("%s: %v below minimum %v", path, val, mn)
+			}
+			if mx, ok := oapiNumber(s["maximum"]); ok && f > mx {
+				v.addf("%s: %v above maximum %v", path, val, mx)
+			}
 		}
 	}
 }
@@ -673,11 +1087,17 @@ func (v *oapiValidator) checkFormat(format, val, path string) {
 		if !strings.Contains(val, "@") || strings.HasPrefix(val, "@") || strings.HasSuffix(val, "@") {
 			v.addf("%s: %q is not an email", path, val)
 		}
+	case "uri":
+		u, err := url.Parse(val)
+		if err != nil || !u.IsAbs() || u.Scheme == "" {
+			v.addf("%s: %q is not an absolute URI", path, val)
+		}
 	}
 }
 
-// scanMonetary walks every schema and rejects number/integer declarations for
-// token/native/price/balance/monetary-gas fields; those must be decimal strings.
+// scanMonetary walks every schema and rejects number/integer/invalid declarations
+// for token/native/price/balance/monetary-gas fields; those must be exactly a
+// string carrying the canonical decimal pattern.
 func (v *oapiValidator) scanMonetary(schema any, path string, out *[]string) {
 	switch s := schema.(type) {
 	case map[string]any:
@@ -709,20 +1129,23 @@ func (v *oapiValidator) scanMonetary(schema any, path string, out *[]string) {
 }
 
 func (v *oapiValidator) checkMonetaryField(name string, schema any, path string, out *[]string) {
-	resolved, _ := v.deref(schema).(map[string]any)
-	if resolved == nil {
+	resolved, err := v.resolveSchema(schema)
+	if err != nil {
+		*out = append(*out, fmt.Sprintf("%s: token/native field %q has an unresolved $ref: %v", path, name, err))
 		return
 	}
-	types := oapiSchemaTypes(resolved["type"])
-	for _, ty := range types {
-		if ty == "number" || ty == "integer" {
-			*out = append(*out, fmt.Sprintf("%s: token/native field %q must be a decimal string, not %s", path, name, ty))
-		}
+	m, ok := resolved.(map[string]any)
+	if !ok {
+		*out = append(*out, fmt.Sprintf("%s: token/native field %q must be a string schema, got %T", path, name, resolved))
+		return
 	}
-	if len(types) == 1 && types[0] == "string" {
-		if pat, _ := resolved["pattern"].(string); pat != oapiDecimalAmount {
-			*out = append(*out, fmt.Sprintf("%s: token/native field %q must use decimal pattern %q, got %q", path, name, oapiDecimalAmount, pat))
-		}
+	types := oapiSchemaTypes(m["type"])
+	if len(types) != 1 || types[0] != "string" {
+		*out = append(*out, fmt.Sprintf("%s: token/native field %q must be exactly type string, got type %v", path, name, m["type"]))
+		return
+	}
+	if pat, _ := m["pattern"].(string); pat != oapiDecimalAmount {
+		*out = append(*out, fmt.Sprintf("%s: token/native field %q must use decimal pattern %q, got %q", path, name, oapiDecimalAmount, pat))
 	}
 }
 
@@ -756,12 +1179,17 @@ func oapiIsMonetaryName(name string) bool {
 // ---------------------------------------------------------------------------
 
 var (
-	oapiJWTRE    = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
-	oapiHexRunRE = regexp.MustCompile(`0x[0-9a-fA-F]{130,}`)
-	oapiCredRE   = regexp.MustCompile(`(?i)://[^/@\s:]+:[^/@\s]+@`)
+	oapiJWTRE     = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	oapiHexRunRE  = regexp.MustCompile(`0x[0-9a-fA-F]{130,}`)
+	oapiCredRE    = regexp.MustCompile(`(?i)://[^/@\s:]+:[^/@\s]+@`)
+	oapiIntegerRE = regexp.MustCompile(oapiIntegerSyntax)
 )
 
 func oapiScanSecrets(value any, path string, problems *[]string) {
+	oapiScanSecretsKey(value, "", path, problems)
+}
+
+func oapiScanSecretsKey(value any, key, path string, problems *[]string) {
 	switch val := value.(type) {
 	case map[string]any:
 		keys := make([]string, 0, len(val))
@@ -773,14 +1201,14 @@ func oapiScanSecrets(value any, path string, problems *[]string) {
 			if oapiForbiddenKey(k) {
 				*problems = append(*problems, fmt.Sprintf("%s/%s: suspicious secret-bearing field name", path, k))
 			}
-			oapiScanSecrets(val[k], path+"/"+k, problems)
+			oapiScanSecretsKey(val[k], k, path+"/"+k, problems)
 		}
 	case []any:
 		for i, elem := range val {
-			oapiScanSecrets(elem, fmt.Sprintf("%s/%d", path, i), problems)
+			oapiScanSecretsKey(elem, key, fmt.Sprintf("%s/%d", path, i), problems)
 		}
 	case string:
-		if oapiForbiddenValue(val) {
+		if oapiForbiddenValue(key, val) {
 			*problems = append(*problems, fmt.Sprintf("%s: value looks like a secret, raw transaction, or credential", path))
 		}
 	}
@@ -788,8 +1216,8 @@ func oapiScanSecrets(value any, path string, problems *[]string) {
 
 func oapiForbiddenKey(key string) bool {
 	n := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
-	if n == "csrftoken" {
-		return false // the intentionally public CSRF bootstrap field
+	if n == "csrftoken" || n == "manualurl" {
+		return false // intentionally public bootstrap / manual-link fields
 	}
 	for _, bad := range []string{
 		"privatekey", "keyenvelope", "feedkey", "signingkey", "secret", "password",
@@ -805,26 +1233,27 @@ func oapiForbiddenKey(key string) bool {
 	return false
 }
 
-func oapiForbiddenValue(s string) bool {
+// oapiForbiddenValue runs every shape check first, then allows only the exact
+// field-scoped placeholder forms.
+func oapiForbiddenValue(key, s string) bool {
 	low := strings.ToLower(s)
-	if strings.Contains(low, "placeholder") {
-		return false // explicit illustrative placeholder, never a real credential
+	shape := oapiJWTRE.MatchString(s) ||
+		oapiHexRunRE.MatchString(s) ||
+		oapiCredRE.MatchString(s) ||
+		strings.Contains(low, "apikey=") ||
+		strings.Contains(low, "api_key=") ||
+		strings.Contains(low, "token=") ||
+		strings.Contains(low, "secret=") ||
+		strings.Contains(low, "password=")
+	scoped := (key == "csrfToken" && s == oapiCSRFPlaceholder) ||
+		(key == "manual_url" && s == oapiManualURLPlaceholder)
+	if scoped {
+		return false
 	}
-	if oapiJWTRE.MatchString(s) {
+	if shape {
 		return true
 	}
-	if oapiHexRunRE.MatchString(s) {
-		return true
-	}
-	if oapiCredRE.MatchString(s) {
-		return true
-	}
-	for _, bad := range []string{"apikey=", "api_key=", "token=", "secret=", "password="} {
-		if strings.Contains(low, bad) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(low, "placeholder")
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +1274,24 @@ func oapiSchemaTypes(raw any) []string {
 		return out
 	}
 	return nil
+}
+
+func oapiHasType(types []string, want string) bool {
+	for _, t := range types {
+		if t == want {
+			return true
+		}
+	}
+	return false
+}
+
+func oapiIntegerOK(n json.Number) bool {
+	s := n.String()
+	if !oapiIntegerRE.MatchString(s) {
+		return false
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
 }
 
 func oapiTypeMatches(types []string, value any) bool {
@@ -871,11 +1318,13 @@ func oapiTypeMatches(types []string, value any) bool {
 				return true
 			}
 		case "number":
-			if _, ok := value.(float64); ok {
-				return true
+			if n, ok := value.(json.Number); ok {
+				if _, err := n.Float64(); err == nil {
+					return true
+				}
 			}
 		case "integer":
-			if f, ok := value.(float64); ok && f == math.Trunc(f) {
+			if n, ok := value.(json.Number); ok && oapiIntegerOK(n) {
 				return true
 			}
 		}
@@ -884,8 +1333,11 @@ func oapiTypeMatches(types []string, value any) bool {
 }
 
 func oapiNumber(raw any) (float64, bool) {
-	f, ok := raw.(float64)
-	return f, ok
+	if n, ok := raw.(json.Number); ok {
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
 }
 
 func oapiEqual(a, b any) bool {
@@ -904,4 +1356,40 @@ func oapiContains(list []any, value any) bool {
 		}
 	}
 	return false
+}
+
+func oapiSlice(raw any) []any {
+	list, _ := raw.([]any)
+	return list
+}
+
+func oapiStringSet(raw any) []string {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func oapiSameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	sort.Strings(as)
+	sort.Strings(bs)
+	for i := range as {
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
 }

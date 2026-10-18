@@ -81,13 +81,24 @@
     "expiresAt": "2026-10-24T09:30:00Z",
     "createdAt": "2026-10-17T09:30:00Z"
   },
+  "failedInvite": {
+    "id": 503,
+    "registryId": 42,
+    "email": "erin@example.com",
+    "role": "reader",
+    "delivery": "failed",
+    "failureReason": "email delivery failed",
+    "invitedBy": "alice@example.com",
+    "expiresAt": "2026-10-24T09:32:00Z",
+    "createdAt": "2026-10-17T09:32:00Z"
+  },
   "manualInvite": {
     "id": 502,
     "registryId": 42,
     "email": "dave@example.com",
     "role": "reader",
     "delivery": "manual",
-    "manualUrl": "https://registry.example.com/accept?token=manual-placeholder",
+    "manual_url": "https://registry.example.com/accept?token=manual_url-placeholder",
     "invitedBy": "alice@example.com",
     "expiresAt": "2026-10-24T09:31:00Z",
     "createdAt": "2026-10-17T09:31:00Z"
@@ -97,7 +108,7 @@
     "role": "writer"
   },
   "inviteAcceptRequest": {
-    "token": "accept-token-placeholder"
+    "token": "example-invite-accept-value"
   },
   "inviteAcceptResult": {
     "registryId": 42,

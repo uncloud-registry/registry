@@ -5,7 +5,7 @@
       "email": "alice@example.com",
       "createdAt": "2026-10-01T12:00:00Z"
     },
-    "csrfToken": "csrf-placeholder-token"
+    "csrfToken": "csrfToken-placeholder"
   },
   "sessionUser": {
     "id": 3,

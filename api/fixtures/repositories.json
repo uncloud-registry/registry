@@ -36,6 +36,10 @@
       }
     ]
   },
+  "repositoryCreateManagementRequest": {
+    "name": "site",
+    "mode": "management"
+  },
   "repositoryCreateRequest": {
     "name": "media",
     "mode": "dedicated",

@@ -835,6 +835,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         },
         "requestBody": {
@@ -920,6 +923,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "validation_failed",
+                "message": "request validation failed",
+                "retryable": false
+              }
             }
           }
         }
@@ -930,6 +940,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "unauthenticated",
+                "message": "authentication required",
+                "retryable": false
+              }
             }
           }
         }
@@ -940,6 +957,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "insufficient_funds",
+                "message": "insufficient funds",
+                "retryable": false
+              }
             }
           }
         }
@@ -950,6 +974,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "csrf_invalid",
+                "message": "csrf token missing or invalid",
+                "retryable": false
+              }
             }
           }
         }
@@ -960,6 +991,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "not_found",
+                "message": "resource not found",
+                "retryable": false
+              }
             }
           }
         }
@@ -970,6 +1008,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "conflict",
+                "message": "conflicting or concurrent change",
+                "retryable": false
+              }
             }
           }
         }
@@ -980,6 +1025,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "quote_expired",
+                "message": "quote expired",
+                "retryable": false
+              }
             }
           }
         }
@@ -990,6 +1042,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "operation_in_progress",
+                "message": "operation already in progress",
+                "retryable": true
+              }
             }
           }
         }
@@ -1000,6 +1059,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "transaction_failed",
+                "message": "transaction failed",
+                "retryable": true
+              }
             }
           }
         }
@@ -1010,6 +1076,13 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorEnvelope"
+            },
+            "example": {
+              "error": {
+                "code": "chain_unavailable",
+                "message": "chain service is unavailable",
+                "retryable": true
+              }
             }
           }
         }
@@ -1298,62 +1371,18 @@
         "additionalProperties": false
       },
       "Invite": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 1
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InviteSent"
           },
-          "registryId": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 1
+          {
+            "$ref": "#/components/schemas/InviteFailed"
           },
-          "email": {
-            "type": "string",
-            "format": "email",
-            "maxLength": 320
-          },
-          "role": {
-            "$ref": "#/components/schemas/Role"
-          },
-          "delivery": {
-            "$ref": "#/components/schemas/DeliveryState"
-          },
-          "manualUrl": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uri",
-            "description": "One-time manual accept link. Present only when delivery is manual."
-          },
-          "invitedBy": {
-            "type": "string",
-            "format": "email",
-            "maxLength": 320
-          },
-          "expiresAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
+          {
+            "$ref": "#/components/schemas/InviteManual"
           }
-        },
-        "required": [
-          "id",
-          "registryId",
-          "email",
-          "role",
-          "delivery",
-          "expiresAt",
-          "createdAt"
         ],
-        "additionalProperties": false,
-        "description": "Invite view. The raw invite token is never returned separately."
+        "description": "Invite view, discriminated by delivery. The raw invite token is never returned; manual delivery additionally returns the one-time manual_url."
       },
       "InviteCreateRequest": {
         "type": "object",
@@ -1560,11 +1589,27 @@
           },
           "quote": {
             "$ref": "#/components/schemas/RegistryQuote"
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/RegistryLifecycle"
+          },
+          "operation": {
+            "description": "Current in-flight operation for this registry, or null when idle.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Operation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "registry",
-          "quote"
+          "quote",
+          "lifecycle",
+          "operation"
         ],
         "additionalProperties": false
       },
@@ -1948,36 +1993,15 @@
         "additionalProperties": false
       },
       "RepositoryCreateRequest": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9._-]{1,100}$",
-            "maxLength": 100
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RepositoryCreateManagement"
           },
-          "mode": {
-            "$ref": "#/components/schemas/RepositoryMode"
-          },
-          "sizeBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 1,
-            "description": "Required when mode is dedicated."
-          },
-          "durationDays": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "Required when mode is dedicated."
-          },
-          "redundancy": {
-            "$ref": "#/components/schemas/Redundancy"
+          {
+            "$ref": "#/components/schemas/RepositoryCreateDedicated"
           }
-        },
-        "required": [
-          "name",
-          "mode"
         ],
-        "additionalProperties": false
+        "description": "Repository create request, discriminated by mode: management vs dedicated."
       },
       "Error": {
         "type": "object",
@@ -2025,6 +2049,225 @@
         ],
         "additionalProperties": false,
         "description": "Fixed error envelope: {error:{code,message,retryable}}. No dependency detail."
+      },
+      "InviteSent": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "delivery": {
+            "const": "sent"
+          },
+          "invitedBy": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "registryId",
+          "email",
+          "role",
+          "delivery",
+          "invitedBy",
+          "expiresAt",
+          "createdAt"
+        ],
+        "additionalProperties": false,
+        "description": "Invite view for a successfully delivered invitation."
+      },
+      "InviteFailed": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "delivery": {
+            "const": "failed"
+          },
+          "invitedBy": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "id",
+          "registryId",
+          "email",
+          "role",
+          "delivery",
+          "invitedBy",
+          "expiresAt",
+          "createdAt"
+        ],
+        "additionalProperties": false,
+        "description": "Invite view for a failed delivery. Carries no manual_url."
+      },
+      "InviteManual": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "registryId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "delivery": {
+            "const": "manual"
+          },
+          "invitedBy": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "manual_url": {
+            "type": "string",
+            "format": "uri",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "registryId",
+          "email",
+          "role",
+          "delivery",
+          "manual_url",
+          "invitedBy",
+          "expiresAt",
+          "createdAt"
+        ],
+        "additionalProperties": false,
+        "description": "Invite view for manual delivery. manual_url is required and present only here."
+      },
+      "RepositoryCreateManagement": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,100}$",
+            "maxLength": 100
+          },
+          "mode": {
+            "const": "management"
+          }
+        },
+        "required": [
+          "name",
+          "mode"
+        ],
+        "additionalProperties": false,
+        "description": "Create a management (shared default batch) repository. Sizing fields are forbidden."
+      },
+      "RepositoryCreateDedicated": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,100}$",
+            "maxLength": 100
+          },
+          "mode": {
+            "const": "dedicated"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "durationDays": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "redundancy": {
+            "$ref": "#/components/schemas/Redundancy"
+          }
+        },
+        "required": [
+          "name",
+          "mode",
+          "sizeBytes",
+          "durationDays",
+          "redundancy"
+        ],
+        "additionalProperties": false,
+        "description": "Create a dedicated (sized) repository. Sizing, duration, and redundancy are required."
       }
     }
   }
