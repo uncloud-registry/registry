@@ -1,0 +1,425 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HTTP_METHODS = ["get", "post", "put", "patch", "delete"] as const;
+type HttpMethod = (typeof HTTP_METHODS)[number];
+
+function discoveryStart(): string {
+  return import.meta.url.startsWith("file:")
+    ? dirname(fileURLToPath(import.meta.url))
+    : process.cwd();
+}
+
+export function findRepoRoot(start: string = discoveryStart()): string {
+  let current = resolve(start);
+  for (;;) {
+    if (existsSync(join(current, "api", "openapi-v1.json"))) return current;
+    const parent = dirname(current);
+    if (parent === current) {
+      throw new Error("could not locate repository root containing api/openapi-v1.json");
+    }
+    current = parent;
+  }
+}
+
+const CONTRACT_PATH = join(findRepoRoot(), "api", "openapi-v1.json");
+const OUTPUT_PATH = join(findRepoRoot(), "dashboard", "lib", "api", "types.ts");
+
+interface JsonSchema {
+  $ref?: string;
+  type?: string | string[];
+  const?: unknown;
+  enum?: unknown[];
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  oneOf?: JsonSchema[];
+  anyOf?: JsonSchema[];
+  allOf?: JsonSchema[];
+  description?: string;
+}
+
+interface MediaTypeObject {
+  schema?: JsonSchema;
+}
+
+interface ResponseObject {
+  $ref?: string;
+  description?: string;
+  content?: Record<string, MediaTypeObject>;
+}
+
+interface OperationObject {
+  operationId?: string;
+  tags?: string[];
+  responses?: Record<string, ResponseObject>;
+  requestBody?: { required?: boolean; content?: Record<string, MediaTypeObject> };
+}
+
+interface ComponentsObject {
+  schemas?: Record<string, JsonSchema>;
+  responses?: Record<string, ResponseObject>;
+}
+
+interface OpenApiDocument {
+  paths?: Record<string, Record<string, unknown>>;
+  components?: ComponentsObject;
+}
+
+interface EnumDeclaration {
+  readonly schema: string;
+  readonly constant: string;
+}
+
+const ENUM_DECLARATIONS: readonly EnumDeclaration[] = [
+  { schema: "LifecycleState", constant: "LIFECYCLE_STATES" },
+  { schema: "OperationState", constant: "OPERATION_STATES" },
+  { schema: "Role", constant: "ROLES" },
+  { schema: "DeliveryState", constant: "DELIVERY_STATES" },
+  { schema: "StampStatus", constant: "STAMP_STATUSES" },
+  { schema: "Redundancy", constant: "REDUNDANCIES" },
+  { schema: "PolicyState", constant: "POLICY_STATES" },
+  { schema: "RepositoryMode", constant: "REPOSITORY_MODES" },
+];
+
+interface OperationMeta {
+  operationId: string;
+  method: HttpMethod;
+  path: string;
+  tags: string[];
+  successStatus: number;
+  successSchema: string | null;
+  requestSchema: string | null;
+  errorStatuses: number[];
+}
+
+function refName(ref: string): string {
+  const parts = ref.split("/");
+  return parts[parts.length - 1] ?? ref;
+}
+
+function keywordType(type: string | undefined, schema: JsonSchema, indent: number): string {
+  switch (type) {
+    case "string":
+      return "string";
+    case "integer":
+    case "number":
+      return "number";
+    case "boolean":
+      return "boolean";
+    case "null":
+      return "null";
+    case "array":
+      return `${tsType(schema.items, indent)}[]`;
+    case "object":
+      return objectLiteral(schema, indent);
+    default:
+      return "unknown";
+  }
+}
+
+function tsType(schema: JsonSchema | undefined, indent: number): string {
+  if (!schema) return "unknown";
+  if (schema.$ref) return refName(schema.$ref);
+  if ("const" in schema) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.enum)) {
+    return schema.enum.map((value) => JSON.stringify(value)).join(" | ");
+  }
+  if (Array.isArray(schema.oneOf)) {
+    return schema.oneOf.map((member) => tsType(member, indent)).join(" | ");
+  }
+  if (Array.isArray(schema.anyOf)) {
+    return schema.anyOf.map((member) => tsType(member, indent)).join(" | ");
+  }
+  if (Array.isArray(schema.allOf)) {
+    return schema.allOf.map((member) => tsType(member, indent)).join(" & ");
+  }
+  if (Array.isArray(schema.type)) {
+    return schema.type
+      .map((member) => (member === "null" ? "null" : keywordType(member, schema, indent)))
+      .join(" | ");
+  }
+  return keywordType(schema.type, schema, indent);
+}
+
+function objectLiteral(schema: JsonSchema, indent: number): string {
+  const properties = schema.properties ?? {};
+  const required = new Set(schema.required ?? []);
+  const keys = Object.keys(properties);
+  if (keys.length === 0) return "Record<string, unknown>";
+  const memberPad = "  ".repeat(indent + 1);
+  const closePad = "  ".repeat(indent);
+  const lines = keys.map((key) => {
+    const optional = required.has(key) ? "" : "?";
+    return `${memberPad}${key}${optional}: ${tsType(properties[key], indent + 1)};`;
+  });
+  return `{\n${lines.join("\n")}\n${closePad}}`;
+}
+
+function schemaRefName(node: {
+  content?: Record<string, MediaTypeObject>;
+}): string | null {
+  const schema = node.content?.["application/json"]?.schema;
+  return schema?.$ref ? refName(schema.$ref) : null;
+}
+
+function collectOperations(doc: OpenApiDocument): OperationMeta[] {
+  const operations: OperationMeta[] = [];
+  for (const [path, pathItem] of Object.entries(doc.paths ?? {})) {
+    for (const [method, rawOperation] of Object.entries(pathItem)) {
+      if (!HTTP_METHODS.includes(method as HttpMethod)) continue;
+      const operation = rawOperation as OperationObject;
+      if (!operation.operationId) continue;
+      let successStatus = 0;
+      let successSchema: string | null = null;
+      const errorStatuses: number[] = [];
+      for (const [status, response] of Object.entries(operation.responses ?? {})) {
+        const numeric = Number(status);
+        if (numeric >= 400) {
+          errorStatuses.push(numeric);
+        } else if (numeric >= 200 && numeric < 300) {
+          successStatus = numeric;
+          successSchema = schemaRefName(response);
+        }
+      }
+      operations.push({
+        operationId: operation.operationId,
+        method: method as HttpMethod,
+        path,
+        tags: operation.tags ?? [],
+        successStatus,
+        successSchema,
+        requestSchema: operation.requestBody ? schemaRefName(operation.requestBody) : null,
+        errorStatuses: errorStatuses.sort((a, b) => a - b),
+      });
+    }
+  }
+  return operations;
+}
+
+function collectErrorStatus(doc: OpenApiDocument): Map<string, number> {
+  const components = doc.components ?? {};
+  const status = new Map<string, number>();
+  for (const pathItem of Object.values(doc.paths ?? {})) {
+    for (const [method, rawOperation] of Object.entries(pathItem)) {
+      if (!HTTP_METHODS.includes(method as HttpMethod)) continue;
+      const operation = rawOperation as OperationObject;
+      for (const [responseStatus, response] of Object.entries(operation.responses ?? {})) {
+        const numeric = Number(responseStatus);
+        if (numeric < 400) continue;
+        const ref = response.$ref;
+        const target = ref
+          ? (components.responses?.[refName(ref)] ?? response)
+          : response;
+        const schema = target.content?.["application/json"]?.schema;
+        const resolved =
+          schema?.$ref ? components.schemas?.[refName(schema.$ref)] : schema;
+        const code = resolved?.properties?.error?.properties?.code?.const;
+        if (typeof code === "string") status.set(code, numeric);
+      }
+    }
+  }
+  return status;
+}
+
+function collectDecimalFields(schemas: Record<string, JsonSchema>): string[] {
+  const fields: string[] = [];
+  for (const [name, schema] of Object.entries(schemas)) {
+    for (const [property, propertySchema] of Object.entries(schema.properties ?? {})) {
+      if (propertySchema.$ref === "#/components/schemas/DecimalString") {
+        fields.push(`${name}.${property}`);
+      }
+    }
+  }
+  return fields.sort();
+}
+
+function renderEnum(declaration: EnumDeclaration, schemas: Record<string, JsonSchema>): string[] {
+  const schema = schemas[declaration.schema];
+  const values = (schema?.enum ?? []) as unknown[];
+  const rendered = values.map((value) => JSON.stringify(value));
+  return [
+    `export const ${declaration.constant} = [`,
+    ...rendered.map((value) => `  ${value},`),
+    `] as const;`,
+    `export type ${declaration.schema} = (typeof ${declaration.constant})[number];`,
+    "",
+  ];
+}
+
+function renderErrorCode(errorCodes: string[]): string[] {
+  return [
+    `export const ERROR_CODES = [`,
+    ...errorCodes.map((value) => `  ${JSON.stringify(value)},`),
+    `] as const;`,
+    `export type ErrorCode = (typeof ERROR_CODES)[number];`,
+    "",
+  ];
+}
+
+function renderSchema(name: string, schema: JsonSchema): string[] {
+  const lines: string[] = [];
+  if (schema.description) lines.push(`/** ${schema.description} */`);
+  if (name === "DecimalString" || name === "BatchId") {
+    lines.push(`export type ${name} = string;`, "");
+    return lines;
+  }
+  const isUnion = schema.oneOf ?? schema.anyOf ?? schema.allOf;
+  if (isUnion) {
+    lines.push(`export type ${name} = ${tsType(schema, 0)};`, "");
+    return lines;
+  }
+  lines.push(`export interface ${name} ${objectLiteral(schema, 0)}`, "");
+  return lines;
+}
+
+export function renderTypes(doc: OpenApiDocument, contractHash: string): string {
+  const schemas: Record<string, JsonSchema> = { ...(doc.components?.schemas ?? {}) };
+  const enumSchemaNames = new Set(ENUM_DECLARATIONS.map((entry) => entry.schema));
+  const operations = collectOperations(doc);
+  const errorCodes = (schemas.Error?.properties?.code?.enum ?? []) as string[];
+
+  const errorCodeSchema = schemas.Error?.properties?.code;
+  if (errorCodeSchema) {
+    const error = schemas.Error;
+    if (error) {
+      schemas.Error = {
+        ...error,
+        properties: {
+          ...(error.properties ?? {}),
+          code: { $ref: "#/components/schemas/ErrorCode" },
+        },
+      };
+    }
+  }
+
+  const lines: string[] = [];
+  lines.push("// AUTO-GENERATED FILE. DO NOT EDIT.");
+  lines.push("// Source contract: api/openapi-v1.json");
+  lines.push(`// Contract sha256: ${contractHash}`);
+  lines.push("// Regenerate with: npm run generate:api");
+  lines.push("// Verify with:     npm run check:api");
+  lines.push("");
+
+  for (const declaration of ENUM_DECLARATIONS) {
+    lines.push(...renderEnum(declaration, schemas));
+  }
+  lines.push(...renderErrorCode(errorCodes));
+
+  for (const [name, schema] of Object.entries(schemas)) {
+    if (name === "ErrorCode") continue;
+    if (enumSchemaNames.has(name)) continue;
+    lines.push(...renderSchema(name, schema));
+  }
+
+  lines.push("export const operationIds = [");
+  lines.push(...operations.map((operation) => `  ${JSON.stringify(operation.operationId)},`));
+  lines.push("] as const;");
+  lines.push("export type OperationId = (typeof operationIds)[number];");
+  lines.push("");
+
+  lines.push("export interface SchemaTypes {");
+  for (const name of Object.keys(schemas)) {
+    lines.push(`  ${name}: ${name};`);
+  }
+  lines.push("}");
+  lines.push("export type SchemaName = keyof SchemaTypes;");
+  lines.push("");
+
+  lines.push("export interface OperationMeta {");
+  lines.push('  readonly method: "get" | "post" | "put" | "patch" | "delete";');
+  lines.push("  readonly path: string;");
+  lines.push("  readonly tags: readonly string[];");
+  lines.push("  readonly successStatus: number;");
+  lines.push("  readonly successSchema: SchemaName;");
+  lines.push("  readonly requestSchema: SchemaName | null;");
+  lines.push("  readonly errorStatuses: readonly number[];");
+  lines.push("}");
+  lines.push("export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {");
+  for (const operation of operations) {
+    const tags = operation.tags.map((tag) => JSON.stringify(tag)).join(", ");
+    const request = operation.requestSchema
+      ? JSON.stringify(operation.requestSchema)
+      : "null";
+    lines.push(
+      `  ${operation.operationId}: { method: ${JSON.stringify(operation.method)}, path: ${JSON.stringify(operation.path)}, tags: [${tags}], successStatus: ${operation.successStatus}, successSchema: ${JSON.stringify(operation.successSchema)}, requestSchema: ${request}, errorStatuses: [${operation.errorStatuses.join(", ")}] },`,
+    );
+  }
+  lines.push("};");
+  lines.push("");
+
+  lines.push("export interface OperationResponseMap {");
+  for (const operation of operations) {
+    lines.push(`  ${operation.operationId}: ${operation.successSchema};`);
+  }
+  lines.push("}");
+  lines.push("");
+
+  const errorStatusMap = collectErrorStatus(doc);
+  lines.push("export const ERROR_STATUS: { readonly [K in ErrorCode]: number } = {");
+  for (const code of errorCodes) {
+    const status = errorStatusMap.get(code);
+    if (status === undefined) {
+      throw new Error(`no HTTP status mapped for error code ${code}`);
+    }
+    lines.push(`  ${JSON.stringify(code)}: ${status},`);
+  }
+  lines.push("};");
+  lines.push("");
+
+  const decimalFields = collectDecimalFields(schemas);
+  lines.push("export const DECIMAL_STRING_FIELDS = [");
+  lines.push(...decimalFields.map((field) => `  ${JSON.stringify(field)},`));
+  lines.push("] as const;");
+  lines.push("");
+
+  return `${lines.join("\n")}`;
+}
+
+export function generateApiTypes(): string {
+  const raw = readFileSync(CONTRACT_PATH, "utf8");
+  const contractHash = createHash("sha256").update(raw).digest("hex");
+  const doc = JSON.parse(raw) as OpenApiDocument;
+  return renderTypes(doc, contractHash);
+}
+
+function main(): void {
+  const check = process.argv.includes("--check");
+  const generated = generateApiTypes();
+  if (check) {
+    let existing = "";
+    try {
+      existing = readFileSync(OUTPUT_PATH, "utf8");
+    } catch {
+      console.error(
+        "generation-clean check failed: dashboard/lib/api/types.ts is missing; run npm run generate:api",
+      );
+      process.exit(1);
+    }
+    if (existing !== generated) {
+      console.error(
+        "generation-clean check failed: dashboard/lib/api/types.ts is stale; run npm run generate:api",
+      );
+      process.exit(1);
+    }
+    console.log("generation-clean check passed");
+    return;
+  }
+  mkdirSync(dirname(OUTPUT_PATH), { recursive: true });
+  writeFileSync(OUTPUT_PATH, generated);
+  console.log("generated dashboard/lib/api/types.ts");
+}
+
+function isMainModule(): boolean {
+  return (
+    Boolean(process.argv[1]) &&
+    import.meta.url.startsWith("file:") &&
+    resolve(process.argv[1] as string) === fileURLToPath(import.meta.url)
+  );
+}
+
+if (isMainModule()) {
+  main();
+}

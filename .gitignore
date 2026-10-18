@@ -28,3 +28,13 @@ coverage.out
 
 # Isolated implementation worktrees
 .worktrees/
+
+# Dashboard (Next.js) install, build, and test output
+/dashboard/node_modules/
+/dashboard/.next/
+/dashboard/out/
+/dashboard/next-env.d.ts
+/dashboard/*.tsbuildinfo
+/dashboard/coverage/
+/dashboard/playwright-report/
+/dashboard/test-results/
