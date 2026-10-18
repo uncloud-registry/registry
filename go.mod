@@ -5,6 +5,8 @@ go 1.26
 require (
 	github.com/ethereum/go-ethereum v1.17.3
 	github.com/ethersphere/bee/v2 v2.8.2
+	github.com/ethersphere/go-storage-incentives-abi v0.9.4
+	github.com/ethersphere/go-sw3-abi v0.6.9
 	github.com/prometheus/client_golang v1.24.1
 	github.com/prometheus/client_model v0.6.2
 )

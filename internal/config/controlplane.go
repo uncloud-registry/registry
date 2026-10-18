@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 )
 
@@ -109,6 +111,30 @@ type ControlPlaneConfig struct {
 	// validated BEFORE the database opens.
 	InternalTLSCertFile string
 	InternalTLSKeyFile  string
+
+	// ChainID is the EIP-155 chain id the postage RPC endpoint must report.
+	ChainID uint64
+	// ChainName is the operator-facing network name (for example "sepolia").
+	ChainName string
+	// ChainRPCURL is the postage JSON-RPC endpoint. It is never logged or
+	// echoed in errors, even though it may carry a provider key in its path.
+	ChainRPCURL string
+	// ChainBZZToken is the canonical ERC-20 BZZ/sBZZ token address.
+	ChainBZZToken common.Address
+	// ChainPostageContract is the canonical PostageStamp contract address.
+	ChainPostageContract common.Address
+	// ChainExplorerURL is the block explorer origin for operator links.
+	ChainExplorerURL string
+	// ChainNativeSymbol is the gas-token symbol (for example "xDAI").
+	ChainNativeSymbol string
+	// ChainBlockTime is the expected seconds per block.
+	ChainBlockTime time.Duration
+	// ChainQuoteTTL bounds how long a funding quote stays valid.
+	ChainQuoteTTL time.Duration
+	// ChainGasMarginBPS is the gas-estimate safety margin in basis points.
+	ChainGasMarginBPS uint32
+	// ChainReceiptTimeout bounds how long the read client waits for a receipt.
+	ChainReceiptTimeout time.Duration
 }
 
 const (
@@ -143,6 +169,23 @@ const (
 	envInternalSecretFile = "CONTROLPLANE_INTERNAL_SECRET_FILE"
 	envInternalTLSCert    = "CONTROLPLANE_INTERNAL_TLS_CERT_FILE"
 	envInternalTLSKey     = "CONTROLPLANE_INTERNAL_TLS_KEY_FILE"
+)
+
+// Postage-chain knobs (Phase 4). The control plane reads postage economics,
+// balances, batches, gas estimates, and receipts from this chain before it buys
+// or tops up any batch.
+const (
+	envChainID             = "CONTROLPLANE_CHAIN_ID"
+	envChainName           = "CONTROLPLANE_CHAIN_NAME"
+	envChainRPCURL         = "CONTROLPLANE_CHAIN_RPC_URL"
+	envChainBZZToken       = "CONTROLPLANE_CHAIN_BZZ_TOKEN"
+	envChainPostage        = "CONTROLPLANE_CHAIN_POSTAGE_CONTRACT"
+	envChainExplorerURL    = "CONTROLPLANE_CHAIN_EXPLORER_URL"
+	envChainNativeSymbol   = "CONTROLPLANE_CHAIN_NATIVE_SYMBOL"
+	envChainBlockTime      = "CONTROLPLANE_CHAIN_BLOCK_TIME_SECONDS"
+	envChainQuoteTTL       = "CONTROLPLANE_CHAIN_QUOTE_TTL"
+	envChainGasMarginBPS   = "CONTROLPLANE_CHAIN_GAS_MARGIN_BPS"
+	envChainReceiptTimeout = "CONTROLPLANE_CHAIN_RECEIPT_TIMEOUT"
 )
 
 func rawEnv(name string) string { return os.Getenv(name) }
@@ -190,6 +233,10 @@ func Load() (*ControlPlaneConfig, error) {
 		cfg.LegacyKeyMigration = true
 	}
 
+	if err := loadChainConfig(cfg); err != nil {
+		return nil, err
+	}
+
 	var err error
 	if cfg.ExternalURL, err = parseAbsoluteURL(envExternalURL); err != nil {
 		return nil, err
@@ -224,6 +271,84 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// loadChainConfig parses the postage-chain knobs into typed fields. Malformed
+// numerics, durations, and addresses are rejected here (before any RPC call);
+// missing values are left zero for Validate to reject where required.
+func loadChainConfig(cfg *ControlPlaneConfig) error {
+	cfg.ChainName = trimmedEnv(envChainName)
+	cfg.ChainRPCURL = trimmedEnv(envChainRPCURL)
+	cfg.ChainExplorerURL = trimmedEnv(envChainExplorerURL)
+	cfg.ChainNativeSymbol = trimmedEnv(envChainNativeSymbol)
+
+	if raw := trimmedEnv(envChainID); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("CONTROLPLANE_CHAIN_ID must be a positive integer")
+		}
+		cfg.ChainID = v
+	}
+	if raw := trimmedEnv(envChainBlockTime); raw != "" {
+		secs, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("CONTROLPLANE_CHAIN_BLOCK_TIME_SECONDS must be a positive integer number of seconds")
+		}
+		cfg.ChainBlockTime = time.Duration(secs) * time.Second
+	}
+	if raw := trimmedEnv(envChainGasMarginBPS); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return fmt.Errorf("CONTROLPLANE_CHAIN_GAS_MARGIN_BPS must be an integer in 1-10000")
+		}
+		cfg.ChainGasMarginBPS = uint32(v)
+	}
+
+	var err error
+	if cfg.ChainBZZToken, err = parseChainAddress(envChainBZZToken); err != nil {
+		return err
+	}
+	if cfg.ChainPostageContract, err = parseChainAddress(envChainPostage); err != nil {
+		return err
+	}
+	if cfg.ChainQuoteTTL, err = parseChainDuration(envChainQuoteTTL); err != nil {
+		return err
+	}
+	if cfg.ChainReceiptTimeout, err = parseChainDuration(envChainReceiptTimeout); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseChainDuration(name string) (time.Duration, error) {
+	raw := trimmedEnv(name)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s is invalid; use a Go duration like %q", name, "10m")
+	}
+	return d, nil
+}
+
+// parseChainAddress parses a canonical 20-byte hex address. An all-lowercase or
+// correctly EIP-55 checksummed value is canonical; a mixed-case value with a
+// wrong checksum is rejected. Errors name the variable, never the value.
+func parseChainAddress(name string) (common.Address, error) {
+	raw := trimmedEnv(name)
+	if raw == "" {
+		return common.Address{}, nil
+	}
+	if !common.IsHexAddress(raw) {
+		return common.Address{}, fmt.Errorf("%s must be a 0x-prefixed 20-byte hex address", name)
+	}
+	addr := common.HexToAddress(raw)
+	checksummed := addr.Hex() // EIP-55
+	if raw != checksummed && raw != strings.ToLower(checksummed) {
+		return common.Address{}, fmt.Errorf("%s must be lowercase or EIP-55 checksummed", name)
+	}
+	return addr, nil
 }
 
 // parseAbsoluteURL validates and returns an absolute http(s) URL from an env
@@ -295,6 +420,9 @@ func (c *ControlPlaneConfig) Validate() error {
 		return err
 	}
 	if err := c.validateTermination(); err != nil {
+		return err
+	}
+	if err := c.validateChain(); err != nil {
 		return err
 	}
 	return nil
@@ -799,6 +927,110 @@ func (c *ControlPlaneConfig) validateTermination() error {
 		}
 	default:
 		return fmt.Errorf("CONTROLPLANE_TLS_TERMINATION must be %q or %q", TLSTermDirect, TLSTermTrustedProxy)
+	}
+	return nil
+}
+
+// validateChain validates the postage-chain configuration. Production requires
+// the whole block; development may omit it entirely for local runs, but a
+// partial block always fails closed. Addresses are canonical, timings positive,
+// and the gas margin inside (0, 10000] before any RPC call.
+func (c *ControlPlaneConfig) validateChain() error {
+	if !c.chainConfigured() {
+		if c.Mode == ModeProduction {
+			return fmt.Errorf("%s is required in production: configure the postage chain", envChainID)
+		}
+		return nil
+	}
+	if c.ChainID == 0 {
+		return fmt.Errorf("%s must be a positive integer", envChainID)
+	}
+	if !validChainName(c.ChainName) {
+		return fmt.Errorf("%s must be a lowercase alphanumeric/hyphen token", envChainName)
+	}
+	if err := validateChainURL(envChainRPCURL, c.ChainRPCURL); err != nil {
+		return err
+	}
+	if c.ChainBZZToken == (common.Address{}) {
+		return fmt.Errorf("%s is required and must be a canonical address", envChainBZZToken)
+	}
+	if c.ChainPostageContract == (common.Address{}) {
+		return fmt.Errorf("%s is required and must be a canonical address", envChainPostage)
+	}
+	if err := validateChainURL(envChainExplorerURL, c.ChainExplorerURL); err != nil {
+		return err
+	}
+	if !validNativeSymbol(c.ChainNativeSymbol) {
+		return fmt.Errorf("%s must be a short alphanumeric token", envChainNativeSymbol)
+	}
+	if c.ChainBlockTime <= 0 {
+		return fmt.Errorf("%s must be positive", envChainBlockTime)
+	}
+	if c.ChainQuoteTTL <= 0 {
+		return fmt.Errorf("%s must be positive", envChainQuoteTTL)
+	}
+	if c.ChainReceiptTimeout <= 0 {
+		return fmt.Errorf("%s must be positive", envChainReceiptTimeout)
+	}
+	if c.ChainGasMarginBPS == 0 || c.ChainGasMarginBPS > 10_000 {
+		return fmt.Errorf("%s must be in (0, 10000] basis points", envChainGasMarginBPS)
+	}
+	return nil
+}
+
+// chainConfigured reports whether any chain knob was set. It distinguishes an
+// entirely absent (allowed in development) block from a partial one.
+func (c *ControlPlaneConfig) chainConfigured() bool {
+	return c.ChainID != 0 || c.ChainName != "" || c.ChainRPCURL != "" ||
+		c.ChainBZZToken != (common.Address{}) || c.ChainPostageContract != (common.Address{}) ||
+		c.ChainExplorerURL != "" || c.ChainNativeSymbol != "" ||
+		c.ChainBlockTime != 0 || c.ChainQuoteTTL != 0 || c.ChainGasMarginBPS != 0 ||
+		c.ChainReceiptTimeout != 0
+}
+
+func validChainName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	if name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validNativeSymbol(sym string) bool {
+	if sym == "" || len(sym) > 16 {
+		return false
+	}
+	for i := 0; i < len(sym); i++ {
+		ch := sym[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// validateChainURL requires an absolute http(s) URL with a host and no
+// userinfo; the value itself is never echoed.
+func validateChainURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("%s must be an absolute http(s) URL", name)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s must be an http or https URL", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain userinfo", name)
 	}
 	return nil
 }

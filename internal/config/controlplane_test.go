@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 )
 
@@ -35,6 +37,9 @@ func setEnv(t *testing.T, m map[string]string) {
 		envMasterKeyFile, chunkstore.EnvGateways, envTrustedProxies, envTLSTermination,
 		envTLSCertFile, envTLSKeyFile, envMigrateLegacy,
 		envInternalAddr, envInternalSecretFile, envInternalTLSCert, envInternalTLSKey,
+		envChainID, envChainName, envChainRPCURL, envChainBZZToken, envChainPostage,
+		envChainExplorerURL, envChainNativeSymbol, envChainBlockTime, envChainQuoteTTL,
+		envChainGasMarginBPS, envChainReceiptTimeout,
 	} {
 		t.Setenv(k, "")
 	}
@@ -59,10 +64,32 @@ func prodEnv(overrides map[string]string) map[string]string {
 		envInternalAddr:        "127.0.0.1:8089",
 		envInternalSecretFile:  "/var/secrets/internal",
 	}
+	// Production also requires the full postage-chain configuration.
+	for k, v := range chainEnvDefaults() {
+		m[k] = v
+	}
 	for k, v := range overrides {
 		m[k] = v
 	}
 	return m
+}
+
+// chainEnvDefaults is the minimal valid set of CONTROLPLANE_CHAIN_* knobs: the
+// pinned Sepolia network values used by every production-shaped fixture.
+func chainEnvDefaults() map[string]string {
+	return map[string]string{
+		envChainID:             "11155111",
+		envChainName:           "sepolia",
+		envChainRPCURL:         "https://rpc.example.test",
+		envChainBZZToken:       "0x543ddb01ba47acb11de34891cd86b675f04840db",
+		envChainPostage:        "0xcdfdc3752caaa826fe62531e0000c40546ec56a6",
+		envChainExplorerURL:    "https://sepolia.etherscan.io",
+		envChainNativeSymbol:   "sETH",
+		envChainBlockTime:      "12",
+		envChainQuoteTTL:       "10m",
+		envChainGasMarginBPS:   "2000",
+		envChainReceiptTimeout: "2m",
+	}
 }
 
 // devBase is a validating development fixture: development must still name the
@@ -525,6 +552,131 @@ func TestLegacyMigrationValueParsed(t *testing.T) {
 // TestComposeSetsDBLockRoot guards the production wiring: every shipped Compose
 // definition must set CONTROLPLANE_DB_LOCK_ROOT to the database volume directory
 // so the single-writer lock namespace is shared and on the database filesystem.
+// ---------------------------------------------------------------------------
+// Postage-chain configuration (Task 4.1)
+// ---------------------------------------------------------------------------
+
+func TestChainConfigValid(t *testing.T) {
+	cfg, err := loadValidated(t, prodEnv(nil))
+	if err != nil {
+		t.Fatalf("valid production chain config rejected: %v", err)
+	}
+	if cfg.ChainID != 11155111 {
+		t.Fatalf("chain id not loaded: %d", cfg.ChainID)
+	}
+	if cfg.ChainName != "sepolia" {
+		t.Fatalf("chain name not loaded: %q", cfg.ChainName)
+	}
+	if cfg.ChainRPCURL != "https://rpc.example.test" {
+		t.Fatalf("rpc url not loaded: %q", cfg.ChainRPCURL)
+	}
+	if cfg.ChainBZZToken != common.HexToAddress("0x543ddb01ba47acb11de34891cd86b675f04840db") {
+		t.Fatalf("bzz token not loaded: %s", cfg.ChainBZZToken.Hex())
+	}
+	if cfg.ChainPostageContract != common.HexToAddress("0xcdfdc3752caaa826fe62531e0000c40546ec56a6") {
+		t.Fatalf("postage contract not loaded: %s", cfg.ChainPostageContract.Hex())
+	}
+	if cfg.ChainExplorerURL != "https://sepolia.etherscan.io" {
+		t.Fatalf("explorer url not loaded: %q", cfg.ChainExplorerURL)
+	}
+	if cfg.ChainNativeSymbol != "sETH" {
+		t.Fatalf("native symbol not loaded: %q", cfg.ChainNativeSymbol)
+	}
+	if cfg.ChainBlockTime != 12*time.Second {
+		t.Fatalf("block time not loaded: %v", cfg.ChainBlockTime)
+	}
+	if cfg.ChainQuoteTTL != 10*time.Minute {
+		t.Fatalf("quote ttl not loaded: %v", cfg.ChainQuoteTTL)
+	}
+	if cfg.ChainGasMarginBPS != 2000 {
+		t.Fatalf("gas margin not loaded: %d", cfg.ChainGasMarginBPS)
+	}
+	if cfg.ChainReceiptTimeout != 2*time.Minute {
+		t.Fatalf("receipt timeout not loaded: %v", cfg.ChainReceiptTimeout)
+	}
+}
+
+func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
+	cases := []struct{ name, key, value string }{
+		{"missing chain id", envChainID, ""},
+		{"zero chain id", envChainID, "0"},
+		{"negative chain id", envChainID, "-1"},
+		{"non-numeric chain id", envChainID, "abc"},
+		{"missing name", envChainName, ""},
+		{"unsafe name", envChainName, "Sepolia Main; drop"},
+		{"missing rpc", envChainRPCURL, ""},
+		{"malformed rpc", envChainRPCURL, "not a url"},
+		{"rpc wrong scheme", envChainRPCURL, "ftp://rpc.example.test"},
+		{"rpc userinfo", envChainRPCURL, "https://user:pass@rpc.example.test"},
+		{"missing bzz", envChainBZZToken, ""},
+		{"short bzz", envChainBZZToken, "0x1234"},
+		{"nonhex bzz", envChainBZZToken, "0xZZ3ddb01ba47acb11de34891cd86b675f04840db"},
+		{"bad checksum bzz", envChainBZZToken, "0x543Ddb01Ba47acB11de34891cD86B675F04840db"},
+		{"missing postage", envChainPostage, ""},
+		{"short postage", envChainPostage, "0x1234"},
+		{"missing explorer", envChainExplorerURL, ""},
+		{"malformed explorer", envChainExplorerURL, "sepolia.etherscan.io"},
+		{"missing symbol", envChainNativeSymbol, ""},
+		{"unsafe symbol", envChainNativeSymbol, "s ETH"},
+		{"missing block time", envChainBlockTime, ""},
+		{"zero block time", envChainBlockTime, "0"},
+		{"negative block time", envChainBlockTime, "-3"},
+		{"malformed block time", envChainBlockTime, "abc"},
+		{"missing quote ttl", envChainQuoteTTL, ""},
+		{"zero quote ttl", envChainQuoteTTL, "0s"},
+		{"negative quote ttl", envChainQuoteTTL, "-1m"},
+		{"malformed quote ttl", envChainQuoteTTL, "soon"},
+		{"missing margin", envChainGasMarginBPS, ""},
+		{"zero margin", envChainGasMarginBPS, "0"},
+		{"negative margin", envChainGasMarginBPS, "-1"},
+		{"high margin", envChainGasMarginBPS, "10001"},
+		{"malformed margin", envChainGasMarginBPS, "1.5"},
+		{"missing receipt timeout", envChainReceiptTimeout, ""},
+		{"zero receipt timeout", envChainReceiptTimeout, "0s"},
+		{"negative receipt timeout", envChainReceiptTimeout, "-1s"},
+		{"malformed receipt timeout", envChainReceiptTimeout, "later"},
+	}
+	for _, tc := range cases {
+		if _, err := loadValidated(t, prodEnv(map[string]string{tc.key: tc.value})); err == nil {
+			t.Errorf("%s must be rejected", tc.name)
+		}
+	}
+}
+
+func TestChainConfigRequiredInProductionOnly(t *testing.T) {
+	// Development may omit the whole chain block (local runs), but a partial
+	// block must fail closed rather than half-configure the chain client.
+	if _, err := loadValidated(t, devBase(nil)); err != nil {
+		t.Fatalf("development without chain config must be allowed: %v", err)
+	}
+	if _, err := loadValidated(t, devBase(chainEnvDefaults())); err != nil {
+		t.Fatalf("development with a full chain config must be allowed: %v", err)
+	}
+	partial := devBase(map[string]string{envChainID: "11155111"})
+	if _, err := loadValidated(t, partial); err == nil {
+		t.Fatal("partial chain config in development must be rejected")
+	}
+	// Production cannot omit the block.
+	if _, err := loadValidated(t, prodEnv(map[string]string{envChainRPCURL: ""})); err == nil {
+		t.Fatal("production must require the chain RPC URL")
+	}
+}
+
+func TestChainConfigAcceptsChecksummedAddress(t *testing.T) {
+	// An EIP-55 checksummed address is canonical and accepted unchanged.
+	checksummed := common.HexToAddress("0x543ddb01ba47acb11de34891cd86b675f04840db").Hex()
+	if checksummed == "0x543ddb01ba47acb11de34891cd86b675f04840db" {
+		t.Fatal("fixture must exercise a checksummed (mixed-case) address")
+	}
+	cfg, err := loadValidated(t, prodEnv(map[string]string{envChainBZZToken: checksummed}))
+	if err != nil {
+		t.Fatalf("checksummed address rejected: %v", err)
+	}
+	if cfg.ChainBZZToken != common.HexToAddress(checksummed) {
+		t.Fatalf("checksummed address not canonicalised: %s", cfg.ChainBZZToken.Hex())
+	}
+}
+
 func TestComposeSetsDBLockRoot(t *testing.T) {
 	for _, name := range []string{"compose.yaml", "compose.testnet.yaml", "compose.mainnet.yaml"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", name))
