@@ -17,8 +17,8 @@ func TestMigration18FreshSchema(t *testing.T) {
 		t.Fatalf("apply migrations: %v", err)
 	}
 	v, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || v != 21 {
-		t.Fatalf("expected schema version 21 (18 is the stamper migration), got %d (err %v)", v, err)
+	if err != nil || v != 22 {
+		t.Fatalf("expected schema version 22 (latest), got %d (err %v)", v, err)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_batches") != 1 || sqliteObjectCount(t, db, "table", "stamp_items") != 1 {
 		t.Fatal("stamp_batches and stamp_items must both exist after migration 18")
@@ -54,11 +54,15 @@ func TestMigration18UpgradeFrom17PreservesData(t *testing.T) {
 
 	before := dumpAllTables(t, db)
 
-	if err := ApplyMigrations(ctx, db); err != nil {
+	// Apply only through 21: this fixture pins byte-for-byte preservation
+	// across migration 18, and migration 22 deliberately rewrites the
+	// lifecycle/role columns, so including it here would compare against a
+	// schema this test does not own.
+	if err := applyMigrationsThrough(ctx, db, 21); err != nil {
 		t.Fatalf("upgrade 17 -> 18: %v", err)
 	}
 	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 21 {
-		t.Fatalf("expected version 21 after upgrade (18 + floors + clock + feed_created), got %d (err %v)", v, err)
+		t.Fatalf("expected version 21 after upgrade, got %d (err %v)", v, err)
 	}
 
 	for table, want := range before {
@@ -83,15 +87,15 @@ func TestMigration18IdempotentAt18(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("re-apply over v18: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 21 {
-		t.Fatalf("expected version 21, got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 22 {
+		t.Fatalf("expected version 22, got %d (err %v)", v, err)
 	}
 	var rows int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 21 {
-		t.Fatalf("expected 21 recorded migrations, got %d", rows)
+	if rows != 22 {
+		t.Fatalf("expected 22 recorded migrations, got %d", rows)
 	}
 	if sqliteObjectCount(t, db, "table", "stamp_items") != 1 {
 		t.Fatal("stamp_items must survive a re-apply")

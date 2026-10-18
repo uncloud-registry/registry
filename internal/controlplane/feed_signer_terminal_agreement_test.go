@@ -497,7 +497,7 @@ func seedFeedSignerRegistryNamed(t *testing.T, store *Store, name string) (Regis
 	if err != nil {
 		t.Fatalf("create owner %s: %v", name, err)
 	}
-	reg, err := store.CreateProvisionedRegistry(context.Background(), Registry{
+	reg, err := seedProvisionedRegistryForSchema(t, store, Registry{
 		Slug: name, Host: name + ".test", ENSName: "",
 		OwnerUserID: owner.ID, FeedOwnerAddress: testFeedOwner, DefaultStampBatchID: "batch-signer",
 		AnonymousPull: true,
@@ -505,9 +505,6 @@ func seedFeedSignerRegistryNamed(t *testing.T, store *Store, name string) (Regis
 		[]byte(testAuthPayload), []byte(testStampPayload))
 	if err != nil {
 		t.Fatalf("seed provisioned registry %s: %v", name, err)
-	}
-	if err := store.MarkRegistryReady(context.Background(), reg.ID); err != nil {
-		t.Fatalf("mark registry ready %s: %v", name, err)
 	}
 	topic := spec.RepoStateFeedRef(spec.NormalizeOwner(reg.FeedOwnerAddress), "myrepo")
 	return reg, topic

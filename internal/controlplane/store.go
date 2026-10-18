@@ -298,12 +298,28 @@ type Registry struct {
 	FeedKeySet          bool
 	DefaultStampBatchID string
 	AnonymousPull       bool
-	// ProvisioningState is the explicit transactional provisioning vocabulary
-	// (provisioning|ready|failed). Fresh registrations are born 'provisioning'
-	// and reach 'ready' only after both bootstrap jobs complete verified
-	// read-back; pre-outbox registries migrate as 'ready'.
+	// ProvisioningState is the canonical registry lifecycle vocabulary
+	// (created|awaiting_funds|funded|buying|publishing|ready|failed). The
+	// physical column name is retained from the legacy provisioning schema;
+	// legacy 'provisioning' rows are migrated to 'publishing'.
 	ProvisioningState string
-	CreatedAt         time.Time
+	// FailureReason / RetryFromState / Retryable are the coherent failure
+	// projection: only lifecycle 'failed' carries a bounded reason and a
+	// nonterminal retry source, and only 'failed' may set retryable.
+	FailureReason  *string
+	RetryFromState *string
+	Retryable      bool
+	// QuoteSizeBytes / QuoteDurationDays / QuoteRedundancy are the persisted
+	// quote INPUTS only (never computed amounts); they are all-set or all-null.
+	QuoteSizeBytes    *int64
+	QuoteDurationDays *int64
+	QuoteRedundancy   *string
+	// PolicyPending reports an outstanding policy publication for the registry.
+	PolicyPending bool
+	// LifecycleUpdatedAt is set by the lifecycle transition code (Task 4.4+);
+	// migrated rows may be null.
+	LifecycleUpdatedAt *time.Time
+	CreatedAt          time.Time
 }
 
 type Membership struct {
@@ -341,12 +357,19 @@ type Invite struct {
 	ExpiresAt          time.Time
 	AcceptedAt         *time.Time
 	RevokedAt          *time.Time
+	// DeliveryStatus is the canonical invite delivery vocabulary
+	// (sent|failed|manual); the internal DeliveryErrorClass is a bounded,
+	// non-public failure class and LastDeliveryAt is set for sent/failed only.
+	DeliveryStatus     string
+	DeliveryErrorClass *string
+	LastDeliveryAt     *time.Time
 	CreatedAt          time.Time
 }
 
 // inviteColumns is the canonical read column list for registry_invites.
 const inviteColumns = `id, registry_id, email, role, can_pull, can_push, token_digest, status,
-	accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at`
+	accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at,
+	delivery_status, delivery_error_class, last_delivery_at`
 
 // scanInviteRow scans the canonical invite column list into invite. The
 // digest is picked up as raw bytes (BLOB); it is never stringified.
@@ -357,10 +380,13 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 		createdAt, expiresAt  string
 		acceptedBy            sql.NullInt64
 		acceptedAt, revokedAt sql.NullString
+		deliveryErr           sql.NullString
+		lastDelivery          sql.NullString
 	)
 	err := s.Scan(&invite.ID, &invite.RegistryID, &invite.Email, &invite.Role,
 		&canPull, &canPush, &invite.TokenDigest, &invite.Status, &acceptedBy,
-		&legacyUnattributed, &expiresAt, &acceptedAt, &revokedAt, &createdAt)
+		&legacyUnattributed, &expiresAt, &acceptedAt, &revokedAt, &createdAt,
+		&invite.DeliveryStatus, &deliveryErr, &lastDelivery)
 	if err != nil {
 		return err
 	}
@@ -381,6 +407,15 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 	if revokedAt.Valid {
 		if t, err := time.Parse(time.RFC3339, revokedAt.String); err == nil {
 			invite.RevokedAt = &t
+		}
+	}
+	if deliveryErr.Valid {
+		v := deliveryErr.String
+		invite.DeliveryErrorClass = &v
+	}
+	if lastDelivery.Valid {
+		if t, err := time.Parse(time.RFC3339, lastDelivery.String); err == nil {
+			invite.LastDeliveryAt = &t
 		}
 	}
 	return nil
@@ -551,7 +586,9 @@ func (s *Store) findUser(ctx context.Context, query string, arg any) (User, erro
 // ONLY the encrypted feed-key columns and never the legacy plaintext column.
 const registryColumns = `id, slug, host, ens_name, owner_user_id, feed_owner_address,
 	feed_key_ciphertext, feed_key_nonce, feed_key_version,
-	default_stamp_batch_id, anonymous_pull, provisioning_state, created_at`
+	default_stamp_batch_id, anonymous_pull, provisioning_state, created_at,
+	failure_reason, retry_from_state, retryable, quote_size_bytes, quote_duration_days,
+	quote_redundancy, policy_pending, lifecycle_updated_at`
 
 // scanRow is satisfied by *sql.Row and *sql.Rows.
 type scanRow interface {
@@ -574,8 +611,14 @@ func scanRegistryRow(s scanRow, reg *Registry) error {
 	var anonymous int
 	var ciphertext, nonce []byte
 	var version sql.NullInt64
+	var failureReason, retryFromState, quoteRedundancy sql.NullString
+	var retryable, policyPending int
+	var quoteSize, quoteDuration sql.NullInt64
+	var lifecycleUpdatedAt sql.NullString
 	if err := s.Scan(&reg.ID, &reg.Slug, &reg.Host, &reg.ENSName, &reg.OwnerUserID, &reg.FeedOwnerAddress,
-		&ciphertext, &nonce, &version, &reg.DefaultStampBatchID, &anonymous, &reg.ProvisioningState, &createdAt); err != nil {
+		&ciphertext, &nonce, &version, &reg.DefaultStampBatchID, &anonymous, &reg.ProvisioningState, &createdAt,
+		&failureReason, &retryFromState, &retryable, &quoteSize, &quoteDuration,
+		&quoteRedundancy, &policyPending, &lifecycleUpdatedAt); err != nil {
 		return err
 	}
 	ctSet := len(ciphertext) > 0 // NULL and zero-length blobs are both "absent"
@@ -599,6 +642,33 @@ func scanRegistryRow(s scanRow, reg *Registry) error {
 		reg.FeedKeySet = false
 	}
 	reg.AnonymousPull = anonymous == 1
+	if failureReason.Valid {
+		v := failureReason.String
+		reg.FailureReason = &v
+	}
+	if retryFromState.Valid {
+		v := retryFromState.String
+		reg.RetryFromState = &v
+	}
+	reg.Retryable = retryable == 1
+	if quoteSize.Valid {
+		v := quoteSize.Int64
+		reg.QuoteSizeBytes = &v
+	}
+	if quoteDuration.Valid {
+		v := quoteDuration.Int64
+		reg.QuoteDurationDays = &v
+	}
+	if quoteRedundancy.Valid {
+		v := quoteRedundancy.String
+		reg.QuoteRedundancy = &v
+	}
+	reg.PolicyPending = policyPending == 1
+	if lifecycleUpdatedAt.Valid {
+		if t, err := time.Parse(time.RFC3339, lifecycleUpdatedAt.String); err == nil {
+			reg.LifecycleUpdatedAt = &t
+		}
+	}
 	reg.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	return nil
 }
@@ -670,14 +740,24 @@ func (s *Store) CreateRegistry(ctx context.Context, registry Registry, keyCipher
 }
 
 func (s *Store) CreateMembership(ctx context.Context, membership Membership) (Membership, error) {
+	// The canonical role is authoritative; legacy role aliases ("owner",
+	// "member", ...) are projected onto it and the legacy flags are normalized
+	// to the exact projection so the schema's role/flag agreement holds.
+	role, canPull, canPush, ok := canonicalRoleForWrite(membership.Role, membership.CanPull, membership.CanPush)
+	if !ok {
+		return Membership{}, fmt.Errorf("create membership: membership must grant pull or push access")
+	}
 	now := time.Now().UTC()
 	result, err := s.DB.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?, ?, ?, ?, ?, ?)`,
-		membership.RegistryID, membership.UserID, membership.Role, boolToInt(membership.CanPull), boolToInt(membership.CanPush), now.Format(time.RFC3339))
+		membership.RegistryID, membership.UserID, role, boolToInt(canPull), boolToInt(canPush), now.Format(time.RFC3339))
 	if err != nil {
 		return Membership{}, err
 	}
 	id, _ := result.LastInsertId()
 	membership.ID = id
+	membership.Role = role
+	membership.CanPull = canPull
+	membership.CanPush = canPush
 	membership.CreatedAt = now
 	return membership, nil
 }
@@ -688,7 +768,9 @@ func (s *Store) ListRegistriesForUser(ctx context.Context, userID int64) ([]Regi
 	rows, err := s.DB.QueryContext(ctx, `
 		select r.id, r.slug, r.host, r.ens_name, r.owner_user_id, r.feed_owner_address,
 			r.feed_key_ciphertext, r.feed_key_nonce, r.feed_key_version,
-			r.default_stamp_batch_id, r.anonymous_pull, r.provisioning_state, r.created_at
+			r.default_stamp_batch_id, r.anonymous_pull, r.provisioning_state, r.created_at,
+			r.failure_reason, r.retry_from_state, r.retryable, r.quote_size_bytes, r.quote_duration_days,
+			r.quote_redundancy, r.policy_pending, r.lifecycle_updated_at
 		from registries r
 		join registry_memberships m on m.registry_id = r.id
 		where m.user_id = ?
@@ -861,7 +943,8 @@ func (s *Store) CreateInvite(ctx context.Context, invite Invite) (Invite, string
 	if invite.Email == "" {
 		return Invite{}, "", fmt.Errorf("create invite: %w", errInviteRecipientRequired)
 	}
-	if !invite.CanPull && !invite.CanPush {
+	role, canPull, canPush, ok := canonicalRoleForWrite(invite.Role, invite.CanPull, invite.CanPush)
+	if !ok {
 		return Invite{}, "", fmt.Errorf("create invite: invite must grant pull or push access")
 	}
 	if !now.Before(invite.ExpiresAt) {
@@ -874,15 +957,19 @@ func (s *Store) CreateInvite(ctx context.Context, invite Invite) (Invite, string
 	if err != nil {
 		return Invite{}, "", err
 	}
-	result, err := s.DB.ExecContext(ctx, `insert into registry_invites (registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		invite.RegistryID, invite.Email, invite.Role, boolToInt(invite.CanPull), boolToInt(invite.CanPush), digest, "pending", invite.ExpiresAt.Format(time.RFC3339), now.Format(time.RFC3339))
+	result, err := s.DB.ExecContext(ctx, `insert into registry_invites (registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at, delivery_status) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`,
+		invite.RegistryID, invite.Email, role, boolToInt(canPull), boolToInt(canPush), digest, "pending", invite.ExpiresAt.Format(time.RFC3339), now.Format(time.RFC3339))
 	if err != nil {
 		return Invite{}, "", err
 	}
 	id, _ := result.LastInsertId()
 	invite.ID = id
+	invite.Role = role
+	invite.CanPull = canPull
+	invite.CanPush = canPush
 	invite.TokenDigest = digest
 	invite.Status = "pending"
+	invite.DeliveryStatus = "manual"
 	invite.CreatedAt = now
 	return invite, token, nil
 }
@@ -1030,12 +1117,25 @@ func (s *Store) mergeMembershipTx(ctx context.Context, q execQuerier, registryID
 	case err != nil:
 		return err
 	default:
-		mergedRole := existingRole
-		if existingRole != "owner" && existingRole != "admin" {
-			mergedRole = role
+		// Senior memberships (admin/maintainer) are never downgraded by an
+		// invite acceptance. Otherwise the merged grant is the OR of the
+		// existing and invited capabilities, and the role is re-derived from
+		// that OR so the role/flag projection always holds (an existing writer
+		// accepting a read invite stays a writer).
+		if existingRole == RoleAdmin || existingRole == RoleMaintainer {
+			return nil
+		}
+		mergedPull := existingPull == 1 || canPull
+		mergedPush := existingPush == 1 || canPush
+		mergedRole := RoleReader
+		if mergedPush {
+			mergedRole = RoleWriter
+			mergedPull = true
+		} else {
+			mergedPull = true
 		}
 		_, err := q.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where id = ?`,
-			mergedRole, boolToInt(existingPull == 1 || canPull), boolToInt(existingPush == 1 || canPush), existingID)
+			mergedRole, boolToInt(mergedPull), boolToInt(mergedPush), existingID)
 		return err
 	}
 }
@@ -1110,8 +1210,18 @@ func (s *Store) UpdateMembershipPermissions(ctx context.Context, registryID int6
 	defer tx.Rollback()
 
 	for _, membership := range updates {
-		if _, err := tx.ExecContext(ctx, `update registry_memberships set can_pull = ?, can_push = ? where registry_id = ? and user_id = ?`,
-			boolToInt(membership.CanPull), boolToInt(membership.CanPush), registryID, membership.UserID); err != nil {
+		// Derive the canonical role from the requested capabilities so the
+		// role/flag projection holds: push => writer (pull+push), otherwise
+		// reader (pull only). The owner/admin rows are filtered out by the
+		// caller; the schema owner-lock trigger is the backstop.
+		role := RoleReader
+		canPull := true
+		canPush := membership.CanPush
+		if canPush {
+			role = RoleWriter
+		}
+		if _, err := tx.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where registry_id = ? and user_id = ?`,
+			role, boolToInt(canPull), boolToInt(canPush), registryID, membership.UserID); err != nil {
 			return err
 		}
 	}
@@ -1330,4 +1440,76 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// ChainOperation is the durable record of ONE chain transaction step for a
+// registry (migration 22's chain_operations). RawTransaction and ReceiptData
+// are opaque BLOBs and are never stringified, logged, or exposed publicly;
+// this task defines the record and its scanner only — state transitions belong
+// to Task 4.4.
+type ChainOperation struct {
+	ID                 int64
+	RegistryID         int64
+	Kind               string
+	Step               string
+	Status             string
+	Nonce              *int64
+	RawTransaction     []byte
+	TransactionHash    *string
+	Attempts           int
+	ReceiptStatus      *int
+	ReceiptBlockNumber *int64
+	ReceiptData        []byte
+	FailureReason      *string
+	Retryable          bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// chainOperationColumns is the canonical read column list for chain_operations.
+const chainOperationColumns = `id, registry_id, kind, step, status, nonce, raw_transaction,
+	transaction_hash, attempts, receipt_status, receipt_block_number, receipt_data,
+	failure_reason, retryable, created_at, updated_at`
+
+// scanChainOperation scans the canonical chain-operation column list, keeping
+// the raw transaction and receipt data as raw bytes and never stringifying the
+// transaction hash into logs.
+func scanChainOperation(s scanRow, op *ChainOperation) error {
+	var (
+		nonce, receiptBlock  sql.NullInt64
+		transactionHash      sql.NullString
+		receiptStatus        sql.NullInt64
+		failureReason        sql.NullString
+		retryable            int
+		createdAt, updatedAt string
+	)
+	if err := s.Scan(&op.ID, &op.RegistryID, &op.Kind, &op.Step, &op.Status, &nonce,
+		&op.RawTransaction, &transactionHash, &op.Attempts, &receiptStatus,
+		&receiptBlock, &op.ReceiptData, &failureReason, &retryable, &createdAt, &updatedAt); err != nil {
+		return err
+	}
+	if nonce.Valid {
+		v := nonce.Int64
+		op.Nonce = &v
+	}
+	if transactionHash.Valid {
+		v := transactionHash.String
+		op.TransactionHash = &v
+	}
+	if receiptStatus.Valid {
+		v := int(receiptStatus.Int64)
+		op.ReceiptStatus = &v
+	}
+	if receiptBlock.Valid {
+		v := receiptBlock.Int64
+		op.ReceiptBlockNumber = &v
+	}
+	if failureReason.Valid {
+		v := failureReason.String
+		op.FailureReason = &v
+	}
+	op.Retryable = retryable == 1
+	op.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+	op.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+	return nil
 }

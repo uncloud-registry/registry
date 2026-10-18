@@ -14,8 +14,8 @@ func TestMigration21FreshSchema(t *testing.T) {
 		t.Fatalf("apply migrations: %v", err)
 	}
 	v, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || v != 21 {
-		t.Fatalf("expected schema version 21, got %d (err %v)", v, err)
+	if err != nil || v != 22 {
+		t.Fatalf("expected schema version 22, got %d (err %v)", v, err)
 	}
 	if sqliteObjectCount(t, db, "table", "feed_created") != 1 {
 		t.Fatal("feed_created must exist after migration 21")
@@ -47,7 +47,9 @@ func TestMigration21AppliesOnTopOf20(t *testing.T) {
 	seedMigration18Fixture(t, db)
 	before := dumpAllTables(t, db)
 
-	if err := ApplyMigrations(ctx, db); err != nil {
+	// Through 21 only: migration 22 rewrites lifecycle/role columns, and this
+	// fixture pins byte-for-byte preservation across migration 21.
+	if err := applyMigrationsThrough(ctx, db, 21); err != nil {
 		t.Fatalf("upgrade 20 -> 21: %v", err)
 	}
 	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 21 {
@@ -75,14 +77,14 @@ func TestMigration21IdempotentAt21(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("re-apply over v21: %v", err)
 	}
-	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 21 {
-		t.Fatalf("expected version 21, got %d (err %v)", v, err)
+	if v, err := CurrentSchemaVersion(ctx, db); err != nil || v != 22 {
+		t.Fatalf("expected version 22, got %d (err %v)", v, err)
 	}
 	var rows int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 21 {
-		t.Fatalf("expected 21 recorded migrations, got %d", rows)
+	if rows != 22 {
+		t.Fatalf("expected 22 recorded migrations, got %d", rows)
 	}
 }

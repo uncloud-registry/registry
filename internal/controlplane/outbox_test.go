@@ -100,8 +100,8 @@ func TestCreateProvisionedRegistryIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list memberships: %v", err)
 	}
-	if len(memberships) != 1 || memberships[0].Role != "owner" {
-		t.Fatalf("expected exactly one owner membership, got %+v", memberships)
+	if len(memberships) != 1 || memberships[0].Role != RoleAdmin {
+		t.Fatalf("expected exactly one admin (owner) membership, got %+v", memberships)
 	}
 	registries, err := store.ListRegistries(ctx)
 	if err != nil {

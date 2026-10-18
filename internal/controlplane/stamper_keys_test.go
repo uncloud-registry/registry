@@ -179,8 +179,11 @@ func TestFeedKeySourceRefusesNonReadyRegistry(t *testing.T) {
 				if err != nil {
 					t.Fatalf("create registry: %v", err)
 				}
-				if _, err := w.store.DB.ExecContext(ctx,
-					`update registries set provisioning_state = ? where id = ?`, state, reg.ID); err != nil {
+				updateSQL := `update registries set provisioning_state = ? where id = ?`
+				if state == ProvisioningStateFailed {
+					updateSQL = `update registries set provisioning_state = ?, failure_reason = 'x', retry_from_state = 'publishing', retryable = 1 where id = ?`
+				}
+				if _, err := w.store.DB.ExecContext(ctx, updateSQL, state, reg.ID); err != nil {
 					t.Fatalf("set provisioning state: %v", err)
 				}
 

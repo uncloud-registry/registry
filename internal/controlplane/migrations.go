@@ -503,6 +503,16 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	// Version 22 replaces the registry lifecycle vocabulary, adds the lifecycle
+	// failure/retry, quote-input, and policy-pending columns, projects the
+	// canonical role vocabulary onto memberships and invites (keeping the legacy
+	// can_pull/can_push columns synchronized for old UI reads), adds invite
+	// delivery fields, and creates the durable chain_operations transaction
+	// ledger. See installLifecycleAndChainSchema for the exact procedure.
+	{
+		Version: 22,
+		Apply:   installLifecycleAndChainSchema,
+	},
 }
 
 // enableForeignKeys is intentionally NOT emitted inside migrations. SQLite only
@@ -2112,6 +2122,409 @@ func installInviteDigestSchema(ctx context.Context, tx *sql.Tx) error {
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("create invite lifecycle trigger/index: %w", err)
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Migration 22: lifecycle, roles, invite delivery, and chain operations.
+// ---------------------------------------------------------------------------
+
+// v21RegistryColumns is the exact physical column order of the registries table
+// as produced by migrations 1, 2, and 6. Migration 22 validates this shape
+// before touching the table so a malformed v21 lookalike (missing/renamed
+// columns, or extra columns from a partial manual attempt) is rejected by name
+// AND order rather than accepted by column name alone.
+var v21RegistryColumns = []string{
+	"id", "slug", "host", "ens_name", "owner_user_id", "feed_owner_address",
+	"encrypted_feed_private_key", "default_stamp_batch_id", "anonymous_pull",
+	"created_at", "feed_key_ciphertext", "feed_key_nonce", "feed_key_version",
+	"provisioning_state",
+}
+
+// v21ProvisioningUpdateGuardTriggerSQL is the exact stored form of migration
+// 6's BEFORE UPDATE guard. SQLite canonicalizes the leading `create trigger`
+// keywords to `CREATE TRIGGER`, so the expected form is written in that case
+// (the rest is stored verbatim). Migration 22 reuses it only to VERIFY the v21
+// prerequisite (it does not edit migration 6) before replacing the guard with
+// the lifecycle guard under the same trigger name.
+const v21ProvisioningUpdateGuardTriggerSQL = `CREATE TRIGGER registries_provisioning_state_guard before update of provisioning_state on registries
+		for each row when new.provisioning_state not in ('provisioning','ready','failed')
+		begin select raise(abort, 'invalid registry provisioning_state'); end`
+
+// v21ProvisioningInsertGuardTriggerSQL is the SQLite-stored form of migration
+// 7's BEFORE INSERT guard (the production constant is written lowercase; SQLite
+// stores `CREATE TRIGGER`).
+const v21ProvisioningInsertGuardTriggerSQL = `CREATE TRIGGER registries_provisioning_state_guard_insert before insert on registries
+	for each row when new.provisioning_state not in ('provisioning','ready','failed')
+	begin select raise(abort, 'invalid registry provisioning_state'); end`
+
+// registryLifecycleCoherenceCond is the boolean predicate shared by the
+// migration-22 registry lifecycle guards (INSERT and UPDATE). It is true (i.e.
+// the write is rejected) when the lifecycle vocabulary, the failure/retry
+// projection, the quote inputs, or the policy-pending flag are incoherent.
+const registryLifecycleCoherenceCond = `
+	new.provisioning_state not in ('created','awaiting_funds','funded','buying','publishing','ready','failed')
+	or new.retryable not in (0,1)
+	or new.policy_pending not in (0,1)
+	or (new.quote_size_bytes is not null and new.quote_size_bytes <= 0)
+	or (new.quote_duration_days is not null and new.quote_duration_days <= 0)
+	or (new.quote_redundancy is not null and new.quote_redundancy not in ('none','medium'))
+	or ((new.quote_size_bytes is null) <> (new.quote_duration_days is null))
+	or ((new.quote_size_bytes is null) <> (new.quote_redundancy is null))
+	or (new.retry_from_state is not null and new.retry_from_state not in ('created','awaiting_funds','funded','buying','publishing'))
+	or (new.failure_reason is not null and (length(new.failure_reason) < 1 or length(new.failure_reason) > 512))
+	or (new.provisioning_state = 'failed' and (new.failure_reason is null or new.retry_from_state is null))
+	or (new.provisioning_state <> 'failed' and (new.failure_reason is not null or new.retry_from_state is not null or new.retryable <> 0))`
+
+const registryLifecycleInsertGuardTriggerSQL = `create trigger registries_provisioning_state_guard_insert before insert on registries
+	for each row when` + registryLifecycleCoherenceCond + `
+	begin select raise(abort, 'invalid registry lifecycle state'); end`
+
+const registryLifecycleUpdateGuardTriggerSQL = `create trigger registries_provisioning_state_guard before update on registries
+	for each row when` + registryLifecycleCoherenceCond + `
+	begin select raise(abort, 'invalid registry lifecycle state'); end`
+
+// membershipRoleProjectionCond is true when a membership row's role disagrees
+// with its legacy can_pull/can_push projection (admin/maintainer/writer =>
+// pull+push; reader => pull only).
+const membershipRoleProjectionCond = `not (
+		(new.role = 'admin' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'maintainer' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'writer' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'reader' and new.can_pull = 1 and new.can_push = 0)
+	)`
+
+const registryMembershipRoleInsertGuardTriggerSQL = `create trigger registry_memberships_role_projection_guard before insert on registry_memberships
+	for each row when ` + membershipRoleProjectionCond + `
+	begin select raise(abort, 'membership role and legacy flags disagree'); end`
+
+const registryMembershipRoleUpdateGuardTriggerSQL = `create trigger registry_memberships_role_projection_guard_update before update on registry_memberships
+	for each row when ` + membershipRoleProjectionCond + `
+	begin select raise(abort, 'membership role and legacy flags disagree'); end`
+
+// registryMembershipOwnerLockCond is true when a write would leave the
+// registry's owner holding a non-admin membership (INSERT of a non-admin owner
+// row, or UPDATE that demotes an owner row).
+const registryMembershipOwnerLockInsertCond = `new.user_id = (select owner_user_id from registries where registries.id = new.registry_id)
+	and new.role <> 'admin'`
+
+const registryMembershipOwnerLockUpdateCond = `(new.user_id = (select owner_user_id from registries where registries.id = new.registry_id)
+		and new.role <> 'admin')
+	or (old.user_id = (select owner_user_id from registries where registries.id = old.registry_id)
+		and new.role <> 'admin')`
+
+const registryMembershipOwnerLockInsertTriggerSQL = `create trigger registry_memberships_owner_lock_guard before insert on registry_memberships
+	for each row when ` + registryMembershipOwnerLockInsertCond + `
+	begin select raise(abort, 'registry owner membership must be admin'); end`
+
+const registryMembershipOwnerLockUpdateTriggerSQL = `create trigger registry_memberships_owner_lock_guard_update before update on registry_memberships
+	for each row when ` + registryMembershipOwnerLockUpdateCond + `
+	begin select raise(abort, 'registry owner membership must be admin'); end`
+
+// inviteRoleProjectionCond mirrors membershipRoleProjectionCond for invites.
+const inviteRoleProjectionCond = `not (
+		(new.role = 'admin' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'maintainer' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'writer' and new.can_pull = 1 and new.can_push = 1)
+		or (new.role = 'reader' and new.can_pull = 1 and new.can_push = 0)
+	)`
+
+const registryInviteRoleInsertGuardTriggerSQL = `create trigger registry_invites_role_projection_guard before insert on registry_invites
+	for each row when ` + inviteRoleProjectionCond + `
+	begin select raise(abort, 'invite role and legacy flags disagree'); end`
+
+const registryInviteRoleUpdateGuardTriggerSQL = `create trigger registry_invites_role_projection_guard_update before update on registry_invites
+	for each row when ` + inviteRoleProjectionCond + `
+	begin select raise(abort, 'invite role and legacy flags disagree'); end`
+
+// inviteDeliveryCoherenceCond is true when an invite delivery projection is
+// incoherent: unknown status, an error class on a non-failed row, a failed row
+// without an error class, a missing timestamp for sent/failed, or a timestamp
+// on a manual row.
+const inviteDeliveryCoherenceCond = `
+	new.delivery_status not in ('sent','failed','manual')
+	or (new.delivery_error_class is not null and (length(new.delivery_error_class) < 1 or length(new.delivery_error_class) > 64))
+	or (new.delivery_status = 'failed' and new.delivery_error_class is null)
+	or (new.delivery_status in ('sent','manual') and new.delivery_error_class is not null)
+	or (new.delivery_status in ('sent','failed') and new.last_delivery_at is null)
+	or (new.delivery_status = 'manual' and new.last_delivery_at is not null)`
+
+const registryInviteDeliveryInsertGuardTriggerSQL = `create trigger registry_invites_delivery_guard before insert on registry_invites
+	for each row when` + inviteDeliveryCoherenceCond + `
+	begin select raise(abort, 'invalid invite delivery state'); end`
+
+const registryInviteDeliveryUpdateGuardTriggerSQL = `create trigger registry_invites_delivery_guard_update before update on registry_invites
+	for each row when` + inviteDeliveryCoherenceCond + `
+	begin select raise(abort, 'invalid invite delivery state'); end`
+
+// chainOperationsTableSQL creates the durable per-step chain transaction
+// ledger. A row is ONE transaction step for a registry; the partial unique
+// index (see chainOperationsIndexSQLs) permits at most one in-flight row per
+// registry while historical confirmed/failed rows accumulate.
+const chainOperationsTableSQL = `create table chain_operations (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade,
+	kind text not null check (typeof(kind) = 'text' and kind in ('buy','topup')),
+	step text not null check (typeof(step) = 'text' and step in ('approve','create','topup')),
+	status text not null check (typeof(status) = 'text' and status in ('reserved','signed','broadcast','confirmed','failed')),
+	nonce integer,
+	raw_transaction blob,
+	transaction_hash text check (transaction_hash is null or (typeof(transaction_hash) = 'text' and length(transaction_hash) between 1 and 128)),
+	attempts integer not null default 0 check (typeof(attempts) = 'integer' and attempts >= 0),
+	receipt_status integer check (receipt_status is null or (typeof(receipt_status) = 'integer' and receipt_status in (0,1))),
+	receipt_block_number integer check (receipt_block_number is null or (typeof(receipt_block_number) = 'integer' and receipt_block_number >= 0)),
+	receipt_data blob,
+	failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),
+	retryable integer not null default 0 check (retryable in (0,1)),
+	created_at text not null,
+	updated_at text not null,
+	-- step/kind agreement
+	check ((step = 'approve' and kind in ('buy','topup')) or (step = 'create' and kind = 'buy') or (step = 'topup' and kind = 'topup')),
+	-- signed material is all-null or all-present
+	check ((nonce is null) = (raw_transaction is null)),
+	check ((nonce is null) = (transaction_hash is null)),
+	check (status not in ('signed','broadcast','confirmed') or (nonce is not null and raw_transaction is not null and transaction_hash is not null)),
+	check (status <> 'reserved' or (nonce is null and raw_transaction is null and transaction_hash is null)),
+	-- receipt fields are all-null or all-present, and only confirmed may carry them
+	check ((receipt_status is null) = (receipt_block_number is null)),
+	check ((receipt_status is null) = (receipt_data is null)),
+	check (status = 'confirmed' or (receipt_status is null and receipt_block_number is null and receipt_data is null)),
+	-- failed-only failure projection
+	check (status = 'failed' or failure_reason is null),
+	check (status = 'failed' or retryable = 0)
+)`
+
+var chainOperationsIndexSQLs = []string{
+	`create unique index idx_chain_operations_active on chain_operations(registry_id) where status in ('reserved','signed','broadcast')`,
+	`create unique index idx_chain_operations_transaction_hash on chain_operations(transaction_hash) where transaction_hash is not null`,
+}
+
+// installLifecycleAndChainSchema is migration 22's body. It is atomic and
+// rerunnable: a failure anywhere rolls the whole transaction back so a v21
+// database is left byte-for-byte logically unchanged with version 21 recorded.
+func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
+	if err := validateV21LifecyclePrerequisites(ctx, tx); err != nil {
+		return err
+	}
+
+	// 1. Add the lifecycle/quote/policy columns. SQLite ADD COLUMN with NOT
+	// NULL DEFAULT and CHECK is supported and applies the default to existing
+	// rows (controller-verified).
+	for _, stmt := range []string{
+		`alter table registries add column failure_reason text check (failure_reason is null or length(failure_reason) between 1 and 512)`,
+		`alter table registries add column retry_from_state text check (retry_from_state is null or retry_from_state in ('created','awaiting_funds','funded','buying','publishing'))`,
+		`alter table registries add column retryable integer not null default 0 check (retryable in (0,1))`,
+		`alter table registries add column quote_size_bytes integer check (quote_size_bytes is null or quote_size_bytes > 0)`,
+		`alter table registries add column quote_duration_days integer check (quote_duration_days is null or quote_duration_days > 0)`,
+		`alter table registries add column quote_redundancy text check (quote_redundancy is null or quote_redundancy in ('none','medium'))`,
+		`alter table registries add column policy_pending integer not null default 0 check (policy_pending in (0,1))`,
+		`alter table registries add column lifecycle_updated_at text`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: add registry lifecycle column: %w", err)
+		}
+	}
+
+	// 2. Drop the legacy provisioning-state guards BEFORE the backfill (the
+	// UPDATE guard fires on the provisioning_state rewrite) and recreate the
+	// same names with the lifecycle predicate (stale lookalikes cannot
+	// survive, since drop-if-exists precedes create).
+	for _, name := range []string{"registries_provisioning_state_guard", "registries_provisioning_state_guard_insert"} {
+		if _, err := tx.ExecContext(ctx, `drop trigger if exists `+name); err != nil {
+			return fmt.Errorf("migration 22: drop legacy guard %s: %w", name, err)
+		}
+	}
+
+	// 3. Deterministic lifecycle backfill.
+	if _, err := tx.ExecContext(ctx, `update registries set provisioning_state = 'publishing' where provisioning_state = 'provisioning'`); err != nil {
+		return fmt.Errorf("migration 22: map provisioning to publishing: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `update registries set failure_reason = 'legacy provisioning failure', retry_from_state = 'publishing', retryable = 1 where provisioning_state = 'failed'`); err != nil {
+		return fmt.Errorf("migration 22: backfill legacy failed registry: %w", err)
+	}
+
+	// 4. Validate every existing registry row against the lifecycle predicate.
+	var bad int
+	if err := tx.QueryRowContext(ctx, `select count(*) from registries where`+strings.ReplaceAll(registryLifecycleCoherenceCond, "new.", "")).Scan(&bad); err != nil {
+		return fmt.Errorf("migration 22: validate registry lifecycle: %w", err)
+	}
+	if bad != 0 {
+		return fmt.Errorf("migration 22: %d registry rows violate the lifecycle invariants; refusing to migrate", bad)
+	}
+
+	// 5. Install the lifecycle guards.
+	for _, stmt := range []string{registryLifecycleInsertGuardTriggerSQL, registryLifecycleUpdateGuardTriggerSQL} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: install lifecycle guard: %w", err)
+		}
+	}
+
+	// 6. Deterministic membership role backfill (owner -> admin, admin/owner ->
+	// admin, push -> writer, pull-only -> reader) keeping can_pull/can_push in
+	// the exact projection, then reject any residual malformed rows.
+	if _, err := tx.ExecContext(ctx, `update registry_memberships
+		set role = case
+				when user_id = (select owner_user_id from registries where registries.id = registry_memberships.registry_id) then 'admin'
+				when role in ('admin','owner') then 'admin'
+				when can_push = 1 then 'writer'
+				when can_pull = 1 then 'reader'
+				else role end,
+			can_pull = case
+				when user_id = (select owner_user_id from registries where registries.id = registry_memberships.registry_id) then 1
+				when role in ('admin','owner') then 1
+				when can_push = 1 then 1
+				when can_pull = 1 then 1
+				else can_pull end,
+			can_push = case
+				when user_id = (select owner_user_id from registries where registries.id = registry_memberships.registry_id) then 1
+				when role in ('admin','owner') then 1
+				when can_push = 1 then 1
+				when can_pull = 1 then 0
+				else can_push end`); err != nil {
+		return fmt.Errorf("migration 22: backfill membership roles: %w", err)
+	}
+	var badMemberships int
+	if err := tx.QueryRowContext(ctx, `select count(*) from registry_memberships where `+strings.ReplaceAll(membershipRoleProjectionCond, "new.", "")).Scan(&badMemberships); err != nil {
+		return fmt.Errorf("migration 22: validate membership roles: %w", err)
+	}
+	if badMemberships != 0 {
+		return fmt.Errorf("migration 22: %d membership rows have no derivable role; refusing to migrate", badMemberships)
+	}
+	for _, stmt := range []string{
+		registryMembershipRoleInsertGuardTriggerSQL,
+		registryMembershipRoleUpdateGuardTriggerSQL,
+		registryMembershipOwnerLockInsertTriggerSQL,
+		registryMembershipOwnerLockUpdateTriggerSQL,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: install membership guard: %w", err)
+		}
+	}
+
+	// 7. Invite delivery columns, role backfill, and guards.
+	for _, stmt := range []string{
+		`alter table registry_invites add column delivery_status text not null default 'manual' check (delivery_status in ('sent','failed','manual'))`,
+		`alter table registry_invites add column delivery_error_class text check (delivery_error_class is null or length(delivery_error_class) between 1 and 64)`,
+		`alter table registry_invites add column last_delivery_at text`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: add invite delivery column: %w", err)
+		}
+	}
+	// The legacy-attribution immutability trigger rejects ANY update to a
+	// frozen legacy row, so it must be dropped for the role backfill and
+	// restored verbatim afterwards.
+	if _, err := tx.ExecContext(ctx, `drop trigger if exists registry_invites_legacy_attribution_immutable`); err != nil {
+		return fmt.Errorf("migration 22: drop legacy invite immutability trigger: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `update registry_invites
+		set role = case
+				when role = 'admin' then 'admin'
+				when can_push = 1 then 'writer'
+				when can_pull = 1 then 'reader'
+				else role end,
+			can_pull = case when role = 'admin' then 1 when can_push = 1 then 1 when can_pull = 1 then 1 else can_pull end,
+			can_push = case when role = 'admin' then 1 when can_push = 1 then 1 when can_pull = 1 then 0 else can_push end`); err != nil {
+		return fmt.Errorf("migration 22: backfill invite roles: %w", err)
+	}
+	var badInvites int
+	if err := tx.QueryRowContext(ctx, `select count(*) from registry_invites where `+strings.ReplaceAll(inviteRoleProjectionCond, "new.", "")).Scan(&badInvites); err != nil {
+		return fmt.Errorf("migration 22: validate invite roles: %w", err)
+	}
+	if badInvites != 0 {
+		return fmt.Errorf("migration 22: %d invite rows have no derivable role; refusing to migrate", badInvites)
+	}
+	if _, err := tx.ExecContext(ctx, legacyAttributionImmutableTriggerSQL); err != nil {
+		return fmt.Errorf("migration 22: restore legacy invite immutability trigger: %w", err)
+	}
+	for _, stmt := range []string{
+		registryInviteRoleInsertGuardTriggerSQL,
+		registryInviteRoleUpdateGuardTriggerSQL,
+		registryInviteDeliveryInsertGuardTriggerSQL,
+		registryInviteDeliveryUpdateGuardTriggerSQL,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: install invite guard: %w", err)
+		}
+	}
+
+	// 8. Chain operations ledger.
+	if _, err := tx.ExecContext(ctx, chainOperationsTableSQL); err != nil {
+		return fmt.Errorf("migration 22: create chain_operations: %w", err)
+	}
+	for _, stmt := range chainOperationsIndexSQLs {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: create chain_operations index: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateV21LifecyclePrerequisites refuses migration 22 unless the database
+// carries the exact v21 registries column shape AND the two provisioning-state
+// guard triggers with their genuine guarding semantics. A malformed v21
+// lookalike is rejected before any DDL or data change.
+func validateV21LifecyclePrerequisites(ctx context.Context, tx *sql.Tx) error {
+	var objType string
+	if err := tx.QueryRowContext(ctx, `select type from sqlite_master where name = 'registries'`).Scan(&objType); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("migration 22 prerequisite: registries table is missing")
+		}
+		return fmt.Errorf("migration 22 prerequisite: read registries object type: %w", err)
+	}
+	if objType != "table" {
+		return fmt.Errorf("migration 22 prerequisite: registries is not a table")
+	}
+
+	rows, err := tx.QueryContext(ctx, `select name from pragma_table_info('registries')`)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read registries columns: %w", err)
+	}
+	var got []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return fmt.Errorf("migration 22 prerequisite: scan registries column: %w", err)
+		}
+		got = append(got, name)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("migration 22 prerequisite: iterate registries columns: %w", err)
+	}
+	if len(got) != len(v21RegistryColumns) {
+		return fmt.Errorf("migration 22 prerequisite: registries has %d columns, want the v21 shape", len(got))
+	}
+	for i, want := range v21RegistryColumns {
+		if got[i] != want {
+			return fmt.Errorf("migration 22 prerequisite: registries column %d is %q, want %q", i, got[i], want)
+		}
+	}
+
+	for _, tc := range []struct{ name, want string }{
+		{"registries_provisioning_state_guard", v21ProvisioningUpdateGuardTriggerSQL},
+		{"registries_provisioning_state_guard_insert", v21ProvisioningInsertGuardTriggerSQL},
+	} {
+		stored, ok, err := storedObjectSQL(ctx, tx, "trigger", tc.name)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: read trigger %s: %w", tc.name, err)
+		}
+		if !ok {
+			return fmt.Errorf("migration 22 prerequisite: trigger %s is missing", tc.name)
+		}
+		gotNorm, err := normalizeSQL(stored)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: trigger %s is malformed", tc.name)
+		}
+		wantNorm, err := normalizeSQL(tc.want)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: canonical guard is malformed")
+		}
+		if gotNorm != wantNorm {
+			return fmt.Errorf("migration 22 prerequisite: trigger %s does not carry the v21 guarding semantics", tc.name)
 		}
 	}
 	return nil

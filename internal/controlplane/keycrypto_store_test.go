@@ -888,7 +888,7 @@ func TestScanRejectsPartialEnvelopes(t *testing.T) {
 	// rows).
 	for i := 1; i <= 6; i++ {
 		if _, err := store.DB.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?,?,?,?,?,?)`,
-			int64(i), owner.ID, "owner", 1, 1, now); err != nil {
+			int64(i), owner.ID, "admin", 1, 1, now); err != nil {
 			t.Fatalf("seed membership %d: %v", i, err)
 		}
 	}
@@ -942,7 +942,7 @@ func TestScanRejectsMalformedCompleteEnvelopes(t *testing.T) {
 	seed("shortct", []byte("0123456789abcde"), []byte("0123456789ab"), 1)      // ciphertext 15 bytes
 	for i := 1; i <= 3; i++ {
 		if _, err := store.DB.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?,?,?,?,?,?)`,
-			int64(i), owner.ID, "owner", 1, 1, now); err != nil {
+			int64(i), owner.ID, "admin", 1, 1, now); err != nil {
 			t.Fatalf("seed membership %d: %v", i, err)
 		}
 	}

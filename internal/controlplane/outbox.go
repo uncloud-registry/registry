@@ -37,15 +37,23 @@ type FeedResolver interface {
 	ResolveFeed(ctx context.Context, feed string) (string, error)
 }
 
-// Provisioning state vocabulary. A registry is born 'provisioning', transitions
-// to 'ready' only after BOTH bootstrap jobs have completed verified read-back,
-// and to 'failed' only under the explicit bounded-attempts rule. Partial success
-// (one job done, the other still retrying) always remains 'provisioning'.
+// Registry lifecycle vocabulary (migration 22). The legacy bootstrap path
+// creates a registry in 'publishing' because it still enqueues bootstrap
+// publication jobs; it reaches 'ready' only after BOTH jobs complete verified
+// read-back, and 'failed' only under the explicit bounded-attempts rule.
+// Partial success (one job done, the other still retrying) remains
+// 'publishing'. The name ProvisioningStateProvisioning is retained for source
+// compatibility; its value is the canonical 'publishing' lifecycle state.
 const (
-	ProvisioningStateProvisioning = "provisioning"
+	ProvisioningStateProvisioning = "publishing"
 	ProvisioningStateReady        = "ready"
 	ProvisioningStateFailed       = "failed"
 )
+
+// publicationFailureReason is the fixed, data-free registry failure reason
+// persisted when terminal publication failure moves a registry to 'failed'. It
+// carries no payload, secret, or external response body.
+const publicationFailureReason = "bootstrap publication failed"
 
 // Publication kinds: the two deterministic logical bootstrap jobs created
 // transactionally with every registry. There is exactly one row per
@@ -281,7 +289,7 @@ func (s *Store) CreateProvisionedRegistry(ctx context.Context, registry Registry
 		}
 
 		if _, err := c.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?, ?, ?, ?, ?, ?)`,
-			id, registry.OwnerUserID, "owner", 1, 1, nowText); err != nil {
+			id, registry.OwnerUserID, RoleAdmin, 1, 1, nowText); err != nil {
 			return err
 		}
 
@@ -339,7 +347,7 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 		// claimed or reclaimed, even if a stray pending/claimed row survives.
 		rows, err := c.QueryContext(ctx, `select j.id from registry_publication_jobs j
 			join registries r on r.id = j.registry_id
-			where r.provisioning_state = 'provisioning'
+			where r.provisioning_state = 'publishing'
 			  and ((j.state = 'pending' and j.next_attempt_at <= ?)
 			    or (j.state = 'claimed' and j.claimed_until <= ?))
 			order by j.id asc limit ?`, nowText, nowText, limit)
@@ -364,7 +372,7 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 			res, err := c.ExecContext(ctx, `update registry_publication_jobs
 				set state = 'claimed', claimed_by = ?, claimed_until = ?, last_error = ''
 				where id = ?
-				  and registry_id in (select id from registries where provisioning_state = 'provisioning')
+				  and registry_id in (select id from registries where provisioning_state = 'publishing')
 				  and ((state = 'pending' and next_attempt_at <= ?)
 				    or (state = 'claimed' and claimed_until <= ?))`,
 				worker, untilText, id, nowText, nowText)
@@ -466,11 +474,13 @@ func (s *Store) FailPublicationJob(ctx context.Context, jobID int64, worker stri
 		if !terminal {
 			return nil
 		}
-		// Terminal: atomically fail the registry (only from 'provisioning', so a
-		// registry that already reached a terminal state is left untouched) ...
+		// Terminal: atomically fail the registry (only from 'publishing', so a
+		// registry that already reached a terminal state is left untouched),
+		// writing the coherent failure projection the lifecycle guard requires.
 		if _, err := c.ExecContext(ctx, `update registries
-			set provisioning_state = 'failed'
-			where id = ? and provisioning_state = 'provisioning'`, registryID); err != nil {
+			set provisioning_state = 'failed', failure_reason = ?, retry_from_state = ?, retryable = 1
+			where id = ? and provisioning_state = 'publishing'`,
+			publicationFailureReason, ProvisioningStateProvisioning, registryID); err != nil {
 			return err
 		}
 		// ... and terminally cancel every other still-open sibling job for the
@@ -542,7 +552,16 @@ func (s *Store) MarkRegistryFailed(ctx context.Context, registryID int64) error 
 }
 
 func (s *Store) updateProvisioningState(ctx context.Context, registryID int64, state string) error {
-	_, err := s.DB.ExecContext(ctx, `update registries set provisioning_state = ? where id = ? and provisioning_state = 'provisioning'`, state, registryID)
+	if state == ProvisioningStateFailed {
+		// The lifecycle guard requires a bounded reason and a nonterminal retry
+		// source whenever the registry is 'failed'.
+		_, err := s.DB.ExecContext(ctx, `update registries
+			set provisioning_state = ?, failure_reason = ?, retry_from_state = ?, retryable = 1
+			where id = ? and provisioning_state = ?`,
+			state, publicationFailureReason, ProvisioningStateProvisioning, registryID, ProvisioningStateProvisioning)
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, `update registries set provisioning_state = ? where id = ? and provisioning_state = ?`, state, registryID, ProvisioningStateProvisioning)
 	return err
 }
 

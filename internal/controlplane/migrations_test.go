@@ -41,8 +41,8 @@ func TestApplyMigrationsCreatesConstrainedSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema version: %v", err)
 	}
-	if version != 21 {
-		t.Fatalf("expected schema version 21, got %d", version)
+	if version != 22 {
+		t.Fatalf("expected schema version 22, got %d", version)
 	}
 
 	// A fresh database must carry the full physical foreign-key graph, not just
@@ -79,8 +79,8 @@ func TestApplyMigrationsIsIdempotent(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&rows); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if rows != 21 {
-		t.Fatalf("expected 21 migration rows, got %d", rows)
+	if rows != 22 {
+		t.Fatalf("expected 22 migration rows, got %d", rows)
 	}
 }
 
@@ -143,8 +143,8 @@ func TestUpgradeCurrentSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current schema version after upgrade: %v", err)
 	}
-	if version != 21 {
-		t.Fatalf("expected schema version 21 after upgrade, got %d", version)
+	if version != 22 {
+		t.Fatalf("expected schema version 22 after upgrade, got %d", version)
 	}
 
 	// Reapplying must be safe and not duplicate the migration row.
@@ -259,11 +259,14 @@ func TestUpgradePreservesAlterAppendedPermissionFields(t *testing.T) {
 	if mID != 1 || mReg != 1 || mUsr != 1 {
 		t.Fatalf("membership ids corrupted: id=%d registry=%d user=%d", mID, mReg, mUsr)
 	}
-	if mRole != "owner" {
+	// Migration 22 canonicalizes the owner membership to role 'admin' and
+	// synchronizes the legacy flags to that role's projection (pull+push), so
+	// the historically-seeded (owner,0,1) becomes (admin,1,1).
+	if mRole != RoleAdmin {
 		t.Fatalf("membership role corrupted: got %q", mRole)
 	}
-	if mPull != 0 || mPush != 1 {
-		t.Fatalf("membership permission fields corrupted: can_pull=%d can_push=%d (want 0,1)", mPull, mPush)
+	if mPull != 1 || mPush != 1 {
+		t.Fatalf("membership permission fields corrupted: can_pull=%d can_push=%d (want 1,1)", mPull, mPush)
 	}
 	if mCreated != membershipCreated {
 		t.Fatalf("membership created_at corrupted: got %q want %q", mCreated, membershipCreated)
@@ -292,7 +295,8 @@ func TestUpgradePreservesAlterAppendedPermissionFields(t *testing.T) {
 	if iID != 1 || iReg != 1 {
 		t.Fatalf("invite ids corrupted: id=%d registry=%d", iID, iReg)
 	}
-	if iEmail != "bob@example.com" || iRole != "member" {
+	// Migration 22 canonicalizes the invite role: legacy (member,1,1) => writer.
+	if iEmail != "bob@example.com" || iRole != RoleWriter {
 		t.Fatalf("invite email/role corrupted: email=%q role=%q", iEmail, iRole)
 	}
 	if iPull != 1 || iPush != 1 {
@@ -1138,8 +1142,8 @@ func TestFeedKeyEnvelopeMigrationAcceptsStructurallyValidRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version != 21 {
-		t.Fatalf("expected version 21, got %d", version)
+	if version != 22 {
+		t.Fatalf("expected version 22, got %d", version)
 	}
 	assertFeedKeyEnvelopeTriggers(t, db)
 	assertInviteDigestSchema(t, db)
@@ -1157,8 +1161,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(context.Background(), db)
-		if version != 21 {
-			t.Fatalf("expected version 21, got %d", version)
+		if version != 22 {
+			t.Fatalf("expected version 22, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 		assertInviteDigestSchema(t, db)
@@ -1172,8 +1176,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(ctx, db)
-		if version != 21 {
-			t.Fatalf("expected version 21, got %d", version)
+		if version != 22 {
+			t.Fatalf("expected version 22, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 		// Legacy plaintext untouched by the schema migration (opt-in only).
@@ -1215,8 +1219,8 @@ func TestFeedKeyEnvelopeMigrationWorksFromEverySupportedSchema(t *testing.T) {
 			t.Fatalf("apply migrations from v2: %v", err)
 		}
 		version, _ := CurrentSchemaVersion(ctx, db)
-		if version != 21 {
-			t.Fatalf("expected version 21, got %d", version)
+		if version != 22 {
+			t.Fatalf("expected version 22, got %d", version)
 		}
 		assertFeedKeyEnvelopeTriggers(t, db)
 	})

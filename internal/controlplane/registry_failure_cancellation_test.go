@@ -359,7 +359,7 @@ func TestReconcilerStopsBeforeFeedWriteAfterMidFlightRegistryFailure(t *testing.
 		after update of object_ref on registry_publication_jobs
 		when new.id = `+fmt.Sprint(auth.ID)+` and old.object_ref = '' and new.object_ref <> ''
 		begin
-			update registries set provisioning_state = 'failed' where id = new.registry_id;
+			update registries set provisioning_state = 'failed', failure_reason = 'mid-flight failure', retry_from_state = 'publishing', retryable = 1 where id = new.registry_id;
 		end`); err != nil {
 		t.Fatalf("install post-object-ref failure trigger: %v", err)
 	}
@@ -440,7 +440,7 @@ func TestReconcilerStopsBeforeVerificationAfterMidFlightFeedPublicationFailure(t
 		after update of feed_ref on registry_publication_jobs
 		when new.id = `+fmt.Sprint(auth.ID)+` and old.feed_ref = '' and new.feed_ref <> ''
 		begin
-			update registries set provisioning_state = 'failed' where id = new.registry_id;
+			update registries set provisioning_state = 'failed', failure_reason = 'mid-flight failure', retry_from_state = 'publishing', retryable = 1 where id = new.registry_id;
 		end`); err != nil {
 		t.Fatalf("install post-feed-ref failure trigger: %v", err)
 	}

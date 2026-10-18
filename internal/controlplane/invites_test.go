@@ -282,7 +282,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 		t.Fatalf("register bob: %v", err)
 	}
 	if _, err := store.CreateMembership(ctx, Membership{
-		RegistryID: created.Registry.ID, UserID: bob.ID, Role: "owner", CanPull: true, CanPush: true,
+		RegistryID: created.Registry.ID, UserID: bob.ID, Role: RoleAdmin, CanPull: true, CanPush: true,
 	}); err != nil {
 		t.Fatalf("create owner membership: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find membership: %v", err)
 	}
-	if membership.Role != "owner" || !membership.CanPull || !membership.CanPush {
+	if membership.Role != RoleAdmin || !membership.CanPull || !membership.CanPush {
 		t.Fatalf("stronger membership was downgraded: %+v", membership)
 	}
 
@@ -309,7 +309,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 		t.Fatalf("register carol: %v", err)
 	}
 	if _, err := store.CreateMembership(ctx, Membership{
-		RegistryID: created.Registry.ID, UserID: carol.ID, Role: "member", CanPull: true, CanPush: false,
+		RegistryID: created.Registry.ID, UserID: carol.ID, Role: RoleReader, CanPull: true, CanPush: false,
 	}); err != nil {
 		t.Fatalf("create carol membership: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find carol membership: %v", err)
 	}
-	if !membership.CanPush || membership.Role != "member" {
+	if !membership.CanPush || membership.Role != RoleWriter {
 		t.Fatalf("weaker membership was not upgraded: %+v", membership)
 	}
 }
@@ -821,8 +821,8 @@ func TestInviteDigestMigrationFromEverySupportedSchema(t *testing.T) {
 				t.Fatalf("apply migrations from v%d: %v", version, err)
 			}
 			got, err := CurrentSchemaVersion(ctx, db)
-			if err != nil || got != 21 {
-				t.Fatalf("expected schema version 21, got %d (err %v)", got, err)
+			if err != nil || got != 22 {
+				t.Fatalf("expected schema version 22, got %d (err %v)", got, err)
 			}
 			assertInviteDigestSchema(t, db)
 
@@ -1119,8 +1119,8 @@ func TestInviteDigestMigrationRejectsCorruptRows(t *testing.T) {
 		if err := ApplyMigrations(ctx, db); err != nil {
 			t.Fatalf("invite recipient normalization collision must not fail the migration: %v", err)
 		}
-		if got, err := CurrentSchemaVersion(ctx, db); err != nil || got != 21 {
-			t.Fatalf("expected version 21, got %d (err %v)", got, err)
+		if got, err := CurrentSchemaVersion(ctx, db); err != nil || got != 22 {
+			t.Fatalf("expected version 22, got %d (err %v)", got, err)
 		}
 		var emailA, emailB string
 		if err := db.QueryRowContext(ctx, `select email from registry_invites where id = 1`).Scan(&emailA); err != nil {
@@ -1158,20 +1158,20 @@ func TestInviteSchemaTriggersEnforceLifecycle(t *testing.T) {
 	// Born pending only.
 	if _, err := db.ExecContext(ctx, `insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 0, zeroblob(32), 'accepted', ?, ?)`,
+		values (1, 'bob@example.com', 'reader', 1, 0, zeroblob(32), 'accepted', ?, ?)`,
 		now, now); err == nil {
 		t.Fatal("expected born-pending trigger to reject non-pending insert")
 	}
 	// New inserts can never be legacy_unattributed: the flag is migration-only.
 	if _, err := db.ExecContext(ctx, `insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 0, zeroblob(32), 'pending', NULL, 1, ?, ?)`,
+		values (1, 'bob@example.com', 'reader', 1, 0, zeroblob(32), 'pending', NULL, 1, ?, ?)`,
 		now, now); err == nil {
 		t.Fatal("expected born-pending trigger to reject a legacy_unattributed insert")
 	}
 	if _, err := db.ExecContext(ctx, `insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 0, zeroblob(32), 'pending', ?, ?)`,
+		values (1, 'bob@example.com', 'reader', 1, 0, zeroblob(32), 'pending', ?, ?)`,
 		now, now); err != nil {
 		t.Fatalf("pending insert must succeed: %v", err)
 	}
@@ -1184,7 +1184,7 @@ func TestInviteSchemaTriggersEnforceLifecycle(t *testing.T) {
 	} {
 		if _, err := db.ExecContext(ctx, `insert into registry_invites
 			(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-			values (1, 'x@example.com', 'member', 1, 0, ?, 'pending', ?, ?)`,
+			values (1, 'x@example.com', 'reader', 1, 0, ?, 'pending', ?, ?)`,
 			badDigest, now, now); err == nil {
 			t.Fatalf("expected token_digest CHECK to reject %s digest on insert", name)
 		}
@@ -1273,8 +1273,8 @@ func TestInviteDigestMigrationNormalizesLegacyEmailsEveryVersion(t *testing.T) {
 			if err := ApplyMigrations(ctx, db); err != nil {
 				t.Fatalf("apply migrations from v%d: %v", version, err)
 			}
-			if got, err := CurrentSchemaVersion(ctx, db); err != nil || got != 21 {
-				t.Fatalf("expected schema version 21, got %d (err %v)", got, err)
+			if got, err := CurrentSchemaVersion(ctx, db); err != nil || got != 22 {
+				t.Fatalf("expected schema version 22, got %d (err %v)", got, err)
 			}
 
 			// Users normalized to the canonical form.
@@ -1419,7 +1419,7 @@ func TestInviteLegacyAcceptedUnattributedNoFalseAttributionOrRetry(t *testing.T)
 		t.Fatalf("no membership change allowed: expected 3, got %d", len(memberships))
 	}
 	for _, m := range memberships {
-		if (m.UserID == 2 || m.UserID == 3) && (m.Role != "member" || !m.CanPull || !m.CanPush) {
+		if (m.UserID == 2 || m.UserID == 3) && (m.Role != RoleWriter || !m.CanPull || !m.CanPush) {
 			t.Fatalf("user %d's pre-existing membership must be untouched, got %+v", m.UserID, m)
 		}
 	}
@@ -1632,8 +1632,8 @@ func TestInviteLegacyUnattributedRowsImmutable(t *testing.T) {
 	// A live (non-legacy) row is still fully updatable: the immutability
 	// trigger is scoped to legacy_unattributed rows only.
 	seed(`insert into registry_invites (registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 1, zeroblob(32), 'pending', ?, ?)`, expires, now)
-	if _, err := db.ExecContext(ctx, `update registry_invites set can_push = 0 where id = 2`); err != nil {
+		values (1, 'bob@example.com', 'writer', 1, 1, zeroblob(32), 'pending', ?, ?)`, expires, now)
+	if _, err := db.ExecContext(ctx, `update registry_invites set email = 'bob2@example.com' where id = 2`); err != nil {
 		t.Fatalf("benign update on a non-legacy row must still succeed: %v", err)
 	}
 
@@ -1689,7 +1689,10 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
 
-	// v1-constrained parents exactly as migrations 1-3 produced them.
+	// v1-constrained parents exactly as migrations 1-3 produced them. The
+	// registries table carries migration 2's feed-key envelope columns so the
+	// fixture is a genuine pre-fix v4 state (a malformed lookalike would be
+	// rejected by migration 22's shape prerequisite, which is the point).
 	for _, stmt := range []string{
 		`create table users (
 			id integer primary key autoincrement,
@@ -1707,7 +1710,10 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 			encrypted_feed_private_key text not null,
 			default_stamp_batch_id text not null,
 			anonymous_pull integer not null,
-			created_at text not null
+			created_at text not null,
+			feed_key_ciphertext blob,
+			feed_key_nonce blob,
+			feed_key_version integer
 		)`,
 		`create table registry_memberships (
 			id integer primary key autoincrement,
@@ -1873,15 +1879,15 @@ func TestInviteLegacyAttributionPrefixV4RepairedByMigrationV5(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema version: %v", err)
 	}
-	if version != 21 {
-		t.Fatalf("expected schema version 21 after repair, got %d", version)
+	if version != 22 {
+		t.Fatalf("expected schema version 22 after repair, got %d", version)
 	}
 	var migCount int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 18 {
-		t.Fatalf("expected exactly 18 recorded migrations (fixture's v4 + forward 5 + forward 6 + forward 7 + forward 8 + forward 9 + forward 10 + forward 11 + forward 12 + forward 13 + forward 14 + forward 15 + forward 16 + forward 17 + forward 18 + forward 19 + forward 20 + forward 21), got %d", migCount)
+	if migCount != 19 {
+		t.Fatalf("expected exactly 19 recorded migrations (fixture's v4 + forward 5 through 22), got %d", migCount)
 	}
 	assertLegacyAttributionImmutableTrigger(t, db)
 
@@ -1964,17 +1970,17 @@ func TestInviteLegacyAttributionPrefixV4RepairedByMigrationV5(t *testing.T) {
 	// accepter with legacy_unattributed=0.
 	if _, err := db.ExecContext(ctx, `insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-		values (1, 'x@example.com', 'member', 1, 0, ?, 'accepted', ?, ?)`,
+		values (1, 'x@example.com', 'reader', 1, 0, ?, 'accepted', ?, ?)`,
 		DigestInviteToken(tokenTextC), now, now); err == nil {
 		t.Fatal("expected born-pending trigger to reject a non-pending insert after repair")
 	}
 	if _, err := db.ExecContext(ctx, `insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
-		values (1, 'x@example.com', 'member', 1, 0, ?, 'pending', ?, ?)`,
+		values (1, 'x@example.com', 'reader', 1, 0, ?, 'pending', ?, ?)`,
 		DigestInviteToken(tokenTextC), now, now); err != nil {
 		t.Fatalf("pending insert must succeed: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `update registry_invites set can_push = 1 where id = 3`); err != nil {
+	if _, err := db.ExecContext(ctx, `update registry_invites set email = 'x2@example.com' where id = 3`); err != nil {
 		t.Fatalf("benign update on a non-legacy row must still succeed: %v", err)
 	}
 	created, token, err := store.CreateInvite(ctx, Invite{
@@ -2001,8 +2007,8 @@ func TestInviteLegacyAttributionPrefixV4RepairedByMigrationV5(t *testing.T) {
 	if err := ApplyMigrations(ctx, db); err != nil {
 		t.Fatalf("re-apply migrations after repair: %v", err)
 	}
-	if version, err := CurrentSchemaVersion(ctx, db); err != nil || version != 21 {
-		t.Fatalf("version must stay 21 on re-apply, got %d (err %v)", version, err)
+	if version, err := CurrentSchemaVersion(ctx, db); err != nil || version != 22 {
+		t.Fatalf("version must stay 22 on re-apply, got %d (err %v)", version, err)
 	}
 	assertLegacyAttributionImmutableTrigger(t, db)
 }
@@ -2037,15 +2043,15 @@ func TestInviteMigrationV5FromCleanV4Schema(t *testing.T) {
 		t.Fatalf("apply migrations from clean v4: %v", err)
 	}
 	version, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || version != 21 {
-		t.Fatalf("expected schema version 21 from clean v4, got %d (err %v)", version, err)
+	if err != nil || version != 22 {
+		t.Fatalf("expected schema version 22 from clean v4, got %d (err %v)", version, err)
 	}
 	var migCount int
 	if err := db.QueryRowContext(ctx, `select count(*) from schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatal(err)
 	}
-	if migCount != 21 {
-		t.Fatalf("expected 21 migration rows, got %d", migCount)
+	if migCount != 22 {
+		t.Fatalf("expected 22 migration rows, got %d", migCount)
 	}
 	assertLegacyAttributionImmutableTrigger(t, db)
 	// Still protected after the reinstall, row unchanged.

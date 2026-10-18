@@ -92,7 +92,7 @@ func tableReferencesRegistry(t *testing.T, db *sql.DB, table string) bool {
 func seedFeedSignerRegistry(t *testing.T, store *Store) (Registry, string) {
 	t.Helper()
 	owner := seedProvisioningOwner(t, store)
-	reg, err := store.CreateProvisionedRegistry(context.Background(), Registry{
+	reg, err := seedProvisionedRegistryForSchema(t, store, Registry{
 		Slug: "signertest", Host: "signer.registry.test", ENSName: "signer.eth",
 		OwnerUserID: owner.ID, FeedOwnerAddress: testFeedOwner, DefaultStampBatchID: "batch-signer",
 		AnonymousPull: true,
@@ -101,11 +101,86 @@ func seedFeedSignerRegistry(t *testing.T, store *Store) (Registry, string) {
 	if err != nil {
 		t.Fatalf("seed provisioned registry: %v", err)
 	}
-	if err := store.MarkRegistryReady(context.Background(), reg.ID); err != nil {
-		t.Fatalf("mark registry ready: %v", err)
-	}
 	topic := spec.RepoStateFeedRef(spec.NormalizeOwner(reg.FeedOwnerAddress), "myrepo")
 	return reg, topic
+}
+
+// seedProvisionedRegistryForSchema mirrors Store.CreateProvisionedRegistry's
+// atomic bootstrap write (registry + encrypted feed key + owner membership +
+// two pending publication jobs) and then transitions the row to 'ready', but
+// selects the BOOTSTRAP provisioning_state literal accepted by the registries
+// guard at the CURRENTLY applied schema version: the canonical 'publishing' at
+// v22+, the legacy 'provisioning' before it (the v6-v21 guard rejects
+// 'publishing', the v22 guard rejects 'provisioning'). Migration-history tests
+// seed a bootstrap registry on a HISTORICAL schema; production code always runs
+// the latest schema and writes only 'publishing' through CreateProvisionedRegistry.
+// The final 'ready' state is valid under both vocabularies, so this helper binds
+// the end state without depending on the schema-specific transition guard.
+func seedProvisionedRegistryForSchema(t *testing.T, store *Store, registry Registry, keyCipher *FeedKeyCipher, feedKey []byte, authPayload, stampPayload []byte) (Registry, error) {
+	t.Helper()
+	ctx := context.Background()
+	bootstrapState := "provisioning"
+	if v, err := CurrentSchemaVersion(ctx, store.DB); err != nil {
+		return Registry{}, err
+	} else if v >= 22 {
+		bootstrapState = ProvisioningStateProvisioning
+	}
+	registry.ProvisioningState = bootstrapState
+
+	var created Registry
+	err := store.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		now := time.Now().UTC()
+		nowText := now.Format(time.RFC3339)
+		nowMillis := timeToNanos(now)
+		result, err := c.ExecContext(ctx, `insert into registries
+			(slug, host, ens_name, owner_user_id, feed_owner_address, encrypted_feed_private_key, default_stamp_batch_id, anonymous_pull, provisioning_state, created_at)
+			values (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+			registry.Slug, registry.Host, registry.ENSName, registry.OwnerUserID, registry.FeedOwnerAddress,
+			registry.DefaultStampBatchID, boolToInt(registry.AnonymousPull), registry.ProvisioningState, nowText)
+		if err != nil {
+			return err
+		}
+		id, _ := result.LastInsertId()
+		enc, err := keyCipher.Encrypt(id, registry.FeedOwnerAddress, feedKey)
+		if err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `update registries set feed_key_ciphertext = ?, feed_key_nonce = ?, feed_key_version = ? where id = ?`,
+			enc.Ciphertext, enc.Nonce, enc.KeyVersion, id); err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?, ?, ?, ?, ?, ?)`,
+			id, registry.OwnerUserID, RoleAdmin, 1, 1, nowText); err != nil {
+			return err
+		}
+		for _, j := range []struct {
+			kind    string
+			payload []byte
+		}{
+			{PublicationKindAuth, authPayload},
+			{PublicationKindStamp, stampPayload},
+		} {
+			if _, err := c.ExecContext(ctx, `insert into registry_publication_jobs
+				(registry_id, kind, state, payload_json, attempts, next_attempt_at, created_at)
+				values (?, ?, ?, ?, 0, ?, ?)`,
+				id, j.kind, PublicationStatePending, string(j.payload), nowMillis, nowMillis); err != nil {
+				return err
+			}
+		}
+		if _, err := c.ExecContext(ctx, `update registries set provisioning_state = 'ready' where id = ?`, id); err != nil {
+			return err
+		}
+		created = registry
+		created.ID = id
+		created.ProvisioningState = "ready"
+		created.FeedKey = enc
+		created.FeedKeySet = true
+		return nil
+	})
+	if err != nil {
+		return Registry{}, err
+	}
+	return created, nil
 }
 
 // registerPublicationFence self-registers a trivial self-mapped
@@ -130,8 +205,8 @@ func TestMigration10ConstrainHardenedSchemaOnFresh(t *testing.T) {
 		t.Fatalf("apply migrations: %v", err)
 	}
 	v, err := CurrentSchemaVersion(ctx, db)
-	if err != nil || v != 21 {
-		t.Fatalf("expected schema version 21, got %d (err %v)", v, err)
+	if err != nil || v != 22 {
+		t.Fatalf("expected schema version 22, got %d (err %v)", v, err)
 	}
 	cols := tableColumnsOf(t, db, "feed_signer_operations")
 	for _, want := range []string{"operation_id", "registry_id", "topic", "request_hash", "state", "result_json", "claim_token", "lease_until", "attempts", "created_at", "updated_at"} {
