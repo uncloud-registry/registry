@@ -1,0 +1,92 @@
+export type Route =
+  | { readonly kind: "login" }
+  | { readonly kind: "register" }
+  | { readonly kind: "registries" }
+  | { readonly kind: "registries-new" }
+  | { readonly kind: "registry-repositories"; readonly registryId: number }
+  | { readonly kind: "registry-members"; readonly registryId: number }
+  | { readonly kind: "registry-storage"; readonly registryId: number }
+  | { readonly kind: "registry-settings"; readonly registryId: number }
+  | { readonly kind: "accept" }
+  | { readonly kind: "not-found" };
+
+export type RouteKind = Route["kind"];
+
+const NOT_FOUND: Route = { kind: "not-found" };
+
+const REGISTRY_SECTION_KINDS: Record<string, RouteKind> = {
+  repositories: "registry-repositories",
+  members: "registry-members",
+  storage: "registry-storage",
+  settings: "registry-settings",
+};
+
+const REGISTRY_SECTION_PATTERN = /^\/registries\/([^/]*)\/([^/]*)$/;
+
+/**
+ * Service surfaces that coexist on the origin but are never dashboard routes.
+ * Kept explicit so the exclusion is documented rather than incidental.
+ */
+export const SERVICE_PREFIXES = [
+  "/api",
+  "/token",
+  "/internal",
+  "/livez",
+  "/readyz",
+  "/metrics",
+] as const;
+
+function stripQueryAndFragment(input: string): string {
+  const query = input.indexOf("?");
+  const hash = input.indexOf("#");
+  let end = input.length;
+  if (query !== -1) end = Math.min(end, query);
+  if (hash !== -1) end = Math.min(end, hash);
+  return input.slice(0, end);
+}
+
+function canonicalPositiveId(raw: string): number | null {
+  if (!/^[1-9][0-9]*$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function isServicePrefix(path: string): boolean {
+  return SERVICE_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
+}
+
+/**
+ * Classifies exactly the approved dashboard routes. It never retains route
+ * query strings, so the /accept token cannot leak through the returned value.
+ */
+export function parseRoute(input: string): Route {
+  const path = stripQueryAndFragment(input);
+  if (!path.startsWith("/")) return NOT_FOUND;
+  if (isServicePrefix(path)) return NOT_FOUND;
+
+  switch (path) {
+    case "/login":
+      return { kind: "login" };
+    case "/register":
+      return { kind: "register" };
+    case "/registries":
+      return { kind: "registries" };
+    case "/registries/new":
+      return { kind: "registries-new" };
+    case "/accept":
+      return { kind: "accept" };
+    default:
+      break;
+  }
+
+  const match = REGISTRY_SECTION_PATTERN.exec(path);
+  if (!match) return NOT_FOUND;
+  const [, rawId, section] = match;
+  const kind = REGISTRY_SECTION_KINDS[section];
+  if (!kind) return NOT_FOUND;
+  const registryId = canonicalPositiveId(rawId);
+  if (registryId === null) return NOT_FOUND;
+  return { kind, registryId } as Route;
+}

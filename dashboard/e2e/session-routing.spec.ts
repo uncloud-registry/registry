@@ -1,0 +1,91 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "@playwright/test";
+
+const origin = "http://127.0.0.1:4318";
+const sessionFixture = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL("../../api/fixtures/session-authenticated.json", import.meta.url)),
+    "utf8",
+  ),
+) as { authenticatedSession: unknown };
+
+function sameOriginOnly(requests: string[]): string[] {
+  return requests.filter((url) => {
+    if (url.startsWith("data:") || url.startsWith("blob:")) return false;
+    return new URL(url).origin !== origin;
+  });
+}
+
+test("bootstraps a mocked session and classifies only approved routes", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+
+  page.on("request", (request) => requests.push(request.url()));
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await page.route("**/api/v1/session", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(sessionFixture.authenticatedSession),
+    }),
+  );
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
+  await expect(page.getByTestId("route-not-found")).toBeVisible();
+
+  const navigate = async (path: string) => {
+    await page.evaluate((next) => {
+      window.history.pushState({}, "", next);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, path);
+  };
+
+  await navigate("/login");
+  await expect(page.getByTestId("route-login")).toBeVisible();
+
+  await navigate("/registries/7/members");
+  await expect(page.getByTestId("route-registry-members")).toContainText("7");
+
+  await navigate("/accept?token=top-secret-invite");
+  await expect(page.getByTestId("route-accept")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("top-secret-invite");
+
+  await navigate("/api/v1/session");
+  await expect(page.getByTestId("route-not-found")).toBeVisible();
+
+  await navigate("/registries/0/settings");
+  await expect(page.getByTestId("route-not-found")).toBeVisible();
+
+  expect(sameOriginOnly(requests)).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("renders anonymous state when the mocked session returns 401", async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await page.route("**/api/v1/session", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: { code: "unauthenticated", message: "no session", retryable: false },
+      }),
+    }),
+  );
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-anonymous")).toBeVisible();
+  await expect(page.getByTestId("route-not-found")).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});

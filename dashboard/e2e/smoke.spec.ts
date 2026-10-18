@@ -15,6 +15,17 @@ test("static export boots with no console errors and no live network requests", 
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("request", (request) => requests.push(request.url()));
 
+  await page.route("**/api/v1/session", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        user: { id: 1, email: "smoke@example.com", createdAt: "2026-10-01T00:00:00Z" },
+        csrfToken: "smoke-csrf-token",
+      }),
+    }),
+  );
+
   await page.goto("/");
   await expect(page.getByTestId("smoke-heading")).toBeVisible();
   await expect(page.getByTestId("smoke-status")).toContainText(
