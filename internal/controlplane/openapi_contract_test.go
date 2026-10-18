@@ -70,23 +70,97 @@ var oapiExpectedOperations = []oapiOperation{
 	{"POST", "/api/v1/invites/accept", "acceptInvite", "InviteAcceptRequest", "200", "InviteAcceptResult"},
 }
 
-// oapiExpectedResponses pins each reusable error response to its HTTP status and
-// its fixed error code.
+// oapiExpectedResponses pins each reusable error response to its HTTP status, its
+// fixed error code, its canonical retryable value, and the dedicated closed
+// response schema that normatively constrains both.
 var oapiExpectedResponses = []struct {
-	Name   string
-	Status string
-	Code   string
+	Name      string
+	Status    string
+	Code      string
+	Schema    string
+	Retryable bool
 }{
-	{"BadRequest", "400", "validation_failed"},
-	{"Unauthenticated", "401", "unauthenticated"},
-	{"PaymentRequired", "402", "insufficient_funds"},
-	{"Forbidden", "403", "csrf_invalid"},
-	{"NotFound", "404", "not_found"},
-	{"Conflict", "409", "conflict"},
-	{"QuoteExpired", "410", "quote_expired"},
-	{"Locked", "423", "operation_in_progress"},
-	{"BadGateway", "502", "transaction_failed"},
-	{"ServiceUnavailable", "503", "chain_unavailable"},
+	{"BadRequest", "400", "validation_failed", "BadRequestError", false},
+	{"Unauthenticated", "401", "unauthenticated", "UnauthenticatedError", false},
+	{"PaymentRequired", "402", "insufficient_funds", "PaymentRequiredError", true},
+	{"Forbidden", "403", "csrf_invalid", "ForbiddenError", false},
+	{"NotFound", "404", "not_found", "NotFoundError", false},
+	{"Conflict", "409", "conflict", "ConflictError", false},
+	{"QuoteExpired", "410", "quote_expired", "QuoteExpiredError", true},
+	{"Locked", "423", "operation_in_progress", "LockedError", true},
+	{"BadGateway", "502", "transaction_failed", "BadGatewayError", true},
+	{"ServiceUnavailable", "503", "chain_unavailable", "ServiceUnavailableError", true},
+}
+
+// oapiExpectedRequired pins the EXACT required-property set of every named
+// component object schema (any schema that declares properties). Adding or
+// removing a required member fails the test.
+var oapiExpectedRequired = map[string][]string{
+	"User":                       {"id", "email", "createdAt"},
+	"Session":                    {"user", "csrfToken"},
+	"Chain":                      {"chainId", "chainName", "rpcUrl", "bzzContractAddress", "postageContractAddress", "blockTimeSeconds"},
+	"Capabilities":               {"canPull", "canPush", "canCreateRepo", "canManageMembers", "canTopUp"},
+	"Member":                     {"id", "userId", "email", "role", "isOwner", "capabilities", "policyState", "createdAt"},
+	"MemberList":                 {"registryId", "members"},
+	"MemberRoleUpdateRequest":    {"role"},
+	"InviteCreateRequest":        {"email", "role"},
+	"InviteAcceptRequest":        {"token"},
+	"InviteAcceptResult":         {"registryId", "memberId", "role", "accepted"},
+	"RegistrySummary":            {"id", "slug", "host", "ensName", "feedOwnerAddress", "fundingAddress", "anonymousPull", "lifecycleState", "defaultBatchId", "createdAt"},
+	"RegistryQuote":              {"registryId", "sizeBytes", "durationDays", "redundancy", "depth", "bucketDepth", "blocks", "pricePerChunk", "bzzPerChunk", "totalBzz", "nativeGasCost", "validForSeconds", "expiresAt"},
+	"RegistryDetail":             {"registry", "quote", "lifecycle", "operation"},
+	"RegistryList":               {"registries"},
+	"RegistryCreateRequest":      {"slug", "host", "ensName"},
+	"RegistrySettingsUpdate":     {"anonymousPull"},
+	"Operation":                  {"id", "registryId", "kind", "state", "createdAt", "updatedAt"},
+	"RegistryLifecycle":          {"registryId", "state", "operationState", "retryable", "updatedAt"},
+	"RegistryRetryResult":        {"registryId", "accepted", "state", "operation"},
+	"Stamp":                      {"batchId", "label", "management", "depth", "bucketDepth", "utilizationBps", "capacityBytes", "remainingBalance", "lastPrice", "estimatedExpiryAt", "expiresInSeconds", "status"},
+	"StampList":                  {"registryId", "stamps"},
+	"TopUpQuote":                 {"batchId", "days", "topUpAmount", "nativeGasCost", "lastPrice", "validForSeconds", "expiresAt"},
+	"TopUpStartRequest":          {"days"},
+	"Repository":                 {"name", "mode", "batchId", "tagCount", "lastPushAt", "createdAt"},
+	"RepositoryList":             {"registryId", "repositories"},
+	"Error":                      {"code", "message", "retryable"},
+	"ErrorEnvelope":              {"error"},
+	"InviteSent":                 {"id", "registryId", "email", "role", "delivery", "invitedBy", "expiresAt", "createdAt"},
+	"InviteFailed":               {"id", "registryId", "email", "role", "delivery", "invitedBy", "expiresAt", "createdAt"},
+	"InviteManual":               {"id", "registryId", "email", "role", "delivery", "manual_url", "invitedBy", "expiresAt", "createdAt"},
+	"RepositoryCreateManagement": {"name", "mode"},
+	"RepositoryCreateDedicated":  {"name", "mode", "sizeBytes", "durationDays", "redundancy"},
+	"BadRequestError":            {"error"},
+	"UnauthenticatedError":       {"error"},
+	"PaymentRequiredError":       {"error"},
+	"ForbiddenError":             {"error"},
+	"NotFoundError":              {"error"},
+	"ConflictError":              {"error"},
+	"QuoteExpiredError":          {"error"},
+	"LockedError":                {"error"},
+	"BadGatewayError":            {"error"},
+	"ServiceUnavailableError":    {"error"},
+}
+
+// oapiExpectedErrorStatuses pins the EXACT set of 4xx/5xx statuses declared by
+// every operation, so deleting or adding an error response fails the test.
+var oapiExpectedErrorStatuses = map[string][]string{
+	"getSession":             {"401"},
+	"getChain":               {"401", "503"},
+	"listRegistries":         {"401"},
+	"createRegistry":         {"400", "401", "403", "409", "503"},
+	"getRegistry":            {"401", "404"},
+	"updateRegistrySettings": {"400", "401", "403", "404"},
+	"getRegistryQuote":       {"401", "404", "503"},
+	"retryRegistry":          {"400", "401", "403", "404", "409", "503"},
+	"listStamps":             {"401", "404"},
+	"getTopUpQuote":          {"400", "401", "404", "503"},
+	"startTopUp":             {"400", "401", "402", "403", "404", "409", "410", "423"},
+	"listRepositories":       {"401", "404"},
+	"createRepository":       {"400", "401", "403", "404", "409"},
+	"listMembers":            {"401", "404"},
+	"updateMemberRole":       {"400", "401", "403", "404", "409"},
+	"createInvite":           {"400", "401", "403", "404", "409", "502"},
+	"resendInvite":           {"400", "401", "403", "404", "409", "502"},
+	"acceptInvite":           {"400", "401", "403", "404", "409"},
 }
 
 // oapiExpectedEnums pins the exact enum sets.
@@ -177,16 +251,16 @@ var oapiFixtureManifest = []oapiFixtureEntry{
 	{"members-invites.json", "inviteAcceptRequest", "InviteAcceptRequest"},
 	{"members-invites.json", "inviteAcceptResult", "InviteAcceptResult"},
 
-	{"errors.json", "validationFailed", "ErrorEnvelope"},
-	{"errors.json", "unauthenticated", "ErrorEnvelope"},
-	{"errors.json", "csrfInvalid", "ErrorEnvelope"},
-	{"errors.json", "notFound", "ErrorEnvelope"},
-	{"errors.json", "conflict", "ErrorEnvelope"},
-	{"errors.json", "chainUnavailable", "ErrorEnvelope"},
-	{"errors.json", "quoteExpired", "ErrorEnvelope"},
-	{"errors.json", "operationInProgress", "ErrorEnvelope"},
-	{"errors.json", "insufficientFunds", "ErrorEnvelope"},
-	{"errors.json", "transactionFailed", "ErrorEnvelope"},
+	{"errors.json", "validationFailed", "BadRequestError"},
+	{"errors.json", "unauthenticated", "UnauthenticatedError"},
+	{"errors.json", "csrfInvalid", "ForbiddenError"},
+	{"errors.json", "notFound", "NotFoundError"},
+	{"errors.json", "conflict", "ConflictError"},
+	{"errors.json", "chainUnavailable", "ServiceUnavailableError"},
+	{"errors.json", "quoteExpired", "QuoteExpiredError"},
+	{"errors.json", "operationInProgress", "LockedError"},
+	{"errors.json", "insufficientFunds", "PaymentRequiredError"},
+	{"errors.json", "transactionFailed", "BadGatewayError"},
 }
 
 func TestOpenAPIV1Contract(t *testing.T) {
@@ -254,6 +328,38 @@ func TestOpenAPIV1Contract(t *testing.T) {
 		for key := range routes {
 			if _, ok := want[key]; !ok {
 				t.Errorf("contract declares unexpected operation %s", key)
+			}
+		}
+	})
+
+	t.Run("exact error status set per operation", func(t *testing.T) {
+		ops := oapiOperationsByID(doc)
+		for _, spec := range oapiExpectedOperations {
+			op, ok := ops[spec.ID]
+			if !ok {
+				t.Errorf("operation %s not found", spec.ID)
+				continue
+			}
+			var got []string
+			responses, _ := op["responses"].(map[string]any)
+			for status := range responses {
+				if status[0] == '4' || status[0] == '5' {
+					got = append(got, status)
+				}
+			}
+			sort.Strings(got)
+			want, pinned := oapiExpectedErrorStatuses[spec.ID]
+			if !pinned {
+				t.Errorf("operation %s has no pinned error status set", spec.ID)
+				continue
+			}
+			if !oapiSameSet(got, want) {
+				t.Errorf("%s error statuses = %v, want exactly %v", spec.ID, got, want)
+			}
+		}
+		for id := range oapiExpectedErrorStatuses {
+			if _, ok := ops[id]; !ok {
+				t.Errorf("oapiExpectedErrorStatuses lists unknown operation %s", id)
 			}
 		}
 	})
@@ -439,6 +545,7 @@ func TestOpenAPIV1Contract(t *testing.T) {
 
 	t.Run("closed and required object schemas", func(t *testing.T) {
 		schemas := oapiComponentMap(t, doc, "schemas")
+		seen := map[string]bool{}
 		names := make([]string, 0, len(schemas))
 		for name := range schemas {
 			names = append(names, name)
@@ -446,18 +553,25 @@ func TestOpenAPIV1Contract(t *testing.T) {
 		sort.Strings(names)
 		for _, name := range names {
 			schema, _ := schemas[name].(map[string]any)
-			if schema == nil {
-				continue
-			}
 			if _, hasProps := schema["properties"].(map[string]any); !hasProps {
 				continue
 			}
+			seen[name] = true
 			if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
 				t.Errorf("%s: object schema must set additionalProperties:false", name)
 			}
-			req, ok := schema["required"].([]any)
-			if !ok || len(req) == 0 {
-				t.Errorf("%s: object schema must declare a non-empty required list", name)
+			want, pinned := oapiExpectedRequired[name]
+			if !pinned {
+				t.Errorf("%s: object schema is not pinned in oapiExpectedRequired", name)
+				continue
+			}
+			if got := oapiStringSet(schema["required"]); !oapiSameSet(got, want) {
+				t.Errorf("%s required = %v, want exactly %v", name, got, want)
+			}
+		}
+		for name := range oapiExpectedRequired {
+			if !seen[name] {
+				t.Errorf("oapiExpectedRequired lists %s but it declares no object properties", name)
 			}
 		}
 	})
@@ -491,6 +605,7 @@ func TestOpenAPIV1Contract(t *testing.T) {
 	})
 
 	t.Run("per-status error code mapping", func(t *testing.T) {
+		schemas := oapiComponentMap(t, doc, "schemas")
 		responses := oapiComponentMap(t, doc, "responses")
 		for _, want := range oapiExpectedResponses {
 			resp, ok := responses[want.Name].(map[string]any)
@@ -498,12 +613,32 @@ func TestOpenAPIV1Contract(t *testing.T) {
 				t.Errorf("missing reusable response %s", want.Name)
 				continue
 			}
+			if got := oapiMediaSchemaRef(t, want.Name, resp); got != "#/components/schemas/"+want.Schema {
+				t.Errorf("%s (%s) schema = %q, want dedicated %q", want.Name, want.Status, got, want.Schema)
+			}
 			env, _ := resp["content"].(map[string]any)
 			media, _ := env["application/json"].(map[string]any)
 			example, _ := media["example"].(map[string]any)
 			errObj, _ := example["error"].(map[string]any)
 			if code, _ := errObj["code"].(string); code != want.Code {
 				t.Errorf("%s (%s) example error code = %q, want %q", want.Name, want.Status, code, want.Code)
+			}
+			if retry, _ := errObj["retryable"].(bool); retry != want.Retryable {
+				t.Errorf("%s (%s) example retryable = %v, want %v", want.Name, want.Status, errObj["retryable"], want.Retryable)
+			}
+			schema, _ := schemas[want.Schema].(map[string]any)
+			if schema == nil {
+				t.Errorf("missing dedicated error schema %s", want.Schema)
+				continue
+			}
+			props, _ := schema["properties"].(map[string]any)
+			errProp, _ := props["error"].(map[string]any)
+			errProps, _ := errProp["properties"].(map[string]any)
+			if codeProp, _ := errProps["code"].(map[string]any); codeProp == nil || codeProp["const"] != want.Code {
+				t.Errorf("%s (%s) dedicated schema code const = %v, want %q", want.Name, want.Status, codeProp["const"], want.Code)
+			}
+			if retryProp, _ := errProps["retryable"].(map[string]any); retryProp == nil || retryProp["const"] != want.Retryable {
+				t.Errorf("%s (%s) dedicated schema retryable const = %v, want %v", want.Name, want.Status, retryProp["const"], want.Retryable)
 			}
 		}
 	})

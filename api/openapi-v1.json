@@ -922,12 +922,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/BadRequestError"
             },
             "example": {
               "error": {
                 "code": "validation_failed",
-                "message": "request validation failed",
+                "message": "duration must be a positive number of days",
                 "retryable": false
               }
             }
@@ -939,12 +939,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/UnauthenticatedError"
             },
             "example": {
               "error": {
                 "code": "unauthenticated",
-                "message": "authentication required",
+                "message": "a valid session is required",
                 "retryable": false
               }
             }
@@ -956,13 +956,13 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/PaymentRequiredError"
             },
             "example": {
               "error": {
                 "code": "insufficient_funds",
-                "message": "insufficient funds",
-                "retryable": false
+                "message": "the funding address does not cover the quoted amount",
+                "retryable": true
               }
             }
           }
@@ -973,12 +973,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/ForbiddenError"
             },
             "example": {
               "error": {
                 "code": "csrf_invalid",
-                "message": "csrf token missing or invalid",
+                "message": "missing or invalid CSRF token",
                 "retryable": false
               }
             }
@@ -990,12 +990,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/NotFoundError"
             },
             "example": {
               "error": {
                 "code": "not_found",
-                "message": "resource not found",
+                "message": "registry not found",
                 "retryable": false
               }
             }
@@ -1007,12 +1007,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/ConflictError"
             },
             "example": {
               "error": {
                 "code": "conflict",
-                "message": "conflicting or concurrent change",
+                "message": "repository already exists",
                 "retryable": false
               }
             }
@@ -1024,13 +1024,13 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/QuoteExpiredError"
             },
             "example": {
               "error": {
                 "code": "quote_expired",
-                "message": "quote expired",
-                "retryable": false
+                "message": "the quote has expired; recompute and retry",
+                "retryable": true
               }
             }
           }
@@ -1041,12 +1041,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/LockedError"
             },
             "example": {
               "error": {
                 "code": "operation_in_progress",
-                "message": "operation already in progress",
+                "message": "another operation is already in progress",
                 "retryable": true
               }
             }
@@ -1058,12 +1058,12 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/BadGatewayError"
             },
             "example": {
               "error": {
                 "code": "transaction_failed",
-                "message": "transaction failed",
+                "message": "the chain transaction reverted",
                 "retryable": true
               }
             }
@@ -1075,7 +1075,7 @@
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/ErrorEnvelope"
+              "$ref": "#/components/schemas/ServiceUnavailableError"
             },
             "example": {
               "error": {
@@ -2268,6 +2268,326 @@
         ],
         "additionalProperties": false,
         "description": "Create a dedicated (sized) repository. Sizing, duration, and redundancy are required."
+      },
+      "BadRequestError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "validation_failed"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": false
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 400 validation_failed error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "UnauthenticatedError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "unauthenticated"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": false
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 401 unauthenticated error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "PaymentRequiredError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "insufficient_funds"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": true
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 402 insufficient_funds error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "ForbiddenError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "csrf_invalid"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": false
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 403 csrf_invalid error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "NotFoundError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "not_found"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": false
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 404 not_found error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "ConflictError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "conflict"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": false
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 409 conflict error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "QuoteExpiredError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "quote_expired"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": true
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 410 quote_expired error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "LockedError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "operation_in_progress"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": true
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 423 operation_in_progress error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "BadGatewayError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "transaction_failed"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": true
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 502 transaction_failed error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
+      },
+      "ServiceUnavailableError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "const": "chain_unavailable"
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "retryable": {
+                "const": true
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Reusable 503 chain_unavailable error body. Normatively pins code and retryable; status-specific responses must use this schema, not the general ErrorEnvelope."
       }
     }
   }
