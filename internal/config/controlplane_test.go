@@ -678,6 +678,56 @@ func TestChainConfigStagedCompatibility(t *testing.T) {
 	}
 }
 
+func TestChainConfigLoneZeroKnobRejected(t *testing.T) {
+	// A lone explicitly set zero-valued knob is a present partial block and
+	// must fail, never be mistaken for an absent block because its parsed value
+	// equals the zero value.
+	cases := []struct{ name, key, value string }{
+		{"chain id zero", envChainID, "0"},
+		{"block time zero", envChainBlockTime, "0"},
+		{"gas margin zero", envChainGasMarginBPS, "0"},
+		{"quote ttl zero", envChainQuoteTTL, "0s"},
+		{"receipt timeout zero", envChainReceiptTimeout, "0s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := prodEnv(map[string]string{tc.key: tc.value})
+			for k := range chainEnvDefaults() {
+				if k != tc.key {
+					delete(m, k)
+				}
+			}
+			if _, err := loadValidated(t, m); err == nil {
+				t.Fatalf("lone %s=%q must be rejected as a partial chain block", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestChainConfigBlankVersusUnset(t *testing.T) {
+	// Explicitly blank knobs are absent, not a partial block.
+	blank := prodEnv(nil)
+	for k := range chainEnvDefaults() {
+		delete(blank, k)
+	}
+	if _, err := loadValidated(t, blank); err != nil {
+		t.Fatalf("blank chain knobs must be treated as absent: %v", err)
+	}
+
+	// Truly unset knobs are also absent.
+	setEnv(t, prodEnv(nil))
+	for _, k := range chainEnvNames {
+		_ = os.Unsetenv(k)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with unset chain knobs: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unset chain knobs must be treated as absent: %v", err)
+	}
+}
+
 func TestChainConfigAcceptsChecksummedAddress(t *testing.T) {
 	// An EIP-55 checksummed address is canonical and accepted unchanged.
 	checksummed := common.HexToAddress("0x543ddb01ba47acb11de34891cd86b675f04840db").Hex()

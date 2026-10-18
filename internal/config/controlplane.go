@@ -136,6 +136,13 @@ type ControlPlaneConfig struct {
 	ChainGasMarginBPS uint32
 	// ChainReceiptTimeout bounds how long the read client waits for a receipt.
 	ChainReceiptTimeout time.Duration
+
+	// chainBlockPresent records whether any CONTROLPLANE_CHAIN_* variable was
+	// set (non-blank) during Load, independently of its parsed value. A lone
+	// explicitly set zero-valued knob (for example CONTROLPLANE_CHAIN_ID=0) is
+	// a present partial block and must fail closed even though its parsed value
+	// equals the zero value.
+	chainBlockPresent bool
 }
 
 const (
@@ -188,6 +195,14 @@ const (
 	envChainGasMarginBPS   = "CONTROLPLANE_CHAIN_GAS_MARGIN_BPS"
 	envChainReceiptTimeout = "CONTROLPLANE_CHAIN_RECEIPT_TIMEOUT"
 )
+
+// chainEnvNames lists every postage-chain knob so raw environment presence can
+// be recorded independently of the parsed (possibly zero) values.
+var chainEnvNames = []string{
+	envChainID, envChainName, envChainRPCURL, envChainBZZToken, envChainPostage,
+	envChainExplorerURL, envChainNativeSymbol, envChainBlockTime, envChainQuoteTTL,
+	envChainGasMarginBPS, envChainReceiptTimeout,
+}
 
 func rawEnv(name string) string { return os.Getenv(name) }
 
@@ -278,6 +293,16 @@ func splitCSV(raw string) []string {
 // numerics, durations, and addresses are rejected here (before any RPC call);
 // missing values are left zero for Validate to reject where required.
 func loadChainConfig(cfg *ControlPlaneConfig) error {
+	// Record raw presence before parsing: a knob set to a zero value ("0",
+	// "0s") is still a present partial block and must not collapse into the
+	// absent case.
+	for _, name := range chainEnvNames {
+		if trimmedEnv(name) != "" {
+			cfg.chainBlockPresent = true
+			break
+		}
+	}
+
 	cfg.ChainName = trimmedEnv(envChainName)
 	cfg.ChainRPCURL = trimmedEnv(envChainRPCURL)
 	cfg.ChainExplorerURL = trimmedEnv(envChainExplorerURL)
@@ -977,10 +1002,14 @@ func (c *ControlPlaneConfig) validateChain() error {
 	return nil
 }
 
-// chainConfigured reports whether any chain knob was set. It distinguishes an
-// entirely absent block (allowed in both modes while the client is unwired)
-// from a partial one (always rejected).
+// chainConfigured reports whether the chain block is present. Raw environment
+// presence (recorded by Load) marks an explicitly set block present even when
+// every parsed value is zero; any nonzero parsed chain field also counts, so a
+// manually constructed ControlPlaneConfig remains compatible.
 func (c *ControlPlaneConfig) chainConfigured() bool {
+	if c.chainBlockPresent {
+		return true
+	}
 	return c.ChainID != 0 || c.ChainName != "" || c.ChainRPCURL != "" ||
 		c.ChainBZZToken != (common.Address{}) || c.ChainPostageContract != (common.Address{}) ||
 		c.ChainExplorerURL != "" || c.ChainNativeSymbol != "" ||

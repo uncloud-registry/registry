@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sort"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,48 +231,42 @@ func clientForURL(t *testing.T, raw string) *Client {
 // Raw-request assertions
 // ---------------------------------------------------------------------------
 
-func objectField(t testing.TB, raw json.RawMessage, key string) json.RawMessage {
+// decodeRaw decodes JSON preserving numbers (as json.Number) so request ids
+// compare exactly without float coercion.
+func decodeRaw(t testing.TB, b []byte) any {
 	t.Helper()
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatalf("decode object: %v", err)
-	}
-	v, ok := m[key]
-	if !ok {
-		t.Fatalf("object missing key %q: %s", key, raw)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("decode raw json %q: %v", b, err)
 	}
 	return v
 }
 
-func assertObjectKeys(t testing.TB, raw json.RawMessage, want ...string) {
+// assertRawRequests compares each observed outer JSON-RPC request against an
+// independently authored expected document, in order and in full (every key and
+// every nested value, including the presence or absence of "params").
+func assertRawRequests(t testing.TB, got [][]byte, want ...string) {
 	t.Helper()
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatalf("decode object: %v", err)
+	if len(got) != len(want) {
+		t.Fatalf("got %d requests, want %d", len(got), len(want))
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	if strings.Join(keys, ",") != strings.Join(want, ",") {
-		t.Fatalf("object keys = %v, want %v", keys, want)
+	for i := range want {
+		gotV := decodeRaw(t, got[i])
+		wantV := decodeRaw(t, []byte(want[i]))
+		if !reflect.DeepEqual(gotV, wantV) {
+			t.Fatalf("request %d mismatch\n got: %s\nwant: %s", i, got[i], want[i])
+		}
 	}
 }
 
-func assertAddressField(t testing.TB, raw json.RawMessage, key string, addr common.Address) {
-	t.Helper()
-	want := `"` + strings.ToLower(addr.Hex()) + `"`
-	if got := string(objectField(t, raw, key)); got != want {
-		t.Fatalf("%s = %s, want %s", key, got, want)
+func rawRequests(calls []rpcCall) [][]byte {
+	out := make([][]byte, len(calls))
+	for i, call := range calls {
+		out[i] = call.raw
 	}
-}
-
-func assertHexField(t testing.TB, raw json.RawMessage, key, wantHex string) {
-	t.Helper()
-	if got := string(objectField(t, raw, key)); got != `"`+wantHex+`"` {
-		t.Fatalf("%s = %s, want %s", key, got, wantHex)
-	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -368,29 +363,10 @@ func TestNoArgMethodsOmitParams(t *testing.T) {
 	if _, err := c.currentBlock(context.Background()); err != nil {
 		t.Fatalf("currentBlock: %v", err)
 	}
-
-	calls := srv.all()
-	if len(calls) != 2 {
-		t.Fatalf("want 2 calls, got %d", len(calls))
-	}
-	for i, call := range calls {
-		if call.hasParams {
-			t.Errorf("%s must omit params, got %s", call.method, call.raw)
-		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(call.raw, &fields); err != nil {
-			t.Fatalf("decode request: %v", err)
-		}
-		if string(fields["jsonrpc"]) != `"2.0"` {
-			t.Errorf("%s jsonrpc = %s", call.method, fields["jsonrpc"])
-		}
-		if call.id == 0 {
-			t.Errorf("%s request id must be nonzero", call.method)
-		}
-		if i > 0 && call.id <= calls[i-1].id {
-			t.Errorf("request ids not monotonically increasing: %d then %d", calls[i-1].id, call.id)
-		}
-	}
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber"}`,
+	)
 }
 
 func TestEthCallRequestShape(t *testing.T) {
@@ -403,20 +379,9 @@ func TestEthCallRequestShape(t *testing.T) {
 	if _, err := c.uint64Property(context.Background(), "lastPrice"); err != nil {
 		t.Fatalf("uint64Property: %v", err)
 	}
-	calls := srv.callsFor("eth_call")
-	if len(calls) != 1 {
-		t.Fatalf("want 1 eth_call, got %d", len(calls))
-	}
-	call := calls[0]
-	if !call.hasParams || len(call.params) != 2 {
-		t.Fatalf("eth_call params: present=%v len=%d, want present with 2", call.hasParams, len(call.params))
-	}
-	if string(call.params[1]) != `"latest"` {
-		t.Fatalf("eth_call block tag = %s, want \"latest\"", call.params[1])
-	}
-	assertObjectKeys(t, call.params[0], "input", "to")
-	assertAddressField(t, call.params[0], "to", common.HexToAddress(testPostage))
-	assertHexField(t, call.params[0], "input", "0x"+selLastPrice)
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"input":"0x053f14da","to":"0xcdfdc3752caaa826fe62531e0000c40546ec56a6"},"latest"]}`,
+	)
 }
 
 func TestEstimateGasRequestShape(t *testing.T) {
@@ -436,18 +401,10 @@ func TestEstimateGasRequestShape(t *testing.T) {
 	if got != 21000 {
 		t.Fatalf("gas = %d, want 21000", got)
 	}
-	calls := srv.callsFor("eth_estimateGas")
-	if len(calls) != 1 {
-		t.Fatalf("want 1 eth_estimateGas, got %d", len(calls))
-	}
-	call := calls[0]
-	if !call.hasParams || len(call.params) != 1 {
-		t.Fatalf("eth_estimateGas params: present=%v len=%d, want present with 1 call object only", call.hasParams, len(call.params))
-	}
-	assertObjectKeys(t, call.params[0], "from", "input", "to")
-	assertAddressField(t, call.params[0], "from", from)
-	assertAddressField(t, call.params[0], "to", to)
-	assertHexField(t, call.params[0], "input", "0x"+hexutil.Encode(data)[2:])
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_estimateGas","params":[{"from":"0x2222222222222222222222222222222222222222","input":"0xdeadbeef","to":"0xcdfdc3752caaa826fe62531e0000c40546ec56a6"}]}`,
+	)
 }
 
 func TestBalancesRequestShape(t *testing.T) {
@@ -464,23 +421,11 @@ func TestBalancesRequestShape(t *testing.T) {
 	if _, err := c.Balances(context.Background(), owner); err != nil {
 		t.Fatalf("Balances: %v", err)
 	}
-	balances := srv.callsFor("eth_getBalance")
-	if len(balances) != 1 || !balances[0].hasParams || len(balances[0].params) != 2 {
-		t.Fatalf("eth_getBalance shape: %+v", balances)
-	}
-	if string(balances[0].params[0]) != `"`+owner.Hex()+`"` {
-		t.Fatalf("eth_getBalance account = %s", balances[0].params[0])
-	}
-	if string(balances[0].params[1]) != `"latest"` {
-		t.Fatalf("eth_getBalance block tag = %s", balances[0].params[1])
-	}
-	call := srv.callsFor("eth_call")
-	if len(call) != 1 {
-		t.Fatalf("want 1 eth_call, got %d", len(call))
-	}
-	assertObjectKeys(t, call[0].params[0], "input", "to")
-	assertAddressField(t, call[0].params[0], "to", common.HexToAddress(testBZZToken))
-	assertHexField(t, call[0].params[0], "input", "0x"+selBalanceOf+wordAddress(owner))
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111","latest"]}`,
+		`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"input":"0x70a082310000000000000000000000001111111111111111111111111111111111111111","to":"0x543ddb01ba47acb11de34891cd86b675f04840db"},"latest"]}`,
+	)
 }
 
 func TestBatchRequestShape(t *testing.T) {
@@ -503,13 +448,10 @@ func TestBatchRequestShape(t *testing.T) {
 	if got.NormalisedBalance.Cmp(big.NewInt(777)) != 0 || got.LastUpdatedBlockNumber.Cmp(big.NewInt(999)) != 0 {
 		t.Fatalf("unexpected batch balances: %+v", got)
 	}
-	call := srv.callsFor("eth_call")
-	if len(call) != 1 {
-		t.Fatalf("want 1 eth_call, got %d", len(call))
-	}
-	assertObjectKeys(t, call[0].params[0], "input", "to")
-	assertAddressField(t, call[0].params[0], "to", common.HexToAddress(testPostage))
-	assertHexField(t, call[0].params[0], "input", "0x"+selBatches+hexutil.Encode(id[:])[2:])
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"input":"0xc81e25ab0100000000000000000000000000000000000000000000000000000000000000","to":"0xcdfdc3752caaa826fe62531e0000c40546ec56a6"},"latest"]}`,
+	)
 }
 
 func TestReceiptRequestShape(t *testing.T) {
@@ -523,13 +465,10 @@ func TestReceiptRequestShape(t *testing.T) {
 	if _, err := c.Receipt(context.Background(), tx); err != nil {
 		t.Fatalf("Receipt: %v", err)
 	}
-	calls := srv.callsFor("eth_getTransactionReceipt")
-	if len(calls) != 1 || !calls[0].hasParams || len(calls[0].params) != 1 {
-		t.Fatalf("eth_getTransactionReceipt shape: %+v", calls)
-	}
-	if string(calls[0].params[0]) != `"`+tx.Hex()+`"` {
-		t.Fatalf("receipt hash param = %s", calls[0].params[0])
-	}
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_getTransactionReceipt","params":["0x000000000000000000000000000000000000000000000000000000000000feed"]}`,
+	)
 }
 
 func TestRequestIDsMonotonic(t *testing.T) {
@@ -537,17 +476,14 @@ func TestRequestIDsMonotonic(t *testing.T) {
 	if _, err := c.Economics(context.Background()); err != nil {
 		t.Fatalf("Economics: %v", err)
 	}
-	calls := srv.all()
-	if len(calls) != 5 {
-		t.Fatalf("want 5 calls, got %d", len(calls))
-	}
-	prev := uint64(0)
-	for i, call := range calls {
-		if call.id == 0 || call.id <= prev {
-			t.Fatalf("request id %d at position %d is not greater than previous %d", call.id, i, prev)
-		}
-		prev = call.id
-	}
+	postage := "0xcdfdc3752caaa826fe62531e0000c40546ec56a6"
+	assertRawRequests(t, rawRequests(srv.all()),
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"input":"0x053f14da","to":"`+postage+`"},"latest"]}`,
+		`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"input":"0xdd483cfb","to":"`+postage+`"},"latest"]}`,
+		`{"jsonrpc":"2.0","id":4,"method":"eth_call","params":[{"input":"0x5c975abb","to":"`+postage+`"},"latest"]}`,
+		`{"jsonrpc":"2.0","id":5,"method":"eth_blockNumber"}`,
+	)
 }
 
 // ---------------------------------------------------------------------------
