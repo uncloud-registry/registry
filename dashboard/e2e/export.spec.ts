@@ -1,9 +1,22 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
-const indexPath = fileURLToPath(new URL("../out/index.html", import.meta.url));
-const html = readFileSync(indexPath, "utf8");
+const outPath = fileURLToPath(new URL("../out/", import.meta.url));
+
+function exportedHTML(root: string): Array<{ path: string; html: string }> {
+  return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) return exportedHTML(path);
+    return entry.isFile() && entry.name.endsWith(".html")
+      ? [{ path, html: readFileSync(path, "utf8") }]
+      : [];
+  });
+}
+
+const pages = exportedHTML(outPath);
+const html = pages.find((page) => page.path === join(outPath, "index.html"))?.html ?? "";
 
 function tags(markup: string, name: string): string[] {
   return [...markup.matchAll(new RegExp(`<${name}\\b[^>]*>`, "gi"))].map(
@@ -64,11 +77,22 @@ const absoluteHostMutation = html.replace(
 const prefixedMutation = html.replace(/="\/_next\//g, '="/dashboard/_next/');
 
 test.describe("static export asset paths", () => {
-  test("loads every Next asset from the deployment origin root", () => {
-    const assets = collectNextAssets(html);
-    expect(assets.length).toBeGreaterThan(0);
-    expect(assets.filter((url) => !url.startsWith("/_next/"))).toEqual([]);
-    expect(assetViolations(html)).toEqual([]);
+  test("loads every Next asset in every exported page from the deployment origin root", () => {
+    expect(pages.length).toBeGreaterThan(0);
+    for (const page of pages) {
+      const assets = collectNextAssets(page.html);
+      expect(assets.length, page.path).toBeGreaterThan(0);
+      expect(assets.filter((url) => !url.startsWith("/_next/")), page.path).toEqual([]);
+      expect(assetViolations(page.html), page.path).toEqual([]);
+    }
+  });
+
+  test("detects a bad asset in a non-index exported page", () => {
+    const nonIndex = pages.find((page) => page.path !== join(outPath, "index.html"));
+    expect(nonIndex).toBeDefined();
+    const mutated = nonIndex?.html.replace('src="/_next/', 'src="_next/') ?? "";
+    expect(mutated).not.toBe(nonIndex?.html);
+    expect(assetViolations(mutated)).not.toEqual([]);
   });
 
   test("flags a relative _next asset", () => {
