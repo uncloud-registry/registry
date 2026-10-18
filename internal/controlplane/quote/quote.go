@@ -95,7 +95,10 @@ func Calculate(request Request, economics chain.Economics, gas GasEstimates, obs
 		return Quote{}, ErrInvalidTimestamp
 	}
 	validUntil := observedAt.Add(quoteTTL)
-	if validUntil.Before(observedAt) {
+	// time.Time.Add can saturate at the representable boundary without wrapping
+	// before observedAt, so require the complete requested duration to be
+	// represented exactly.
+	if validUntil.Before(observedAt) || validUntil.Sub(observedAt) != quoteTTL {
 		return Quote{}, ErrInvalidTimestamp
 	}
 	if !now.Before(validUntil) {

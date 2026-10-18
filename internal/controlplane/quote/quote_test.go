@@ -264,6 +264,41 @@ func TestCalculateTimeValidation(t *testing.T) {
 	}
 }
 
+// unixToInternal is time's fixed offset in seconds between the Unix epoch and
+// time's internal zero (Jan 1, year 1). The largest representable Unix second
+// is math.MaxInt64 - unixToInternal.
+const unixToInternal = int64(62135596800)
+
+// representableMaxTime returns the largest representable time.Time. At this
+// instant adding one full second cannot be represented, so time.Time.Add
+// saturates the seconds field.
+func representableMaxTime(t *testing.T) time.Time {
+	t.Helper()
+	max := time.Unix(math.MaxInt64-unixToInternal, 0)
+	if !max.Add(time.Second).Equal(max) {
+		t.Fatalf("representableMaxTime did not saturate: %v", max)
+	}
+	return max
+}
+
+// TestCalculateRejectsTimestampSaturation is the regression for Go
+// time.Time.Add saturation: at the maximum representable time the seconds field
+// clamps while the sub-second remainder is still added, so validUntil does not
+// fall before observedAt yet the full requested TTL was not represented. The
+// complete duration must be represented exactly.
+func TestCalculateRejectsTimestampSaturation(t *testing.T) {
+	observedAt := representableMaxTime(t)
+	ttl := time.Duration(1 << 40) // positive and representable, saturates the seconds field
+
+	q, err := Calculate(baseRequest(), baseEconomics(), baseGas(), observedAt, observedAt, ttl)
+	if err != ErrInvalidTimestamp {
+		t.Fatalf("error = %v, want ErrInvalidTimestamp", err)
+	}
+	if q != (Quote{}) {
+		t.Fatalf("quote = %+v, want zero Quote", q)
+	}
+}
+
 // TestCalculateRejectsInvalidInputs covers each fixed sentinel.
 func TestCalculateRejectsInvalidInputs(t *testing.T) {
 	cases := []struct {
