@@ -608,6 +608,7 @@ func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
 		{"malformed rpc", envChainRPCURL, "not a url"},
 		{"rpc wrong scheme", envChainRPCURL, "ftp://rpc.example.test"},
 		{"rpc userinfo", envChainRPCURL, "https://user:pass@rpc.example.test"},
+		{"rpc fragment", envChainRPCURL, "https://rpc.example.test#frag"},
 		{"missing bzz", envChainBZZToken, ""},
 		{"short bzz", envChainBZZToken, "0x1234"},
 		{"nonhex bzz", envChainBZZToken, "0xZZ3ddb01ba47acb11de34891cd86b675f04840db"},
@@ -616,12 +617,14 @@ func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
 		{"short postage", envChainPostage, "0x1234"},
 		{"missing explorer", envChainExplorerURL, ""},
 		{"malformed explorer", envChainExplorerURL, "sepolia.etherscan.io"},
+		{"explorer fragment", envChainExplorerURL, "https://sepolia.etherscan.io#x"},
 		{"missing symbol", envChainNativeSymbol, ""},
 		{"unsafe symbol", envChainNativeSymbol, "s ETH"},
 		{"missing block time", envChainBlockTime, ""},
 		{"zero block time", envChainBlockTime, "0"},
 		{"negative block time", envChainBlockTime, "-3"},
 		{"malformed block time", envChainBlockTime, "abc"},
+		{"overflowing block time", envChainBlockTime, "20000000000"},
 		{"missing quote ttl", envChainQuoteTTL, ""},
 		{"zero quote ttl", envChainQuoteTTL, "0s"},
 		{"negative quote ttl", envChainQuoteTTL, "-1m"},
@@ -643,22 +646,35 @@ func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
 	}
 }
 
-func TestChainConfigRequiredInProductionOnly(t *testing.T) {
-	// Development may omit the whole chain block (local runs), but a partial
-	// block must fail closed rather than half-configure the chain client.
+func TestChainConfigStagedCompatibility(t *testing.T) {
+	// While the chain client is not wired into startup and the shipped Compose
+	// files provide no chain block, an entirely absent block must be valid in
+	// BOTH modes.
+	prodNoChain := prodEnv(nil)
+	for k := range chainEnvDefaults() {
+		delete(prodNoChain, k)
+	}
+	if _, err := loadValidated(t, prodNoChain); err != nil {
+		t.Fatalf("production without any chain config must be allowed during staging: %v", err)
+	}
 	if _, err := loadValidated(t, devBase(nil)); err != nil {
-		t.Fatalf("development without chain config must be allowed: %v", err)
+		t.Fatalf("development without any chain config must be allowed: %v", err)
+	}
+
+	// A complete block keeps every strict check in both modes.
+	if _, err := loadValidated(t, prodEnv(nil)); err != nil {
+		t.Fatalf("complete production chain config must be allowed: %v", err)
 	}
 	if _, err := loadValidated(t, devBase(chainEnvDefaults())); err != nil {
-		t.Fatalf("development with a full chain config must be allowed: %v", err)
+		t.Fatalf("complete development chain config must be allowed: %v", err)
 	}
-	partial := devBase(map[string]string{envChainID: "11155111"})
-	if _, err := loadValidated(t, partial); err == nil {
+
+	// A partial block fails closed in both modes.
+	if _, err := loadValidated(t, devBase(map[string]string{envChainID: "11155111"})); err == nil {
 		t.Fatal("partial chain config in development must be rejected")
 	}
-	// Production cannot omit the block.
 	if _, err := loadValidated(t, prodEnv(map[string]string{envChainRPCURL: ""})); err == nil {
-		t.Fatal("production must require the chain RPC URL")
+		t.Fatal("partial chain config in production must be rejected")
 	}
 }
 

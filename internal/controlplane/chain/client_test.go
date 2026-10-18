@@ -1,14 +1,15 @@
 package chain
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,11 +33,37 @@ const (
 	testBlockTime = 12 * time.Second
 )
 
+// Independently verified Keccak-256 selectors/topic (task-4.1-fix1.md). These
+// are the source of truth; the tests never derive them from the production ABI.
+const (
+	selLastPrice       = "053f14da"
+	selMinimumValidity = "dd483cfb"
+	selPaused          = "5c975abb"
+	selBatches         = "c81e25ab"
+	selBalanceOf       = "70a08231"
+	selApprove         = "095ea7b3"
+	selCreateBatch     = "5239af71"
+	selTopUp           = "b67644b9"
+	topicBatchCreated  = "9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58"
+)
+
+// ---------------------------------------------------------------------------
+// Fixtures and hex helpers
+// ---------------------------------------------------------------------------
+
 func mustURL(t testing.TB, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)
 	if err != nil {
 		t.Fatalf("parse url: %v", err)
+	}
+	return u
+}
+
+func mustURLNoFatal(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
 	}
 	return u
 }
@@ -57,27 +84,42 @@ func testChainConfig(rpc string) Config {
 	}
 }
 
-func mustURLNoFatal(raw string) *url.URL {
-	u, err := url.Parse(raw)
-	if err != nil {
-		panic(err)
+func hexQuantity(v uint64) string { return "0x" + strconv.FormatUint(v, 16) }
+
+// wordHex left-pads a hex body (no 0x prefix) to a full 32-byte EVM word.
+func wordHex(body string) string { return strings.Repeat("0", 64-len(body)) + body }
+
+func wordUint(v uint64) string { return wordHex(strconv.FormatUint(v, 16)) }
+
+func wordBig(v *big.Int) string { return wordHex(v.Text(16)) }
+
+func wordBool(b bool) string {
+	if b {
+		return wordHex("1")
 	}
-	return u
+	return wordHex("0")
 }
+
+func wordAddress(a common.Address) string { return wordHex(strings.ToLower(a.Hex()[2:])) }
 
 // ---------------------------------------------------------------------------
 // Scripted JSON-RPC server
 // ---------------------------------------------------------------------------
 
 type rpcCall struct {
-	method string
-	params []json.RawMessage
+	method    string
+	id        uint64
+	params    []json.RawMessage
+	hasParams bool
+	raw       []byte
+	path      string
 }
 
 type scriptedRPC struct {
 	tb      testing.TB
 	mu      sync.Mutex
 	calls   []rpcCall
+	chainID string
 	respond func(method string, params []json.RawMessage) (any, bool)
 }
 
@@ -97,33 +139,70 @@ func (s *scriptedRPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "", http.StatusBadRequest)
 		return
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(body, &fields)
+	_, hasParams := fields["params"]
+	var id uint64
+	_ = json.Unmarshal(req.ID, &id)
+
 	s.mu.Lock()
-	s.calls = append(s.calls, rpcCall{method: req.Method, params: req.Params})
+	s.calls = append(s.calls, rpcCall{
+		method: req.Method, id: id, params: req.Params,
+		hasParams: hasParams, raw: body, path: r.URL.Path,
+	})
+	chainID := s.chainID
 	s.mu.Unlock()
 
-	result, isErr := s.respond(req.Method, req.Params)
 	w.Header().Set("Content-Type", "application/json")
-	var out []byte
-	if isErr {
-		out, _ = json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"error":   map[string]any{"code": -32000, "message": "scripted failure"},
-		})
-	} else {
-		out, _ = json.Marshal(struct {
-			JSONRPC string          `json:"jsonrpc"`
-			ID      json.RawMessage `json:"id"`
-			Result  any             `json:"result"`
-		}{"2.0", req.ID, result})
+	if req.Method == "eth_chainId" {
+		if chainID == "" {
+			chainID = hexQuantity(testChainID)
+		}
+		writeResult(w, req.ID, chainID)
+		return
 	}
+	result, isErr := s.respond(req.Method, req.Params)
+	if isErr {
+		writeError(w, req.ID)
+		return
+	}
+	writeResult(w, req.ID, result)
+}
+
+func writeResult(w http.ResponseWriter, id json.RawMessage, result any) {
+	out, _ := json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{"2.0", id, result})
 	_, _ = w.Write(out)
 }
 
-func (s *scriptedRPC) count() int {
+func writeError(w http.ResponseWriter, id json.RawMessage) {
+	out, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   map[string]any{"code": -32000, "message": "scripted failure"},
+	})
+	_, _ = w.Write(out)
+}
+
+func (s *scriptedRPC) all() []rpcCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.calls)
+	return append([]rpcCall(nil), s.calls...)
+}
+
+func (s *scriptedRPC) callsFor(method string) []rpcCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []rpcCall
+	for _, c := range s.calls {
+		if c.method == method {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func newScriptedClient(t *testing.T, respond func(string, []json.RawMessage) (any, bool)) (*Client, *scriptedRPC) {
@@ -147,106 +226,327 @@ func clientForURL(t *testing.T, raw string) *Client {
 	return c
 }
 
-func callParams(t testing.TB, params []json.RawMessage) (common.Address, hexutil.Bytes) {
+// ---------------------------------------------------------------------------
+// Raw-request assertions
+// ---------------------------------------------------------------------------
+
+func objectField(t testing.TB, raw json.RawMessage, key string) json.RawMessage {
 	t.Helper()
-	if len(params) == 0 {
-		t.Errorf("missing call params")
-		return common.Address{}, nil
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode object: %v", err)
 	}
-	var msg struct {
-		To   common.Address `json:"to"`
-		Data hexutil.Bytes  `json:"data"`
-	}
-	if err := json.Unmarshal(params[0], &msg); err != nil {
-		t.Errorf("decode call msg: %v", err)
-	}
-	return msg.To, msg.Data
-}
-
-func methodSelector(data []byte, name string) bool {
-	return selectorIn(postageABI, data, name)
-}
-
-func selectorIn(a abi.ABI, data []byte, name string) bool {
-	m, ok := a.Methods[name]
+	v, ok := m[key]
 	if !ok {
-		return false
+		t.Fatalf("object missing key %q: %s", key, raw)
 	}
-	return len(data) >= 4 && bytes.Equal(data[:4], m.ID)
+	return v
 }
 
-func packOut(t testing.TB, a abi.ABI, method string, vals ...any) hexutil.Bytes {
+func assertObjectKeys(t testing.TB, raw json.RawMessage, want ...string) {
 	t.Helper()
-	out, err := a.Methods[method].Outputs.Pack(vals...)
-	if err != nil {
-		t.Fatalf("pack %s outputs: %v", method, err)
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode object: %v", err)
 	}
-	return out
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if strings.Join(keys, ",") != strings.Join(want, ",") {
+		t.Fatalf("object keys = %v, want %v", keys, want)
+	}
 }
 
-func hexQuantity(v uint64) string { return "0x" + strconv.FormatUint(v, 16) }
+func assertAddressField(t testing.TB, raw json.RawMessage, key string, addr common.Address) {
+	t.Helper()
+	want := `"` + strings.ToLower(addr.Hex()) + `"`
+	if got := string(objectField(t, raw, key)); got != want {
+		t.Fatalf("%s = %s, want %s", key, got, want)
+	}
+}
+
+func assertHexField(t testing.TB, raw json.RawMessage, key, wantHex string) {
+	t.Helper()
+	if got := string(objectField(t, raw, key)); got != `"`+wantHex+`"` {
+		t.Fatalf("%s = %s, want %s", key, got, wantHex)
+	}
+}
 
 // ---------------------------------------------------------------------------
-// ABI codec
+// ABI selectors and encode vectors (independent literals)
 // ---------------------------------------------------------------------------
 
-func TestPostageABIPinnedShape(t *testing.T) {
+func TestABISelectorLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selector string
+		contract abi.ABI
+	}{
+		{"lastPrice", selLastPrice, postageABI},
+		{"minimumValidityBlocks", selMinimumValidity, postageABI},
+		{"paused", selPaused, postageABI},
+		{"batches", selBatches, postageABI},
+		{"createBatch", selCreateBatch, postageABI},
+		{"topUp", selTopUp, postageABI},
+		{"balanceOf", selBalanceOf, erc20ABI},
+		{"approve", selApprove, erc20ABI},
+	} {
+		m, ok := tc.contract.Methods[tc.name]
+		if !ok {
+			t.Fatalf("%s not present in pinned ABI", tc.name)
+		}
+		if got := hexutil.Encode(m.ID); got != "0x"+tc.selector {
+			t.Errorf("%s selector = %s, want 0x%s", tc.name, got, tc.selector)
+		}
+	}
+	createdTopic := postageABI.Events["BatchCreated"].ID
+	if got := hexutil.Encode(createdTopic[:]); got != "0x"+topicBatchCreated {
+		t.Errorf("BatchCreated topic = %s, want 0x%s", got, topicBatchCreated)
+	}
 	if BucketDepth != 16 {
 		t.Fatalf("pinned bucket depth must be 16, got %d", BucketDepth)
 	}
-	owner := common.HexToAddress(testOwnerStr)
-	bal := big.NewInt(123456789)
-	nonce := [32]byte{1, 2, 3}
-
-	got, err := EncodeCreateBatch(owner, bal, 20, BucketDepth, nonce, true)
-	if err != nil {
-		t.Fatalf("EncodeCreateBatch: %v", err)
-	}
-	want, err := postageABI.Pack("createBatch", owner, bal, uint8(20), BucketDepth, nonce, true)
-	if err != nil {
-		t.Fatalf("pinned pack: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("createBatch calldata does not match pinned ABI")
-	}
-	if !methodSelector(got, "createBatch") {
-		t.Fatal("createBatch selector mismatch")
-	}
-
-	batchID := [32]byte{9, 8, 7}
-	topup, err := EncodeTopUp(batchID, big.NewInt(42))
-	if err != nil {
-		t.Fatalf("EncodeTopUp: %v", err)
-	}
-	wantTop, err := postageABI.Pack("topUp", common.BytesToHash(batchID[:]), big.NewInt(42))
-	if err != nil {
-		t.Fatalf("pinned topUp pack: %v", err)
-	}
-	if !bytes.Equal(topup, wantTop) {
-		t.Fatal("topUp calldata does not match pinned ABI")
-	}
 }
 
-func TestERC20ABIPinnedShape(t *testing.T) {
+func TestEncodeVectors(t *testing.T) {
 	owner := common.HexToAddress(testOwnerStr)
 	spender := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	nonce := [32]byte{1, 2, 3}
+	topUpID := [32]byte{9, 8, 7}
 
-	got, err := EncodeBalanceOf(owner)
+	bal, err := EncodeBalanceOf(owner)
 	if err != nil {
 		t.Fatalf("EncodeBalanceOf: %v", err)
 	}
-	want, _ := erc20ABI.Pack("balanceOf", owner)
-	if !bytes.Equal(got, want) {
-		t.Fatal("balanceOf calldata does not match pinned ERC-20 ABI")
+	if got, want := hexutil.Encode(bal), "0x"+selBalanceOf+wordAddress(owner); got != want {
+		t.Errorf("balanceOf = %s, want %s", got, want)
 	}
 
-	approve, err := EncodeApprove(spender, big.NewInt(7))
+	app, err := EncodeApprove(spender, big.NewInt(7))
 	if err != nil {
 		t.Fatalf("EncodeApprove: %v", err)
 	}
-	wantApprove, _ := erc20ABI.Pack("approve", spender, big.NewInt(7))
-	if !bytes.Equal(approve, wantApprove) {
-		t.Fatal("approve calldata does not match pinned ERC-20 ABI")
+	if got, want := hexutil.Encode(app), "0x"+selApprove+wordAddress(spender)+wordBig(big.NewInt(7)); got != want {
+		t.Errorf("approve = %s, want %s", got, want)
+	}
+
+	created, err := EncodeCreateBatch(owner, big.NewInt(1000), 20, BucketDepth, nonce, true)
+	if err != nil {
+		t.Fatalf("EncodeCreateBatch: %v", err)
+	}
+	wantCreated := "0x" + selCreateBatch + wordAddress(owner) + wordBig(big.NewInt(1000)) +
+		wordUint(20) + wordUint(uint64(BucketDepth)) + hexutil.Encode(nonce[:])[2:] + wordBool(true)
+	if got := hexutil.Encode(created); got != wantCreated {
+		t.Errorf("createBatch = %s, want %s", got, wantCreated)
+	}
+
+	topUp, err := EncodeTopUp(topUpID, big.NewInt(42))
+	if err != nil {
+		t.Fatalf("EncodeTopUp: %v", err)
+	}
+	if got, want := hexutil.Encode(topUp), "0x"+selTopUp+hexutil.Encode(topUpID[:])[2:]+wordBig(big.NewInt(42)); got != want {
+		t.Errorf("topUp = %s, want %s", got, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC request shapes
+// ---------------------------------------------------------------------------
+
+func TestNoArgMethodsOmitParams(t *testing.T) {
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_blockNumber" {
+			return "0x100", false
+		}
+		return nil, true
+	})
+	if _, err := c.ChainID(context.Background()); err != nil {
+		t.Fatalf("ChainID: %v", err)
+	}
+	if _, err := c.currentBlock(context.Background()); err != nil {
+		t.Fatalf("currentBlock: %v", err)
+	}
+
+	calls := srv.all()
+	if len(calls) != 2 {
+		t.Fatalf("want 2 calls, got %d", len(calls))
+	}
+	for i, call := range calls {
+		if call.hasParams {
+			t.Errorf("%s must omit params, got %s", call.method, call.raw)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(call.raw, &fields); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if string(fields["jsonrpc"]) != `"2.0"` {
+			t.Errorf("%s jsonrpc = %s", call.method, fields["jsonrpc"])
+		}
+		if call.id == 0 {
+			t.Errorf("%s request id must be nonzero", call.method)
+		}
+		if i > 0 && call.id <= calls[i-1].id {
+			t.Errorf("request ids not monotonically increasing: %d then %d", calls[i-1].id, call.id)
+		}
+	}
+}
+
+func TestEthCallRequestShape(t *testing.T) {
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_call" {
+			return "0x" + wordUint(100), false
+		}
+		return nil, true
+	})
+	if _, err := c.uint64Property(context.Background(), "lastPrice"); err != nil {
+		t.Fatalf("uint64Property: %v", err)
+	}
+	calls := srv.callsFor("eth_call")
+	if len(calls) != 1 {
+		t.Fatalf("want 1 eth_call, got %d", len(calls))
+	}
+	call := calls[0]
+	if !call.hasParams || len(call.params) != 2 {
+		t.Fatalf("eth_call params: present=%v len=%d, want present with 2", call.hasParams, len(call.params))
+	}
+	if string(call.params[1]) != `"latest"` {
+		t.Fatalf("eth_call block tag = %s, want \"latest\"", call.params[1])
+	}
+	assertObjectKeys(t, call.params[0], "input", "to")
+	assertAddressField(t, call.params[0], "to", common.HexToAddress(testPostage))
+	assertHexField(t, call.params[0], "input", "0x"+selLastPrice)
+}
+
+func TestEstimateGasRequestShape(t *testing.T) {
+	from := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	to := common.HexToAddress(testPostage)
+	data := []byte{0xde, 0xad, 0xbe, 0xef}
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_estimateGas" {
+			return "0x5208", false
+		}
+		return nil, true
+	})
+	got, err := c.EstimateGas(context.Background(), from, to, data)
+	if err != nil {
+		t.Fatalf("EstimateGas: %v", err)
+	}
+	if got != 21000 {
+		t.Fatalf("gas = %d, want 21000", got)
+	}
+	calls := srv.callsFor("eth_estimateGas")
+	if len(calls) != 1 {
+		t.Fatalf("want 1 eth_estimateGas, got %d", len(calls))
+	}
+	call := calls[0]
+	if !call.hasParams || len(call.params) != 1 {
+		t.Fatalf("eth_estimateGas params: present=%v len=%d, want present with 1 call object only", call.hasParams, len(call.params))
+	}
+	assertObjectKeys(t, call.params[0], "from", "input", "to")
+	assertAddressField(t, call.params[0], "from", from)
+	assertAddressField(t, call.params[0], "to", to)
+	assertHexField(t, call.params[0], "input", "0x"+hexutil.Encode(data)[2:])
+}
+
+func TestBalancesRequestShape(t *testing.T) {
+	owner := common.HexToAddress(testOwnerStr)
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		switch method {
+		case "eth_getBalance":
+			return "0x1", false
+		case "eth_call":
+			return "0x" + wordUint(500), false
+		}
+		return nil, true
+	})
+	if _, err := c.Balances(context.Background(), owner); err != nil {
+		t.Fatalf("Balances: %v", err)
+	}
+	balances := srv.callsFor("eth_getBalance")
+	if len(balances) != 1 || !balances[0].hasParams || len(balances[0].params) != 2 {
+		t.Fatalf("eth_getBalance shape: %+v", balances)
+	}
+	if string(balances[0].params[0]) != `"`+owner.Hex()+`"` {
+		t.Fatalf("eth_getBalance account = %s", balances[0].params[0])
+	}
+	if string(balances[0].params[1]) != `"latest"` {
+		t.Fatalf("eth_getBalance block tag = %s", balances[0].params[1])
+	}
+	call := srv.callsFor("eth_call")
+	if len(call) != 1 {
+		t.Fatalf("want 1 eth_call, got %d", len(call))
+	}
+	assertObjectKeys(t, call[0].params[0], "input", "to")
+	assertAddressField(t, call[0].params[0], "to", common.HexToAddress(testBZZToken))
+	assertHexField(t, call[0].params[0], "input", "0x"+selBalanceOf+wordAddress(owner))
+}
+
+func TestBatchRequestShape(t *testing.T) {
+	id := [32]byte{1}
+	owner := common.HexToAddress(testOwnerStr)
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_call" {
+			return "0x" + wordAddress(owner) + wordUint(20) + wordUint(16) + wordBool(true) +
+				wordBig(big.NewInt(777)) + wordBig(big.NewInt(999)), false
+		}
+		return nil, true
+	})
+	got, err := c.Batch(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Batch: %v", err)
+	}
+	if got.Owner != owner || got.Depth != 20 || got.BucketDepth != 16 || !got.Immutable {
+		t.Fatalf("unexpected batch state: %+v", got)
+	}
+	if got.NormalisedBalance.Cmp(big.NewInt(777)) != 0 || got.LastUpdatedBlockNumber.Cmp(big.NewInt(999)) != 0 {
+		t.Fatalf("unexpected batch balances: %+v", got)
+	}
+	call := srv.callsFor("eth_call")
+	if len(call) != 1 {
+		t.Fatalf("want 1 eth_call, got %d", len(call))
+	}
+	assertObjectKeys(t, call[0].params[0], "input", "to")
+	assertAddressField(t, call[0].params[0], "to", common.HexToAddress(testPostage))
+	assertHexField(t, call[0].params[0], "input", "0x"+selBatches+hexutil.Encode(id[:])[2:])
+}
+
+func TestReceiptRequestShape(t *testing.T) {
+	tx := common.HexToHash("0xfeed")
+	c, srv := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_getTransactionReceipt" {
+			return receiptJSON(tx, 300, 1, nil), false
+		}
+		return nil, true
+	})
+	if _, err := c.Receipt(context.Background(), tx); err != nil {
+		t.Fatalf("Receipt: %v", err)
+	}
+	calls := srv.callsFor("eth_getTransactionReceipt")
+	if len(calls) != 1 || !calls[0].hasParams || len(calls[0].params) != 1 {
+		t.Fatalf("eth_getTransactionReceipt shape: %+v", calls)
+	}
+	if string(calls[0].params[0]) != `"`+tx.Hex()+`"` {
+		t.Fatalf("receipt hash param = %s", calls[0].params[0])
+	}
+}
+
+func TestRequestIDsMonotonic(t *testing.T) {
+	c, srv := newScriptedClient(t, economicsRespond(t))
+	if _, err := c.Economics(context.Background()); err != nil {
+		t.Fatalf("Economics: %v", err)
+	}
+	calls := srv.all()
+	if len(calls) != 5 {
+		t.Fatalf("want 5 calls, got %d", len(calls))
+	}
+	prev := uint64(0)
+	for i, call := range calls {
+		if call.id == 0 || call.id <= prev {
+			t.Fatalf("request id %d at position %d is not greater than previous %d", call.id, i, prev)
+		}
+		prev = call.id
 	}
 }
 
@@ -254,33 +554,41 @@ func TestERC20ABIPinnedShape(t *testing.T) {
 // Reads
 // ---------------------------------------------------------------------------
 
-func TestChainIDAndEconomics(t *testing.T) {
-	c, _ := newScriptedClient(t, func(method string, params []json.RawMessage) (any, bool) {
+func economicsRespond(t testing.TB) func(string, []json.RawMessage) (any, bool) {
+	return func(method string, params []json.RawMessage) (any, bool) {
 		switch method {
-		case "eth_chainId":
-			return hexQuantity(testChainID), false
 		case "eth_blockNumber":
 			return "0x100", false
 		case "eth_call":
-			to, data := callParams(t, params)
-			if to != common.HexToAddress(testPostage) {
-				t.Errorf("economics eth_call sent to %s", to.Hex())
+			var obj struct {
+				To    common.Address `json:"to"`
+				Input hexutil.Bytes  `json:"input"`
 			}
-			switch {
-			case methodSelector(data, "lastPrice"):
-				return packOut(t, postageABI, "lastPrice", uint64(100)), false
-			case methodSelector(data, "minimumValidityBlocks"):
-				return packOut(t, postageABI, "minimumValidityBlocks", uint64(24)), false
-			case methodSelector(data, "paused"):
-				return packOut(t, postageABI, "paused", false), false
+			if err := json.Unmarshal(params[0], &obj); err != nil {
+				t.Errorf("decode call object: %v", err)
+				return nil, true
 			}
-			t.Errorf("unexpected postage eth_call")
+			if obj.To != common.HexToAddress(testPostage) {
+				t.Errorf("economics eth_call to %s", obj.To.Hex())
+			}
+			switch hexutil.Encode(obj.Input) {
+			case "0x" + selLastPrice:
+				return "0x" + wordUint(100), false
+			case "0x" + selMinimumValidity:
+				return "0x" + wordUint(24), false
+			case "0x" + selPaused:
+				return "0x" + wordBool(false), false
+			}
+			t.Errorf("unexpected postage eth_call %s", hexutil.Encode(obj.Input))
 			return nil, true
 		}
 		t.Errorf("unexpected method %s", method)
 		return nil, true
-	})
+	}
+}
 
+func TestEconomics(t *testing.T) {
+	c, _ := newScriptedClient(t, economicsRespond(t))
 	got, err := c.Economics(context.Background())
 	if err != nil {
 		t.Fatalf("Economics: %v", err)
@@ -293,40 +601,18 @@ func TestChainIDAndEconomics(t *testing.T) {
 	}
 }
 
-func TestChainIDMismatchRejected(t *testing.T) {
-	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
-		if method == "eth_chainId" {
-			return "0x1", false
-		}
-		return nil, true
-	})
-	if _, err := c.ChainID(context.Background()); err != ErrChainIDMismatch {
-		t.Fatalf("want ErrChainIDMismatch, got %v", err)
-	}
-}
-
 func TestBalances(t *testing.T) {
-	c, _ := newScriptedClient(t, func(method string, params []json.RawMessage) (any, bool) {
+	owner := common.HexToAddress(testOwnerStr)
+	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
 		switch method {
 		case "eth_getBalance":
-			if len(params) != 2 {
-				t.Errorf("eth_getBalance params: %d", len(params))
-			}
 			return "0xde0b6b3a7640000", false
 		case "eth_call":
-			to, data := callParams(t, params)
-			if to != common.HexToAddress(testBZZToken) {
-				t.Errorf("balanceOf sent to %s, want BZZ token", to.Hex())
-			}
-			if !selectorIn(erc20ABI, data, "balanceOf") {
-				t.Errorf("expected balanceOf calldata")
-			}
-			return packOut(t, erc20ABI, "balanceOf", big.NewInt(500)), false
+			return "0x" + wordUint(500), false
 		}
 		return nil, true
 	})
-
-	got, err := c.Balances(context.Background(), common.HexToAddress(testOwnerStr))
+	got, err := c.Balances(context.Background(), owner)
 	if err != nil {
 		t.Fatalf("Balances: %v", err)
 	}
@@ -338,60 +624,50 @@ func TestBalances(t *testing.T) {
 	}
 }
 
-func TestBatch(t *testing.T) {
+// ---------------------------------------------------------------------------
+// Chain-id gating
+// ---------------------------------------------------------------------------
+
+func TestPublicOpsVerifyChainID(t *testing.T) {
 	owner := common.HexToAddress(testOwnerStr)
-	id := [32]byte{1}
-	want, err := postageABI.Pack("batches", common.BytesToHash(id[:]))
-	if err != nil {
-		t.Fatalf("pack batches: %v", err)
+	ops := []struct {
+		name string
+		fn   func(*Client) error
+	}{
+		{"Balances", func(c *Client) error {
+			_, err := c.Balances(context.Background(), owner)
+			return err
+		}},
+		{"Economics", func(c *Client) error {
+			_, err := c.Economics(context.Background())
+			return err
+		}},
+		{"Batch", func(c *Client) error {
+			_, err := c.Batch(context.Background(), [32]byte{})
+			return err
+		}},
+		{"EstimateGas", func(c *Client) error {
+			_, err := c.EstimateGas(context.Background(), owner, common.HexToAddress(testPostage), []byte{1, 2, 3, 4})
+			return err
+		}},
+		{"Receipt", func(c *Client) error {
+			_, err := c.Receipt(context.Background(), common.HexToHash("0x1"))
+			return err
+		}},
 	}
-	c, _ := newScriptedClient(t, func(method string, params []json.RawMessage) (any, bool) {
-		if method != "eth_call" {
-			return nil, true
-		}
-		to, data := callParams(t, params)
-		if to != common.HexToAddress(testPostage) {
-			t.Errorf("batches eth_call sent to %s", to.Hex())
-		}
-		if !bytes.Equal(data, want) {
-			t.Errorf("batches calldata does not match pinned ABI: got %x want %x", data, want)
-		}
-		return packOut(t, postageABI, "batches",
-			owner, uint8(20), uint8(16), true, big.NewInt(777), big.NewInt(999)), false
-	})
-
-	got, err := c.Batch(context.Background(), id)
-	if err != nil {
-		t.Fatalf("Batch: %v", err)
-	}
-	if got.Owner != owner || got.Depth != 20 || got.BucketDepth != 16 || !got.Immutable {
-		t.Fatalf("unexpected batch state: %+v", got)
-	}
-	if got.NormalisedBalance.Cmp(big.NewInt(777)) != 0 || got.LastUpdatedBlockNumber.Cmp(big.NewInt(999)) != 0 {
-		t.Fatalf("unexpected batch balances: %+v", got)
-	}
-}
-
-func TestEstimateGas(t *testing.T) {
-	c, _ := newScriptedClient(t, func(method string, params []json.RawMessage) (any, bool) {
-		if method != "eth_estimateGas" {
-			return nil, true
-		}
-		to, data := callParams(t, params)
-		if to != common.HexToAddress(testPostage) {
-			t.Errorf("estimateGas to %s", to.Hex())
-		}
-		if len(data) < 4 {
-			t.Errorf("estimateGas calldata too short")
-		}
-		return "0x5208", false
-	})
-	got, err := c.EstimateGas(context.Background(), common.HexToAddress(testPostage), []byte{0x01, 0x02, 0x03, 0x04})
-	if err != nil {
-		t.Fatalf("EstimateGas: %v", err)
-	}
-	if got != 21000 {
-		t.Fatalf("unexpected gas: %d", got)
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			c, srv := newScriptedClient(t, func(string, []json.RawMessage) (any, bool) {
+				return nil, true
+			})
+			srv.chainID = "0x1"
+			if err := op.fn(c); err != ErrChainIDMismatch {
+				t.Fatalf("want ErrChainIDMismatch, got %v", err)
+			}
+			if n := len(srv.callsFor("eth_chainId")); n != 1 {
+				t.Fatalf("want exactly one chain-id check, got %d", n)
+			}
+		})
 	}
 }
 
@@ -399,16 +675,29 @@ func TestEstimateGas(t *testing.T) {
 // Receipts and BatchCreated
 // ---------------------------------------------------------------------------
 
-func batchCreatedLog(t testing.TB, batchID [32]byte, owner common.Address, depth, bucketDepth uint8, immutable bool, total, norm *big.Int) types.Log {
+func receiptJSON(tx common.Hash, block uint64, status uint8, logs []any) map[string]any {
+	if logs == nil {
+		logs = []any{}
+	}
+	return map[string]any{
+		"transactionHash": tx.Hex(),
+		"blockNumber":     hexQuantity(block),
+		"status":          hexQuantity(uint64(status)),
+		"logs":            logs,
+	}
+}
+
+func handBatchCreatedLog(t testing.TB, batchID [32]byte, owner common.Address, depth, bucketDepth uint8, immutable bool, total, norm *big.Int) types.Log {
 	t.Helper()
-	ev := postageABI.Events["BatchCreated"]
-	data, err := ev.Inputs.NonIndexed().Pack(total, norm, owner, depth, bucketDepth, immutable)
+	dataHex := "0x" + wordBig(total) + wordBig(norm) + wordAddress(owner) +
+		wordUint(uint64(depth)) + wordUint(uint64(bucketDepth)) + wordBool(immutable)
+	data, err := hexutil.Decode(dataHex)
 	if err != nil {
-		t.Fatalf("pack BatchCreated: %v", err)
+		t.Fatalf("decode hand-authored event data: %v", err)
 	}
 	return types.Log{
 		Address:     common.HexToAddress(testPostage),
-		Topics:      []common.Hash{ev.ID, common.BytesToHash(batchID[:])},
+		Topics:      []common.Hash{common.HexToHash("0x" + topicBatchCreated), common.BytesToHash(batchID[:])},
 		Data:        data,
 		BlockNumber: 300,
 		TxHash:      common.HexToHash("0xabc"),
@@ -436,24 +725,14 @@ func rpcLogJSON(t testing.TB, l types.Log) map[string]any {
 func TestReceiptSuccessDecodesBatchCreated(t *testing.T) {
 	batchID := [32]byte{7, 7, 7}
 	owner := common.HexToAddress(testOwnerStr)
-	log := batchCreatedLog(t, batchID, owner, 20, 16, true, big.NewInt(1000), big.NewInt(900))
+	log := handBatchCreatedLog(t, batchID, owner, 20, 16, true, big.NewInt(1000), big.NewInt(900))
 	txHash := common.HexToHash("0xfeed")
 
-	c, _ := newScriptedClient(t, func(method string, params []json.RawMessage) (any, bool) {
-		if method != "eth_getTransactionReceipt" {
-			return nil, true
+	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_getTransactionReceipt" {
+			return receiptJSON(txHash, 300, 1, []any{rpcLogJSON(t, log)}), false
 		}
-		var sent string
-		_ = json.Unmarshal(params[0], &sent)
-		if common.HexToHash(sent) != txHash {
-			t.Errorf("receipt requested for %s", sent)
-		}
-		return map[string]any{
-			"transactionHash": txHash.Hex(),
-			"blockNumber":     hexutil.Uint64(300),
-			"status":          "0x1",
-			"logs":            []any{rpcLogJSON(t, log)},
-		}, false
+		return nil, true
 	})
 
 	state, err := c.Receipt(context.Background(), txHash)
@@ -462,6 +741,9 @@ func TestReceiptSuccessDecodesBatchCreated(t *testing.T) {
 	}
 	if state.Status != ReceiptSuccess {
 		t.Fatalf("want success, got %v", state.Status)
+	}
+	if state.TxHash != txHash {
+		t.Fatalf("receipt tx hash = %s, want %s", state.TxHash, txHash)
 	}
 	if state.BlockNumber != 300 || len(state.Logs) != 1 {
 		t.Fatalf("unexpected receipt state: %+v", state)
@@ -479,20 +761,18 @@ func TestReceiptSuccessDecodesBatchCreated(t *testing.T) {
 	if created.TotalAmount.Cmp(big.NewInt(1000)) != 0 || created.NormalisedBalance.Cmp(big.NewInt(900)) != 0 {
 		t.Fatalf("unexpected amounts: %+v", created)
 	}
+	if created.Owner != owner || created.Depth != 20 || created.BucketDepth != 16 || !created.Immutable {
+		t.Fatalf("unexpected event fields: %+v", created)
+	}
 }
 
 func TestReceiptReverted(t *testing.T) {
 	txHash := common.HexToHash("0xdead")
 	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
-		if method != "eth_getTransactionReceipt" {
-			return nil, true
+		if method == "eth_getTransactionReceipt" {
+			return receiptJSON(txHash, 301, 0, nil), false
 		}
-		return map[string]any{
-			"transactionHash": txHash.Hex(),
-			"blockNumber":     hexutil.Uint64(301),
-			"status":          "0x0",
-			"logs":            []any{},
-		}, false
+		return nil, true
 	})
 	state, err := c.Receipt(context.Background(), txHash)
 	if err != nil {
@@ -500,6 +780,40 @@ func TestReceiptReverted(t *testing.T) {
 	}
 	if state.Status != ReceiptReverted || len(state.Logs) != 0 {
 		t.Fatalf("want reverted with no logs, got %+v", state)
+	}
+	if state.BlockNumber != 301 {
+		t.Fatalf("reverted block number = %d, want 301", state.BlockNumber)
+	}
+}
+
+func TestReceiptRejectsMalformed(t *testing.T) {
+	tx := common.HexToHash("0xfeed")
+	other := common.HexToHash("0xbeef")
+	cases := []struct {
+		name   string
+		result any
+	}{
+		{"empty object", map[string]any{}},
+		{"missing status", map[string]any{"transactionHash": tx.Hex(), "blockNumber": "0x12c"}},
+		{"missing transaction hash", map[string]any{"blockNumber": "0x12c", "status": "0x1"}},
+		{"missing block number", map[string]any{"transactionHash": tx.Hex(), "status": "0x1"}},
+		{"null status", map[string]any{"transactionHash": tx.Hex(), "blockNumber": "0x12c", "status": nil}},
+		{"null block number", map[string]any{"transactionHash": tx.Hex(), "blockNumber": nil, "status": "0x1"}},
+		{"null transaction hash", map[string]any{"transactionHash": nil, "blockNumber": "0x12c", "status": "0x1"}},
+		{"mismatched transaction hash", map[string]any{"transactionHash": other.Hex(), "blockNumber": "0x12c", "status": "0x1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+				if method == "eth_getTransactionReceipt" {
+					return tc.result, false
+				}
+				return nil, true
+			})
+			if _, err := c.Receipt(context.Background(), tx); err != ErrRPCBadResponse {
+				t.Fatalf("want ErrRPCBadResponse, got %v", err)
+			}
+		})
 	}
 }
 
@@ -514,32 +828,66 @@ func TestReceiptPendingTimesOut(t *testing.T) {
 	if err != ErrReceiptTimeout {
 		t.Fatalf("want ErrReceiptTimeout, got %v", err)
 	}
-	if srv.count() < 2 {
-		t.Fatalf("expected repeated polling, got %d calls", srv.count())
+	if n := len(srv.callsFor("eth_getTransactionReceipt")); n < 2 {
+		t.Fatalf("expected repeated polling, got %d calls", n)
+	}
+}
+
+func TestReceiptHonoursCallerDeadline(t *testing.T) {
+	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_getTransactionReceipt" {
+			return nil, false
+		}
+		return nil, true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err := c.Receipt(ctx, common.HexToHash("0x01"))
+	if errors.Is(err, ErrReceiptTimeout) {
+		t.Fatal("client-owned receipt timeout must not be reported when the caller deadline fired")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want caller context deadline error, got %v", err)
+	}
+}
+
+func TestReceiptHonoursCallerCancellation(t *testing.T) {
+	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_getTransactionReceipt" {
+			return nil, false
+		}
+		return nil, true
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	defer cancel()
+	_, err := c.Receipt(ctx, common.HexToHash("0x01"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want caller context cancellation, got %v", err)
 	}
 }
 
 func TestDecodeBatchCreatedStrict(t *testing.T) {
 	batchID := [32]byte{5}
 	owner := common.HexToAddress(testOwnerStr)
-	log := batchCreatedLog(t, batchID, owner, 20, 16, true, big.NewInt(1), big.NewInt(1))
+	log := handBatchCreatedLog(t, batchID, owner, 20, 16, true, big.NewInt(1), big.NewInt(1))
 	c := clientForURL(t, testRPCURL)
 
-	// Wrong contract address: never accepted.
 	wrongContract := log
 	wrongContract.Address = common.HexToAddress("0x3333333333333333333333333333333333333333")
 	if _, err := c.DecodeBatchCreated([]types.Log{wrongContract}, BatchCreatedExpectation{Owner: owner, Depth: 20, BucketDepth: 16, Immutable: true}); err != ErrBatchCreatedNotFound {
 		t.Fatalf("wrong contract: want ErrBatchCreatedNotFound, got %v", err)
 	}
 
-	// Wrong event topic: never accepted.
 	wrongTopic := log
 	wrongTopic.Topics = []common.Hash{common.HexToHash("0x1234")}
 	if _, err := c.DecodeBatchCreated([]types.Log{wrongTopic}, BatchCreatedExpectation{Owner: owner, Depth: 20, BucketDepth: 16, Immutable: true}); err != ErrBatchCreatedNotFound {
 		t.Fatalf("wrong topic: want ErrBatchCreatedNotFound, got %v", err)
 	}
 
-	// Field mismatches are rejected, not silently skipped.
 	for _, tc := range []struct {
 		name string
 		exp  BatchCreatedExpectation
@@ -554,7 +902,6 @@ func TestDecodeBatchCreatedStrict(t *testing.T) {
 		}
 	}
 
-	// Exact match decodes.
 	got, err := c.DecodeBatchCreated([]types.Log{log}, BatchCreatedExpectation{Owner: owner, Depth: 20, BucketDepth: 16, Immutable: true})
 	if err != nil {
 		t.Fatalf("matching log rejected: %v", err)
@@ -568,15 +915,50 @@ func TestDecodeBatchCreatedStrict(t *testing.T) {
 // RPC hardening
 // ---------------------------------------------------------------------------
 
+func TestRPCEnvelopeValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr error
+	}{
+		{"wrong jsonrpc version", `{"jsonrpc":"1.0","id":1,"result":"0x1"}`, ErrRPCBadResponse},
+		{"missing jsonrpc", `{"id":1,"result":"0x1"}`, ErrRPCBadResponse},
+		{"both result and error", `{"jsonrpc":"2.0","id":1,"result":"0x1","error":{"code":-1,"message":"x"}}`, ErrRPCBadResponse},
+		{"neither result nor error", `{"jsonrpc":"2.0","id":1}`, ErrRPCBadResponse},
+		{"null error only", `{"jsonrpc":"2.0","id":1,"error":null}`, ErrRPCBadResponse},
+		{"null success", `{"jsonrpc":"2.0","id":1,"result":null}`, ErrRPCBadResponse},
+		{"error envelope", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}`, ErrRPCError},
+		{"malformed json", `not json`, ErrRPCBadResponse},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+			c := clientForURL(t, ts.URL)
+			if _, err := c.ChainID(context.Background()); err != tc.wantErr {
+				t.Fatalf("want %v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestRPCErrorIsFixedAndDataFree(t *testing.T) {
-	c, _ := newScriptedClient(t, func(string, []json.RawMessage) (any, bool) {
-		return nil, true
-	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"scripted failure"}}`)
+	}))
+	defer ts.Close()
+	c := clientForURL(t, ts.URL)
 	_, err := c.ChainID(context.Background())
 	if err != ErrRPCError {
 		t.Fatalf("want ErrRPCError, got %v", err)
 	}
-	if strings.Contains(err.Error(), testRPCURL) || strings.Contains(err.Error(), "scripted failure") {
+	if strings.Contains(err.Error(), "scripted failure") || strings.Contains(err.Error(), ts.URL) {
 		t.Fatalf("error leaked RPC detail: %v", err)
 	}
 }
@@ -595,10 +977,11 @@ func TestRPCBoundedResponse(t *testing.T) {
 	}
 }
 
-func TestRPCRejectsBadIDAndQuantity(t *testing.T) {
-	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
-		return "0x01", false // canonical quantities have no leading zero
+func TestRPCRejectsNonCanonicalQuantity(t *testing.T) {
+	c, srv := newScriptedClient(t, func(string, []json.RawMessage) (any, bool) {
+		return nil, true
 	})
+	srv.chainID = "0x01" // canonical quantities have no leading zero
 	if _, err := c.ChainID(context.Background()); err != ErrRPCBadResponse {
 		t.Fatalf("non-canonical quantity: want ErrRPCBadResponse, got %v", err)
 	}
@@ -628,10 +1011,57 @@ func TestRPCHonoursCancellation(t *testing.T) {
 	c := clientForURL(t, ts.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	if _, err := c.ChainID(ctx); err == nil {
-		t.Fatal("cancelled request must fail")
+	if _, err := c.ChainID(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled request must return the caller error, got %v", err)
 	}
 	ts.CloseClientConnections()
+}
+
+func TestRequestSizeBound(t *testing.T) {
+	c, srv := newScriptedClient(t, func(string, []json.RawMessage) (any, bool) {
+		return nil, true
+	})
+	_, err := c.EstimateGas(context.Background(), common.HexToAddress(testOwnerStr),
+		common.HexToAddress(testPostage), make([]byte, maxRPCRequestBytes+1))
+	if err != ErrRPCRequestTooLarge {
+		t.Fatalf("want ErrRPCRequestTooLarge, got %v", err)
+	}
+	if n := len(srv.callsFor("eth_estimateGas")); n != 0 {
+		t.Fatalf("oversized request must not be sent, got %d calls", n)
+	}
+}
+
+func TestNewClientClonesEndpoint(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		got string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"`+hexQuantity(testChainID)+`"}`)
+	}))
+	defer ts.Close()
+
+	endpoint := mustURL(t, ts.URL+"/original")
+	cfg := testChainConfig(ts.URL)
+	cfg.RPCURL = endpoint
+	c, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	endpoint.Path = "/mutated"
+
+	if _, err := c.ChainID(context.Background()); err != nil {
+		t.Fatalf("ChainID: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got != "/original" {
+		t.Fatalf("endpoint was not cloned: request hit %q, want /original", got)
+	}
 }
 
 func TestNewClientRejectsInvalidConfig(t *testing.T) {

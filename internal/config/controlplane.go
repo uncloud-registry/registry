@@ -13,6 +13,7 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -291,7 +292,7 @@ func loadChainConfig(cfg *ControlPlaneConfig) error {
 	}
 	if raw := trimmedEnv(envChainBlockTime); raw != "" {
 		secs, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
+		if err != nil || secs == 0 || secs > uint64(math.MaxInt64/int64(time.Second)) {
 			return fmt.Errorf("CONTROLPLANE_CHAIN_BLOCK_TIME_SECONDS must be a positive integer number of seconds")
 		}
 		cfg.ChainBlockTime = time.Duration(secs) * time.Second
@@ -931,15 +932,13 @@ func (c *ControlPlaneConfig) validateTermination() error {
 	return nil
 }
 
-// validateChain validates the postage-chain configuration. Production requires
-// the whole block; development may omit it entirely for local runs, but a
-// partial block always fails closed. Addresses are canonical, timings positive,
-// and the gas margin inside (0, 10000] before any RPC call.
+// validateChain validates the postage-chain configuration. An entirely absent
+// block is valid in BOTH modes for now: the shipped Compose files provide no
+// chain block and the chain client is not wired into startup yet. Any partial
+// block always fails closed, and a complete block keeps every strict check
+// (canonical addresses, positive timings, gas margin in (0, 10000]).
 func (c *ControlPlaneConfig) validateChain() error {
 	if !c.chainConfigured() {
-		if c.Mode == ModeProduction {
-			return fmt.Errorf("%s is required in production: configure the postage chain", envChainID)
-		}
 		return nil
 	}
 	if c.ChainID == 0 {
@@ -979,7 +978,8 @@ func (c *ControlPlaneConfig) validateChain() error {
 }
 
 // chainConfigured reports whether any chain knob was set. It distinguishes an
-// entirely absent (allowed in development) block from a partial one.
+// entirely absent block (allowed in both modes while the client is unwired)
+// from a partial one (always rejected).
 func (c *ControlPlaneConfig) chainConfigured() bool {
 	return c.ChainID != 0 || c.ChainName != "" || c.ChainRPCURL != "" ||
 		c.ChainBZZToken != (common.Address{}) || c.ChainPostageContract != (common.Address{}) ||
@@ -1031,6 +1031,9 @@ func validateChainURL(name, raw string) error {
 	}
 	if u.User != nil {
 		return fmt.Errorf("%s must not contain userinfo", name)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%s must not contain a fragment", name)
 	}
 	return nil
 }

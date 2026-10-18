@@ -29,6 +29,9 @@ var (
 // decoding.
 const maxRPCResponseBytes = 4 << 20
 
+// maxRPCRequestBytes bounds an outbound JSON-RPC request before it is sent.
+const maxRPCRequestBytes = 1 << 20
+
 // defaultRPCTimeout bounds a call whose context carries no deadline.
 const defaultRPCTimeout = 30 * time.Second
 
@@ -39,6 +42,7 @@ var (
 	ErrRPCUnavailable       = errors.New("chain: rpc unavailable")
 	ErrRPCBadResponse       = errors.New("chain: malformed rpc response")
 	ErrRPCResponseTooLarge  = errors.New("chain: rpc response too large")
+	ErrRPCRequestTooLarge   = errors.New("chain: rpc request too large")
 	ErrChainIDMismatch      = errors.New("chain: rpc chain id does not match configuration")
 	ErrReceiptTimeout       = errors.New("chain: receipt not available before timeout")
 	ErrBatchCreatedNotFound = errors.New("chain: BatchCreated event not found")
@@ -51,6 +55,7 @@ var (
 // Client is the bounded JSON-RPC read client. It is safe for concurrent use.
 type Client struct {
 	cfg               Config
+	endpoint          string
 	postage           common.Address
 	bzz               common.Address
 	batchCreatedTopic common.Hash
@@ -59,13 +64,16 @@ type Client struct {
 }
 
 // NewClient validates cfg and returns a read client. It dials nothing; the
-// first call opens a connection lazily.
+// first call opens a connection lazily. The validated endpoint is captured as
+// an immutable string so later mutation of the caller's URL cannot change
+// where requests go or race with calls.
 func NewClient(cfg Config) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &Client{
 		cfg:               cfg,
+		endpoint:          cfg.RPCURL.String(),
 		postage:           cfg.PostageContract,
 		bzz:               cfg.BZZToken,
 		batchCreatedTopic: postageABI.Events["BatchCreated"].ID,
@@ -189,28 +197,37 @@ type rpcRequest struct {
 	JSONRPC string `json:"jsonrpc"`
 	ID      uint64 `json:"id"`
 	Method  string `json:"method"`
-	Params  []any  `json:"params"`
+	// Params is omitted entirely for no-argument methods, matching go-ethereum
+	// and Bee (which send no "params" key rather than "params":null).
+	Params []any `json:"params,omitempty"`
 }
 
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
+// rpcResponse keeps the raw result and error so presence (absent / null /
+// non-null) is observable; go-ethereum/Bee send exactly one of them.
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Result  json.RawMessage `json:"result"`
-	Error   *rpcError       `json:"error"`
+	Error   json.RawMessage `json:"error"`
 }
 
-type callMsg struct {
-	To   common.Address `json:"to"`
-	Data hexutil.Bytes  `json:"data"`
+// callObject is the canonical eth_call transaction object: "to" + "input".
+type callObject struct {
+	To    common.Address `json:"to"`
+	Input hexutil.Bytes  `json:"input"`
+}
+
+// estimateGasObject is the canonical eth_estimateGas transaction object. It
+// carries the funding/sender address as "from" and is sent on its own, with no
+// trailing "latest" block tag.
+type estimateGasObject struct {
+	From  common.Address `json:"from"`
+	To    common.Address `json:"to"`
+	Input hexutil.Bytes  `json:"input"`
 }
 
 // call performs one bounded, cancellable JSON-RPC request and returns the raw
-// result. The response body is read through a hard size limit before parsing.
+// result. The outbound body and inbound response are hard-bounded before use.
 func (c *Client) call(ctx context.Context, method string, params []any) (json.RawMessage, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -223,7 +240,10 @@ func (c *Client) call(ctx context.Context, method string, params []any) (json.Ra
 	if err != nil {
 		return nil, ErrRPCBadResponse
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.RPCURL.String(), bytes.NewReader(body))
+	if len(body) > maxRPCRequestBytes {
+		return nil, ErrRPCRequestTooLarge
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, errInvalidConfig
 	}
@@ -250,14 +270,20 @@ func (c *Client) call(ctx context.Context, method string, params []any) (json.Ra
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, ErrRPCBadResponse
 	}
-	if env.Error != nil {
-		return nil, ErrRPCError
+	if env.JSONRPC != "2.0" {
+		return nil, ErrRPCBadResponse
+	}
+	hasResult := len(env.Result) > 0
+	hasError := len(env.Error) > 0 && !isNullResult(env.Error)
+	if hasResult == hasError {
+		// Both present, or neither present: not a valid single-result envelope.
+		return nil, ErrRPCBadResponse
 	}
 	if !jsonIDEquals(env.ID, id) {
 		return nil, ErrRPCBadResponse
 	}
-	if len(env.Result) == 0 {
-		return nil, ErrRPCBadResponse
+	if hasError {
+		return nil, ErrRPCError
 	}
 	return env.Result, nil
 }
@@ -299,15 +325,25 @@ func parseQuantity(raw json.RawMessage) (*big.Int, error) {
 }
 
 func (c *Client) ethCall(ctx context.Context, to common.Address, data []byte) ([]byte, error) {
-	raw, err := c.call(ctx, "eth_call", []any{callMsg{To: to, Data: data}, "latest"})
+	raw, err := c.call(ctx, "eth_call", []any{callObject{To: to, Input: data}, "latest"})
 	if err != nil {
 		return nil, err
+	}
+	if isNullResult(raw) {
+		return nil, ErrRPCBadResponse
 	}
 	var out hexutil.Bytes
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, ErrRPCBadResponse
 	}
 	return out, nil
+}
+
+// verifyChain proves the endpoint serves the configured chain before any other
+// data from it is trusted. Every public operation calls it exactly once.
+func (c *Client) verifyChain(ctx context.Context) error {
+	_, err := c.ChainID(ctx)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +369,7 @@ func (c *Client) ChainID(ctx context.Context) (uint64, error) {
 // Economics reads lastPrice, minimumValidityBlocks, paused, and the current
 // block, after verifying the RPC endpoint serves the configured chain.
 func (c *Client) Economics(ctx context.Context) (Economics, error) {
-	if _, err := c.ChainID(ctx); err != nil {
+	if err := c.verifyChain(ctx); err != nil {
 		return Economics{}, err
 	}
 	lastPrice, err := c.uint64Property(ctx, "lastPrice")
@@ -417,6 +453,9 @@ func (c *Client) currentBlock(ctx context.Context) (uint64, error) {
 
 // Balances reads the native gas balance and the ERC-20 BZZ balance of owner.
 func (c *Client) Balances(ctx context.Context, owner common.Address) (Balances, error) {
+	if err := c.verifyChain(ctx); err != nil {
+		return Balances{}, err
+	}
 	nativeRaw, err := c.call(ctx, "eth_getBalance", []any{owner, "latest"})
 	if err != nil {
 		return Balances{}, err
@@ -446,6 +485,9 @@ func (c *Client) Balances(ctx context.Context, owner common.Address) (Balances, 
 
 // Batch reads batches(bytes32) for id.
 func (c *Client) Batch(ctx context.Context, id [32]byte) (BatchState, error) {
+	if err := c.verifyChain(ctx); err != nil {
+		return BatchState{}, err
+	}
 	calldata, err := postageABI.Pack("batches", common.BytesToHash(id[:]))
 	if err != nil {
 		return BatchState{}, ErrRPCBadResponse
@@ -475,9 +517,13 @@ func (c *Client) Batch(ctx context.Context, id [32]byte) (BatchState, error) {
 	}, nil
 }
 
-// EstimateGas estimates gas for a call to to with data via eth_estimateGas.
-func (c *Client) EstimateGas(ctx context.Context, to common.Address, data []byte) (uint64, error) {
-	raw, err := c.call(ctx, "eth_estimateGas", []any{callMsg{To: to, Data: data}, "latest"})
+// EstimateGas estimates gas for a call from the funding/sender address to to
+// with data via eth_estimateGas.
+func (c *Client) EstimateGas(ctx context.Context, from common.Address, to common.Address, data []byte) (uint64, error) {
+	if err := c.verifyChain(ctx); err != nil {
+		return 0, err
+	}
+	raw, err := c.call(ctx, "eth_estimateGas", []any{estimateGasObject{From: from, To: to, Input: data}})
 	if err != nil {
 		return 0, err
 	}
@@ -495,11 +541,18 @@ func (c *Client) EstimateGas(ctx context.Context, to common.Address, data []byte
 // Receipts
 // ---------------------------------------------------------------------------
 
-// Receipt polls eth_getTransactionReceipt until the configured timeout. A null
-// result is pending; a successful receipt carries its logs; a reverted receipt
-// carries none.
+// Receipt verifies the chain id once, then polls eth_getTransactionReceipt
+// until the client-owned timeout. A null result is pending; a successful
+// receipt carries its logs; a reverted receipt carries none. A caller
+// cancellation or deadline is returned as the caller's context error, never as
+// ErrReceiptTimeout.
 func (c *Client) Receipt(ctx context.Context, tx common.Hash) (ReceiptState, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.ReceiptTimeout)
+	parent := ctx
+	if err := c.verifyChain(parent); err != nil {
+		return ReceiptState{}, err
+	}
+
+	ctx, cancel := context.WithTimeout(parent, c.cfg.ReceiptTimeout)
 	defer cancel()
 
 	interval := c.cfg.BlockTime / 2
@@ -513,6 +566,9 @@ func (c *Client) Receipt(ctx context.Context, tx common.Hash) (ReceiptState, err
 	for {
 		raw, err := c.call(ctx, "eth_getTransactionReceipt", []any{tx})
 		if err != nil {
+			if parentErr := parent.Err(); parentErr != nil {
+				return ReceiptState{}, parentErr
+			}
 			if ctx.Err() != nil {
 				return ReceiptState{}, ErrReceiptTimeout
 			}
@@ -521,12 +577,15 @@ func (c *Client) Receipt(ctx context.Context, tx common.Hash) (ReceiptState, err
 		if isNullResult(raw) {
 			select {
 			case <-ctx.Done():
+				if parentErr := parent.Err(); parentErr != nil {
+					return ReceiptState{}, parentErr
+				}
 				return ReceiptState{}, ErrReceiptTimeout
 			case <-time.After(interval):
 			}
 			continue
 		}
-		return decodeReceipt(raw)
+		return decodeReceipt(raw, tx)
 	}
 }
 
@@ -547,19 +606,41 @@ type rpcLog struct {
 }
 
 type rpcReceipt struct {
-	TxHash      common.Hash    `json:"transactionHash"`
-	BlockNumber hexutil.Uint64 `json:"blockNumber"`
-	Status      hexutil.Uint64 `json:"status"`
-	Logs        []rpcLog       `json:"logs"`
+	TxHash      json.RawMessage `json:"transactionHash"`
+	BlockNumber json.RawMessage `json:"blockNumber"`
+	Status      json.RawMessage `json:"status"`
+	Logs        []rpcLog        `json:"logs"`
 }
 
-func decodeReceipt(raw json.RawMessage) (ReceiptState, error) {
+// decodeReceipt requires the transaction hash, block number, and status to be
+// present and non-null, and requires the returned hash to equal the requested
+// one. A successful receipt (status 1) carries its logs; a reverted receipt
+// (status 0) carries none; any other status is malformed.
+func decodeReceipt(raw json.RawMessage, want common.Hash) (ReceiptState, error) {
 	var r rpcReceipt
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return ReceiptState{}, ErrRPCBadResponse
 	}
-	tx := common.Hash(r.TxHash)
-	switch uint64(r.Status) {
+	if !receiptFieldPresent(r.TxHash) || !receiptFieldPresent(r.BlockNumber) || !receiptFieldPresent(r.Status) {
+		return ReceiptState{}, ErrRPCBadResponse
+	}
+	var gotTx common.Hash
+	if err := json.Unmarshal(r.TxHash, &gotTx); err != nil {
+		return ReceiptState{}, ErrRPCBadResponse
+	}
+	if gotTx != want {
+		return ReceiptState{}, ErrRPCBadResponse
+	}
+	block, err := parseQuantity(r.BlockNumber)
+	if err != nil || !block.IsUint64() {
+		return ReceiptState{}, ErrRPCBadResponse
+	}
+	status, err := parseQuantity(r.Status)
+	if err != nil || !status.IsUint64() {
+		return ReceiptState{}, ErrRPCBadResponse
+	}
+
+	switch status.Uint64() {
 	case 1:
 		logs := make([]types.Log, 0, len(r.Logs))
 		for _, l := range r.Logs {
@@ -575,12 +656,18 @@ func decodeReceipt(raw json.RawMessage) (ReceiptState, error) {
 				Removed:     l.Removed,
 			})
 		}
-		return ReceiptState{Status: ReceiptSuccess, TxHash: tx, BlockNumber: uint64(r.BlockNumber), Logs: logs}, nil
+		return ReceiptState{Status: ReceiptSuccess, TxHash: gotTx, BlockNumber: block.Uint64(), Logs: logs}, nil
 	case 0:
-		return ReceiptState{Status: ReceiptReverted, TxHash: tx, BlockNumber: uint64(r.BlockNumber)}, nil
+		return ReceiptState{Status: ReceiptReverted, TxHash: gotTx, BlockNumber: block.Uint64()}, nil
 	default:
 		return ReceiptState{}, ErrRPCBadResponse
 	}
+}
+
+// receiptFieldPresent reports whether a raw JSON field was present and not the
+// JSON null literal.
+func receiptFieldPresent(raw json.RawMessage) bool {
+	return len(raw) > 0 && !isNullResult(raw)
 }
 
 // DecodeBatchCreated finds a BatchCreated event emitted by the configured
