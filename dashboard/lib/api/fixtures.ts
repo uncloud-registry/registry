@@ -11,7 +11,7 @@ import { parseSchema } from "./types";
 import type { ErrorEnvelope } from "./types";
 
 export const authenticatedSession = parseSchema("Session", sessionJson.authenticatedSession);
-export const sessionUser = sessionJson.sessionUser;
+export const sessionUser = parseSchema("User", sessionJson.sessionUser);
 
 export const mainnetChain = parseSchema("Chain", chainJson.mainnetChain);
 export const sepoliaChain = parseSchema("Chain", chainJson.sepoliaChain);

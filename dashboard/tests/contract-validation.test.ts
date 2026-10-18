@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   authenticatedSession,
@@ -6,6 +8,7 @@ import {
   registryQuote,
   registrySummary,
   sentInvite,
+  sessionUser,
 } from "../lib/api/fixtures";
 import {
   ContractValidationError,
@@ -17,6 +20,10 @@ import {
   parseRequest,
   parseSchema,
 } from "../lib/api/types";
+import type { User } from "../lib/api/types";
+
+const fixturesSource = readFileSync(join(process.cwd(), "lib", "api", "fixtures.ts"), "utf8");
+const generatedTypesSource = readFileSync(join(process.cwd(), "lib", "api", "types.ts"), "utf8");
 
 describe("DecimalString", () => {
   it("accepts canonical base-unit decimal strings without numeric conversion", () => {
@@ -125,6 +132,88 @@ describe("generated schema validator", () => {
         createdAt: "not-a-date",
       }),
     ).toThrow(/format/);
+  });
+});
+
+describe("sessionUser fixture", () => {
+  it("is exported only after parsing through the generated User schema", () => {
+    expect(fixturesSource).toContain('parseSchema("User", sessionJson.sessionUser)');
+    expect(fixturesSource).not.toMatch(
+      /export const sessionUser\s*=\s*sessionJson\.sessionUser\s*;/,
+    );
+  });
+
+  it("exposes a validated User equal to the session's user", () => {
+    const user: User = sessionUser;
+    expect(isSchema("User", user)).toBe(true);
+    expect(user).toEqual(authenticatedSession.user);
+  });
+});
+
+describe("closed-object own-property semantics", () => {
+  it("rejects own constructor and toString extra keys", () => {
+    expect(() =>
+      parseSchema("RegistrySummary", { ...registrySummary, constructor: "x" }),
+    ).toThrow(/additionalProperties/);
+    expect(() =>
+      parseSchema("RegistrySummary", { ...registrySummary, toString: "x" }),
+    ).toThrow(/additionalProperties/);
+  });
+
+  it("rejects a safely-created own __proto__ extra key", () => {
+    const value: Record<string, unknown> = { ...registrySummary };
+    Object.defineProperty(value, "__proto__", {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(Object.prototype.hasOwnProperty.call(value, "__proto__")).toBe(true);
+    expect(() => parseSchema("RegistrySummary", value)).toThrow(/additionalProperties/);
+  });
+
+  it("does not let an inherited property satisfy required", () => {
+    const value = Object.assign(Object.create({ slug: "inherited" }), registrySummary) as Record<
+      string,
+      unknown
+    >;
+    delete value.slug;
+    expect(Object.prototype.hasOwnProperty.call(value, "slug")).toBe(false);
+    expect("slug" in value).toBe(true);
+    expect(() => parseSchema("RegistrySummary", value)).toThrow(/required/);
+  });
+});
+
+describe("int64 format", () => {
+  it("emits format int64 into the generated schema descriptors", () => {
+    expect(generatedTypesSource).toContain('"format":"int64"');
+  });
+
+  it("rejects non-safe int64 wire numbers in response DTOs", () => {
+    expect(() => parseSchema("User", { ...sessionUser, id: 2 ** 53 })).toThrow(/int64/);
+    expect(() => parseSchema("RegistryQuote", { ...registryQuote, sizeBytes: 1e20 })).toThrow(
+      /int64/,
+    );
+    expect(() => parseSchema("RegistryQuote", { ...registryQuote, blocks: -(2 ** 53) })).toThrow(
+      ContractValidationError,
+    );
+  });
+
+  it("accepts safe int64 values and preserves minimum bounds", () => {
+    expect(isSchema("User", { ...sessionUser, id: Number.MAX_SAFE_INTEGER })).toBe(true);
+    expect(() => parseSchema("User", { ...sessionUser, id: 0 })).toThrow(/minimum/);
+  });
+
+  it("rejects non-safe int64 values through request parsers", () => {
+    const base = {
+      name: "media",
+      mode: "dedicated",
+      durationDays: 30,
+      redundancy: "medium",
+    };
+    expect(isRequest("createRepository", { ...base, sizeBytes: 2 ** 53 })).toBe(false);
+    expect(() => parseRequest("createRepository", { ...base, sizeBytes: 2 ** 53 })).toThrow(/int64/);
+    expect(() => parseRequest("createRepository", { ...base, sizeBytes: 1e20 })).toThrow(/int64/);
   });
 });
 

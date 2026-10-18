@@ -18,6 +18,7 @@ export type SchemaSpec =
   | {
       readonly kind: "number";
       readonly integer: boolean;
+      readonly format?: string;
       readonly minimum?: number;
       readonly maximum?: number;
       readonly enum?: readonly number[];
@@ -54,6 +55,10 @@ function invalid(keyword: string, path: string, detail: string): never {
 
 function isRecord(value: unknown): value is { [key: string]: unknown } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(target: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(target, key);
 }
 
 const DATE_TIME_PATTERN =
@@ -111,6 +116,9 @@ function checkNumber(
   if (spec.integer && !Number.isInteger(value)) {
     invalid("format", path, "expected integer");
   }
+  if (spec.format === "int64" && !Number.isSafeInteger(value)) {
+    invalid("int64", path, "expected a safely representable signed 64-bit integer");
+  }
   if (spec.enum !== undefined && !spec.enum.includes(value)) {
     invalid("enum", path, "value not allowed");
   }
@@ -146,17 +154,17 @@ function checkObject(
   if (!isRecord(value)) invalid("type", path, "expected object");
   const properties = spec.properties;
   for (const key of spec.required) {
-    if (!(key in value)) {
+    if (!hasOwn(value, key)) {
       invalid("required", `${path}.${key}`, "missing required property");
     }
   }
   for (const key of Object.keys(value)) {
-    if (!(key in properties)) {
+    if (!hasOwn(properties, key)) {
       invalid("additionalProperties", `${path}.${key}`, "unexpected property");
     }
   }
   for (const [key, propertySchema] of Object.entries(properties)) {
-    if (key in value) validateSpec(propertySchema, value[key], `${path}.${key}`);
+    if (hasOwn(value, key)) validateSpec(propertySchema, value[key], `${path}.${key}`);
   }
   return value;
 }

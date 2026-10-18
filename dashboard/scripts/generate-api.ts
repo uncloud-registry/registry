@@ -289,6 +289,7 @@ function stringSpec(node: JsonSchema): Record<string, unknown> {
 
 function numberSpec(node: JsonSchema, integer: boolean): Record<string, unknown> {
   const spec: Record<string, unknown> = { kind: "number", integer };
+  if (typeof node.format === "string") spec.format = node.format;
   if (typeof node.minimum === "number") spec.minimum = node.minimum;
   if (typeof node.maximum === "number") spec.maximum = node.maximum;
   if (Array.isArray(node.enum)) spec.enum = node.enum;
