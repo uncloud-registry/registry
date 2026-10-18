@@ -1,14 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { errorFixtures } from "../lib/api/fixtures";
 import {
   MockAbortError,
   MockApiClient,
   MockApiError,
+  MockUsageError,
   mockSuccessOperationIds,
 } from "../lib/api/mock";
-import { operationIds } from "../lib/api/types";
+import type { MockBehaviorMap } from "../lib/api/mock";
+import { errorStatusFor, operationIds } from "../lib/api/types";
+import type { OperationId } from "../lib/api/types";
 
 describe("MockApiClient", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("is keyed by exactly the 18 frozen operationIds", () => {
     expect(operationIds).toHaveLength(18);
     expect([...mockSuccessOperationIds].sort()).toEqual([...operationIds].sort());
@@ -56,6 +63,19 @@ describe("MockApiClient", () => {
     await expect(pending).rejects.toBeInstanceOf(MockAbortError);
   });
 
+  it("clears the default latency timer on abort (no leaked handles)", async () => {
+    vi.useFakeTimers();
+    const client = new MockApiClient({ defaultLatencyMs: 60_000 });
+    const controller = new AbortController();
+
+    const pending = client.call("getSession", { signal: controller.signal });
+    expect(vi.getTimerCount()).toBe(1);
+
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(MockAbortError);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("raises retryable and terminal errors from canonical fixtures with mapped statuses", async () => {
     const client = new MockApiClient({
       behaviors: {
@@ -74,6 +94,48 @@ describe("MockApiClient", () => {
     expect(terminal.retryable).toBe(false);
     expect(terminal.status).toBe(400);
     expect(terminal.code).toBe("validation_failed");
+  });
+
+  it("only raises operation-valid errors and maps their exact statuses", async () => {
+    const client = new MockApiClient({
+      behaviors: {
+        startTopUp: { type: "error", code: "quote_expired" },
+        createInvite: { type: "error", code: "transaction_failed" },
+      },
+    });
+
+    expect(errorStatusFor("startTopUp", "quote_expired")).toBe(410);
+    expect(errorStatusFor("createInvite", "transaction_failed")).toBe(502);
+
+    expect((await captureError(client.call("startTopUp"))).status).toBe(410);
+    expect((await captureError(client.call("createInvite"))).status).toBe(502);
+  });
+
+  it("rejects impossible operation/error combinations at compile time", () => {
+    void new MockApiClient({ behaviors: { startTopUp: { type: "success" } } });
+    void new MockApiClient({
+      behaviors: { startTopUp: { type: "error", code: "insufficient_funds" } },
+    });
+    // @ts-expect-error insufficient_funds is not a valid error for createRegistry
+    void new MockApiClient({ behaviors: { createRegistry: { type: "error", code: "insufficient_funds" } } });
+    // @ts-expect-error quote_expired is not a valid error for listRegistries
+    void new MockApiClient({ behaviors: { listRegistries: { type: "error", code: "quote_expired" } } });
+  });
+
+  it("defends at runtime against untyped impossible errors", async () => {
+    const behaviors = {
+      createRegistry: { type: "error", code: "insufficient_funds" },
+    } as unknown as MockBehaviorMap;
+    const client = new MockApiClient({ behaviors });
+
+    await expect(client.call("createRegistry")).rejects.toBeInstanceOf(MockUsageError);
+  });
+
+  it("defends at runtime against unknown operationIds", async () => {
+    const client = new MockApiClient();
+    await expect(client.call("notAnOperation" as OperationId)).rejects.toBeInstanceOf(
+      MockUsageError,
+    );
   });
 });
 

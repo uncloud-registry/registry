@@ -24,14 +24,27 @@ export function findRepoRoot(start: string = discoveryStart()): string {
   }
 }
 
-const CONTRACT_PATH = join(findRepoRoot(), "api", "openapi-v1.json");
-const OUTPUT_PATH = join(findRepoRoot(), "dashboard", "lib", "api", "types.ts");
+const REPO_ROOT = findRepoRoot();
+const CONTRACT_PATH = join(REPO_ROOT, "api", "openapi-v1.json");
+const OUTPUT_PATH = join(REPO_ROOT, "dashboard", "lib", "api", "types.ts");
+const RUNTIME_TEMPLATE_PATH = join(
+  REPO_ROOT,
+  "dashboard",
+  "scripts",
+  "runtime-template.txt",
+);
 
 interface JsonSchema {
   $ref?: string;
   type?: string | string[];
   const?: unknown;
   enum?: unknown[];
+  pattern?: string;
+  format?: string;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
   properties?: Record<string, JsonSchema>;
   required?: string[];
   items?: JsonSchema;
@@ -199,6 +212,17 @@ function collectOperations(doc: OpenApiDocument): OperationMeta[] {
   return operations;
 }
 
+function resolveErrorRef(
+  response: ResponseObject,
+  components: ComponentsObject,
+): JsonSchema | undefined {
+  const target = response.$ref
+    ? (components.responses?.[refName(response.$ref)] ?? response)
+    : response;
+  const schema = target.content?.["application/json"]?.schema;
+  return schema?.$ref ? components.schemas?.[refName(schema.$ref)] : schema;
+}
+
 function collectErrorStatus(doc: OpenApiDocument): Map<string, number> {
   const components = doc.components ?? {};
   const status = new Map<string, number>();
@@ -209,19 +233,36 @@ function collectErrorStatus(doc: OpenApiDocument): Map<string, number> {
       for (const [responseStatus, response] of Object.entries(operation.responses ?? {})) {
         const numeric = Number(responseStatus);
         if (numeric < 400) continue;
-        const ref = response.$ref;
-        const target = ref
-          ? (components.responses?.[refName(ref)] ?? response)
-          : response;
-        const schema = target.content?.["application/json"]?.schema;
-        const resolved =
-          schema?.$ref ? components.schemas?.[refName(schema.$ref)] : schema;
-        const code = resolved?.properties?.error?.properties?.code?.const;
+        const code = resolveErrorRef(response, components)?.properties?.error?.properties?.code
+          ?.const;
         if (typeof code === "string") status.set(code, numeric);
       }
     }
   }
   return status;
+}
+
+function collectOperationErrors(doc: OpenApiDocument): Map<string, [string, string][]> {
+  const components = doc.components ?? {};
+  const errors = new Map<string, [string, string][]>();
+  for (const pathItem of Object.values(doc.paths ?? {})) {
+    for (const [method, rawOperation] of Object.entries(pathItem)) {
+      if (!HTTP_METHODS.includes(method as HttpMethod)) continue;
+      const operation = rawOperation as OperationObject;
+      if (!operation.operationId) continue;
+      const table: [string, string][] = [];
+      for (const [responseStatus, response] of Object.entries(operation.responses ?? {})) {
+        const numeric = Number(responseStatus);
+        if (numeric < 400) continue;
+        const code = resolveErrorRef(response, components)?.properties?.error?.properties?.code
+          ?.const;
+        if (typeof code === "string") table.push([String(numeric), code]);
+      }
+      table.sort((left, right) => Number(left[0]) - Number(right[0]));
+      errors.set(operation.operationId, table);
+    }
+  }
+  return errors;
 }
 
 function collectDecimalFields(schemas: Record<string, JsonSchema>): string[] {
@@ -234,6 +275,90 @@ function collectDecimalFields(schemas: Record<string, JsonSchema>): string[] {
     }
   }
   return fields.sort();
+}
+
+function stringSpec(node: JsonSchema): Record<string, unknown> {
+  const spec: Record<string, unknown> = { kind: "string" };
+  if (typeof node.pattern === "string") spec.pattern = node.pattern;
+  if (typeof node.format === "string") spec.format = node.format;
+  if (typeof node.minLength === "number") spec.minLength = node.minLength;
+  if (typeof node.maxLength === "number") spec.maxLength = node.maxLength;
+  if (Array.isArray(node.enum)) spec.enum = node.enum;
+  return spec;
+}
+
+function numberSpec(node: JsonSchema, integer: boolean): Record<string, unknown> {
+  const spec: Record<string, unknown> = { kind: "number", integer };
+  if (typeof node.minimum === "number") spec.minimum = node.minimum;
+  if (typeof node.maximum === "number") spec.maximum = node.maximum;
+  if (Array.isArray(node.enum)) spec.enum = node.enum;
+  return spec;
+}
+
+function objectSpec(node: JsonSchema): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node.properties ?? {})) {
+    properties[key] = schemaSpec(value);
+  }
+  return {
+    kind: "object",
+    properties,
+    required: node.required ?? [],
+    additionalProperties: false,
+  };
+}
+
+function specForType(type: string | undefined, node: JsonSchema): Record<string, unknown> {
+  switch (type) {
+    case "string":
+      return stringSpec(node);
+    case "integer":
+      return numberSpec(node, true);
+    case "number":
+      return numberSpec(node, false);
+    case "boolean":
+      return { kind: "boolean" };
+    case "null":
+      return { kind: "null" };
+    case "array":
+      return { kind: "array", items: schemaSpec(node.items) };
+    case "object":
+      return objectSpec(node);
+    default:
+      return { kind: "any" };
+  }
+}
+
+function schemaSpec(node: JsonSchema | undefined): Record<string, unknown> {
+  if (!node) return { kind: "any" };
+  if (node.$ref) return { kind: "ref", ref: refName(node.$ref) };
+  if (Array.isArray(node.allOf)) {
+    return { kind: "intersection", members: node.allOf.map((member) => schemaSpec(member)) };
+  }
+  if (Array.isArray(node.oneOf)) {
+    return { kind: "union", members: node.oneOf.map((member) => schemaSpec(member)) };
+  }
+  if (Array.isArray(node.anyOf)) {
+    return { kind: "union", members: node.anyOf.map((member) => schemaSpec(member)) };
+  }
+  if (Array.isArray(node.type)) {
+    return {
+      kind: "union",
+      members: node.type.map((member) => specForType(member, node)),
+    };
+  }
+  if ("const" in node) {
+    if (typeof node.const === "string") return { kind: "string", const: node.const };
+    if (typeof node.const === "boolean") return { kind: "boolean", const: node.const };
+    if (typeof node.const === "number") {
+      return { kind: "number", integer: Number.isInteger(node.const), const: node.const };
+    }
+    if (node.const === null) return { kind: "null" };
+  }
+  if (Array.isArray(node.enum) && node.enum.every((value) => typeof value === "string")) {
+    return { kind: "string", enum: node.enum };
+  }
+  return specForType(node.type, node);
 }
 
 function renderEnum(declaration: EnumDeclaration, schemas: Record<string, JsonSchema>): string[] {
@@ -262,8 +387,12 @@ function renderErrorCode(errorCodes: string[]): string[] {
 function renderSchema(name: string, schema: JsonSchema): string[] {
   const lines: string[] = [];
   if (schema.description) lines.push(`/** ${schema.description} */`);
-  if (name === "DecimalString" || name === "BatchId") {
-    lines.push(`export type ${name} = string;`, "");
+  if (name === "DecimalString") {
+    lines.push(`export type DecimalString = string & { readonly __brand: "DecimalString" };`, "");
+    return lines;
+  }
+  if (name === "BatchId") {
+    lines.push(`export type BatchId = string;`, "");
     return lines;
   }
   const isUnion = schema.oneOf ?? schema.anyOf ?? schema.allOf;
@@ -272,6 +401,44 @@ function renderSchema(name: string, schema: JsonSchema): string[] {
     return lines;
   }
   lines.push(`export interface ${name} ${objectLiteral(schema, 0)}`, "");
+  return lines;
+}
+
+function renderSchemas(
+  schemas: Record<string, JsonSchema>,
+  errorCodes: string[],
+): string[] {
+  const lines: string[] = [];
+  lines.push("export const SCHEMAS: { readonly [K in SchemaName]: SchemaSpec } = {");
+  lines.push(`  ${JSON.stringify("ErrorCode")}: ${JSON.stringify({ kind: "string", enum: errorCodes })},`);
+  for (const [name, schema] of Object.entries(schemas)) {
+    if (name === "ErrorCode") continue;
+    lines.push(`  ${JSON.stringify(name)}: ${JSON.stringify(schemaSpec(schema))},`);
+  }
+  lines.push("};");
+  lines.push("");
+  return lines;
+}
+
+function renderOperationErrors(
+  operations: OperationMeta[],
+  errors: Map<string, [string, string][]>,
+): string[] {
+  const lines: string[] = [];
+  lines.push("export const OPERATION_ERRORS = {");
+  for (const operation of operations) {
+    const table = errors.get(operation.operationId) ?? [];
+    const entries = table
+      .map(([status, code]) => `${JSON.stringify(status)}: ${JSON.stringify(code)}`)
+      .join(", ");
+    lines.push(`  ${operation.operationId}: { ${entries} },`);
+  }
+  lines.push("} as const;");
+  lines.push("export type OperationErrors<K extends OperationId> = (typeof OPERATION_ERRORS)[K];");
+  lines.push(
+    "export type OperationError<K extends OperationId> = OperationErrors<K>[keyof OperationErrors<K>] & string;",
+  );
+  lines.push("");
   return lines;
 }
 
@@ -324,9 +491,29 @@ export function renderTypes(doc: OpenApiDocument, contractHash: string): string 
   for (const name of Object.keys(schemas)) {
     lines.push(`  ${name}: ${name};`);
   }
+  lines.push("  ErrorCode: ErrorCode;");
   lines.push("}");
   lines.push("export type SchemaName = keyof SchemaTypes;");
   lines.push("");
+
+  const requestOperations = operations.filter((operation) => operation.requestSchema !== null);
+  lines.push("export interface RequestTypeMap {");
+  for (const operation of requestOperations) {
+    lines.push(`  ${operation.operationId}: ${operation.requestSchema};`);
+  }
+  lines.push("}");
+  lines.push("export type RequestOperationId = keyof RequestTypeMap;");
+  lines.push("");
+  lines.push(
+    "export const REQUEST_SCHEMAS: { readonly [K in RequestOperationId]: SchemaName } = {",
+  );
+  for (const operation of requestOperations) {
+    lines.push(`  ${operation.operationId}: ${JSON.stringify(operation.requestSchema)},`);
+  }
+  lines.push("};");
+  lines.push("");
+
+  lines.push(...renderOperationErrors(operations, collectOperationErrors(doc)));
 
   lines.push("export interface OperationMeta {");
   lines.push('  readonly method: "get" | "post" | "put" | "patch" | "delete";');
@@ -373,6 +560,12 @@ export function renderTypes(doc: OpenApiDocument, contractHash: string): string 
   lines.push("export const DECIMAL_STRING_FIELDS = [");
   lines.push(...decimalFields.map((field) => `  ${JSON.stringify(field)},`));
   lines.push("] as const;");
+  lines.push("");
+
+  lines.push(...renderSchemas(schemas, errorCodes));
+
+  const runtimeTemplate = readFileSync(RUNTIME_TEMPLATE_PATH, "utf8").replace(/\s*$/, "");
+  lines.push(runtimeTemplate);
   lines.push("");
 
   return `${lines.join("\n")}`;

@@ -7,6 +7,7 @@ import {
   ERROR_CODES,
   ERROR_STATUS,
   LIFECYCLE_STATES,
+  OPERATION_ERRORS,
   OPERATION_STATES,
   OPERATIONS,
   POLICY_STATES,
@@ -113,6 +114,43 @@ function collectErrorStatus(doc: Record<string, unknown>): Record<string, number
   return out;
 }
 
+function collectOperationErrors(
+  doc: Record<string, unknown>,
+): Record<string, Record<string, string>> {
+  const responses = rec(rec(doc.components).responses);
+  const out: Record<string, Record<string, string>> = {};
+  for (const pathItem of Object.values(rec(doc.paths))) {
+    for (const [method, opRaw] of Object.entries(rec(pathItem))) {
+      if (!HTTP_METHODS.includes(method as (typeof HTTP_METHODS)[number])) {
+        continue;
+      }
+      const op = rec(opRaw);
+      const id = str(op.operationId);
+      if (!id) continue;
+      const table: Record<string, string> = {};
+      for (const [status, respRaw] of Object.entries(rec(op.responses))) {
+        const numeric = Number(status);
+        if (numeric < 400) continue;
+        const ref = str(rec(respRaw).$ref);
+        if (!ref) continue;
+        const responseName = ref.split("/").pop() ?? "";
+        const responseObj = rec(responses[responseName]);
+        const media = rec(rec(responseObj.content)["application/json"]);
+        const rawSchema = rec(media.schema);
+        const schemaRef = str(rawSchema.$ref);
+        const schema = schemaRef
+          ? rec(rec(rec(doc.components).schemas)[schemaRef.split("/").pop() ?? ""])
+          : rawSchema;
+        const errorProp = rec(rec(schema.properties).error);
+        const resolvedCode = str(rec(rec(errorProp.properties).code).const);
+        if (resolvedCode) table[String(numeric)] = resolvedCode;
+      }
+      out[id] = table;
+    }
+  }
+  return out;
+}
+
 interface DerivedOperation {
   method: string;
   path: string;
@@ -201,6 +239,20 @@ describe("generated contract types", () => {
 
   it("maps every error code to its status-specific HTTP status", () => {
     expect({ ...ERROR_STATUS }).toEqual(collectErrorStatus(contract));
+  });
+
+  it("maps each operation to exactly its contract error responses and statuses", () => {
+    const derived = collectOperationErrors(contract);
+    expect(OPERATION_ERRORS).toEqual(derived);
+    for (const operationId of operationIds) {
+      const table = derived[operationId] ?? {};
+      expect(Object.keys(OPERATION_ERRORS[operationId]).sort()).toEqual(
+        Object.keys(table).sort(),
+      );
+      expect([...OPERATIONS[operationId].errorStatuses]).toEqual(
+        Object.keys(table).map(Number).sort((a, b) => a - b),
+      );
+    }
   });
 });
 

@@ -17,21 +17,21 @@ import {
   topUpOperation,
   topUpQuote,
 } from "./fixtures";
-import type { ErrorCode, OperationId, OperationResponseMap } from "./types";
-import { ERROR_STATUS, operationIds } from "./types";
+import { errorStatusFor, isAllowedOperationError, operationIds } from "./types";
+import type {
+  Error as ContractError,
+  ErrorCode,
+  OperationError,
+  OperationId,
+  OperationResponseMap,
+} from "./types";
 
-export interface ErrorBody {
-  code: ErrorCode;
-  message: string;
-  retryable: boolean;
-}
-
-const ERROR_BY_CODE = Object.fromEntries(
+const ERROR_BY_CODE = new Map<ErrorCode, ContractError>(
   Object.values(errorFixtures).map((envelope) => [
     envelope.error.code,
     envelope.error,
   ]),
-) as Record<ErrorCode, ErrorBody>;
+);
 
 const SUCCESS: OperationResponseMap = {
   getSession: authenticatedSession,
@@ -58,10 +58,18 @@ export const mockSuccessOperationIds: OperationId[] = operationIds.filter(
   (operationId) => operationId in SUCCESS,
 );
 
-export type MockBehavior =
+export type MockBehavior<K extends OperationId> =
   | { readonly type: "success"; readonly latencyMs?: number }
-  | { readonly type: "error"; readonly code: ErrorCode; readonly latencyMs?: number }
+  | {
+      readonly type: "error";
+      readonly code: OperationError<K>;
+      readonly latencyMs?: number;
+    }
   | { readonly type: "hang" };
+
+export type MockBehaviorMap = {
+  readonly [K in OperationId]?: MockBehavior<K>;
+};
 
 export interface MockCallOptions {
   readonly signal?: AbortSignal;
@@ -72,8 +80,17 @@ export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 export interface MockApiClientOptions {
   readonly defaultLatencyMs?: number;
-  readonly behaviors?: Partial<Record<OperationId, MockBehavior>>;
+  readonly behaviors?: MockBehaviorMap;
   readonly sleep?: SleepFn;
+}
+
+export class MockUsageError extends Error {
+  readonly kind = "mock-usage-error" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "MockUsageError";
+  }
 }
 
 export class MockApiError extends Error {
@@ -138,8 +155,25 @@ const defaultSleep: SleepFn = (ms, signal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
+function assertKnownOperationId(operationId: string): asserts operationId is OperationId {
+  if (!(operationIds as readonly string[]).includes(operationId)) {
+    throw new MockUsageError(`unknown operationId: ${operationId}`);
+  }
+}
+
+function assertAllowedError<K extends OperationId>(
+  operationId: K,
+  code: string,
+): asserts code is OperationError<K> & string {
+  if (!isAllowedOperationError(operationId, code)) {
+    throw new MockUsageError(
+      `operation ${operationId} cannot return error code ${code}`,
+    );
+  }
+}
+
 export class MockApiClient {
-  private readonly behaviors: Partial<Record<OperationId, MockBehavior>>;
+  private readonly behaviors: MockBehaviorMap;
   private readonly defaultLatencyMs: number;
   private readonly sleep: SleepFn;
 
@@ -149,7 +183,7 @@ export class MockApiClient {
     this.sleep = options.sleep ?? defaultSleep;
   }
 
-  behaviorFor(operationId: OperationId): MockBehavior {
+  behaviorFor<K extends OperationId>(operationId: K): MockBehavior<K> {
     return this.behaviors[operationId] ?? { type: "success" };
   }
 
@@ -157,6 +191,7 @@ export class MockApiClient {
     operationId: K,
     options: MockCallOptions = {},
   ): Promise<OperationResponseMap[K]> {
+    assertKnownOperationId(operationId);
     const behavior = this.behaviorFor(operationId);
     throwIfAborted(options.signal);
     if (behavior.type === "hang") {
@@ -165,12 +200,28 @@ export class MockApiClient {
     const latency = options.latencyMs ?? behavior.latencyMs ?? this.defaultLatencyMs;
     if (latency > 0) await this.sleep(latency, options.signal);
     throwIfAborted(options.signal);
-    if (behavior.type === "error") throw this.makeError(behavior.code);
+    if (behavior.type === "error") {
+      const { code } = behavior;
+      assertAllowedError(operationId, code);
+      throw this.makeError(operationId, code);
+    }
     return SUCCESS[operationId];
   }
 
-  private makeError(code: ErrorCode): MockApiError {
-    const body = ERROR_BY_CODE[code];
-    return new MockApiError(code, body.message, body.retryable, ERROR_STATUS[code]);
+  private makeError<K extends OperationId>(
+    operationId: K,
+    code: OperationError<K>,
+  ): MockApiError {
+    const errorCode = code as ErrorCode;
+    const body = ERROR_BY_CODE.get(errorCode);
+    if (!body) {
+      throw new MockUsageError(`no canonical error fixture for ${code}`);
+    }
+    return new MockApiError(
+      errorCode,
+      body.message,
+      body.retryable,
+      errorStatusFor(operationId, errorCode),
+    );
   }
 }

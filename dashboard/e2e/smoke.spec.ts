@@ -21,12 +21,10 @@ test("static export boots with no console errors and no live network requests", 
     "No live network requests",
   );
 
-  const external = requests.filter(
-    (url) =>
-      !url.startsWith(origin) &&
-      !url.startsWith("data:") &&
-      !url.startsWith("blob:"),
-  );
+  const external = requests.filter((url) => {
+    if (url.startsWith("data:") || url.startsWith("blob:")) return false;
+    return new URL(url).origin !== origin;
+  });
 
   expect(external).toEqual([]);
   expect(consoleErrors).toEqual([]);

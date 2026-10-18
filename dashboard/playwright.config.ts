@@ -1,8 +1,5 @@
 import { defineConfig } from "@playwright/test";
 
-const channel = process.env.PLAYWRIGHT_CHANNEL;
-const executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
-
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
@@ -13,8 +10,6 @@ export default defineConfig({
   use: {
     baseURL: "http://127.0.0.1:4318",
     trace: "off",
-    ...(channel ? { channel } : {}),
-    ...(executablePath ? { launchOptions: { executablePath } } : {}),
   },
   webServer: {
     command: "node scripts/serve-static.mjs",

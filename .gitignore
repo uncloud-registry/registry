@@ -38,3 +38,4 @@ coverage.out
 /dashboard/coverage/
 /dashboard/playwright-report/
 /dashboard/test-results/
+/dashboard/.playwright-browsers/

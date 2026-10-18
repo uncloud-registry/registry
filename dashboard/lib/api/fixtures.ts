@@ -7,51 +7,53 @@ import registryLifecycleJson from "../../../api/fixtures/registry-lifecycle.json
 import repositoriesJson from "../../../api/fixtures/repositories.json";
 import sessionJson from "../../../api/fixtures/session-authenticated.json";
 import stampsJson from "../../../api/fixtures/stamps.json";
-import type {
-  Chain,
-  ErrorEnvelope,
-  InviteAcceptResult,
-  InviteSent,
-  Member,
-  MemberList,
-  Operation,
-  RegistryDetail,
-  RegistryList,
-  RegistryQuote,
-  RegistryRetryResult,
-  RegistrySummary,
-  Repository,
-  RepositoryList,
-  Session,
-  StampList,
-  TopUpQuote,
-} from "./types";
+import { parseSchema } from "./types";
+import type { ErrorEnvelope } from "./types";
 
-export const authenticatedSession = sessionJson.authenticatedSession as Session;
+export const authenticatedSession = parseSchema("Session", sessionJson.authenticatedSession);
 export const sessionUser = sessionJson.sessionUser;
 
-export const mainnetChain = chainJson.mainnetChain as Chain;
-export const sepoliaChain = chainJson.sepoliaChain as Chain;
+export const mainnetChain = parseSchema("Chain", chainJson.mainnetChain);
+export const sepoliaChain = parseSchema("Chain", chainJson.sepoliaChain);
 
-export const registrySummary = registriesJson.registrySummary as RegistrySummary;
-export const registryDetail = registriesJson.registryDetail as RegistryDetail;
-export const registryList = registriesJson.registryList as RegistryList;
+export const registrySummary = parseSchema(
+  "RegistrySummary",
+  registriesJson.registrySummary,
+);
+export const registryDetail = parseSchema("RegistryDetail", registriesJson.registryDetail);
+export const registryList = parseSchema("RegistryList", registriesJson.registryList);
 
-export const registryQuote = quoteJson.registryQuote as RegistryQuote;
-export const topUpQuote = quoteJson.topUpQuote as TopUpQuote;
+export const registryQuote = parseSchema("RegistryQuote", quoteJson.registryQuote);
+export const topUpQuote = parseSchema("TopUpQuote", quoteJson.topUpQuote);
 
-export const retryResult = registryLifecycleJson.retryResult as RegistryRetryResult;
+export const retryResult = parseSchema(
+  "RegistryRetryResult",
+  registryLifecycleJson.retryResult,
+);
 
-export const stampList = stampsJson.stampList as StampList;
-export const topUpOperation = stampsJson.topUpOperation as Operation;
+export const stampList = parseSchema("StampList", stampsJson.stampList);
+export const topUpOperation = parseSchema("Operation", stampsJson.topUpOperation);
 
-export const repositoryList = repositoriesJson.repositoryList as RepositoryList;
-export const dedicatedRepository = repositoriesJson.dedicatedRepository as Repository;
+export const repositoryList = parseSchema(
+  "RepositoryList",
+  repositoriesJson.repositoryList,
+);
+export const dedicatedRepository = parseSchema(
+  "Repository",
+  repositoriesJson.dedicatedRepository,
+);
 
-export const memberList = membersInvitesJson.memberList as MemberList;
-export const adminMember = membersInvitesJson.adminMember as Member;
-export const sentInvite = membersInvitesJson.sentInvite as InviteSent;
-export const inviteAcceptResult =
-  membersInvitesJson.inviteAcceptResult as InviteAcceptResult;
+export const memberList = parseSchema("MemberList", membersInvitesJson.memberList);
+export const adminMember = parseSchema("Member", membersInvitesJson.adminMember);
+export const sentInvite = parseSchema("InviteSent", membersInvitesJson.sentInvite);
+export const inviteAcceptResult = parseSchema(
+  "InviteAcceptResult",
+  membersInvitesJson.inviteAcceptResult,
+);
 
-export const errorFixtures = errorsJson as Record<string, ErrorEnvelope>;
+export const errorFixtures: Record<string, ErrorEnvelope> = Object.fromEntries(
+  Object.entries(errorsJson).map(([name, envelope]) => [
+    name,
+    parseSchema("ErrorEnvelope", envelope),
+  ]),
+);

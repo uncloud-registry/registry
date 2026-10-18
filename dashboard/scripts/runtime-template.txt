@@ -1,0 +1,302 @@
+// ---------------------------------------------------------------------------
+// Runtime contract validator. Static scaffolding emitted verbatim by
+// scripts/generate-api.ts; the schema descriptor table (SCHEMAS) above it is
+// generated from api/openapi-v1.json. Do not hand-edit the generated file.
+// ---------------------------------------------------------------------------
+
+export type SchemaSpec =
+  | { readonly kind: "ref"; readonly ref: SchemaName }
+  | {
+      readonly kind: "string";
+      readonly pattern?: string;
+      readonly format?: string;
+      readonly minLength?: number;
+      readonly maxLength?: number;
+      readonly enum?: readonly string[];
+      readonly const?: string;
+    }
+  | {
+      readonly kind: "number";
+      readonly integer: boolean;
+      readonly minimum?: number;
+      readonly maximum?: number;
+      readonly enum?: readonly number[];
+      readonly const?: number;
+    }
+  | { readonly kind: "boolean"; readonly const?: boolean }
+  | { readonly kind: "null" }
+  | { readonly kind: "array"; readonly items: SchemaSpec }
+  | {
+      readonly kind: "object";
+      readonly properties: { readonly [key: string]: SchemaSpec };
+      readonly required: readonly string[];
+      readonly additionalProperties: false;
+    }
+  | { readonly kind: "union"; readonly members: readonly SchemaSpec[] }
+  | { readonly kind: "intersection"; readonly members: readonly SchemaSpec[] }
+  | { readonly kind: "any" };
+
+export class ContractValidationError extends Error {
+  readonly path: string;
+  readonly keyword: string;
+
+  constructor(keyword: string, path: string, detail: string) {
+    super(`${keyword} at ${path}: ${detail}`);
+    this.name = "ContractValidationError";
+    this.keyword = keyword;
+    this.path = path;
+  }
+}
+
+function invalid(keyword: string, path: string, detail: string): never {
+  throw new ContractValidationError(keyword, path, detail);
+}
+
+function isRecord(value: unknown): value is { [key: string]: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const DATE_TIME_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+function checkString(
+  spec: Extract<SchemaSpec, { kind: "string" }>,
+  value: unknown,
+  path: string,
+): string {
+  if (typeof value !== "string") invalid("type", path, "expected string");
+  if (spec.const !== undefined && value !== spec.const) {
+    invalid("const", path, `expected ${JSON.stringify(spec.const)}`);
+  }
+  if (spec.enum !== undefined && !spec.enum.includes(value)) {
+    invalid("enum", path, `expected one of ${spec.enum.join(", ")}`);
+  }
+  if (spec.minLength !== undefined && value.length < spec.minLength) {
+    invalid("minLength", path, `expected length >= ${spec.minLength}`);
+  }
+  if (spec.maxLength !== undefined && value.length > spec.maxLength) {
+    invalid("maxLength", path, `expected length <= ${spec.maxLength}`);
+  }
+  if (spec.pattern !== undefined && !new RegExp(spec.pattern).test(value)) {
+    invalid("pattern", path, `expected to match ${spec.pattern}`);
+  }
+  if (
+    spec.format === "date-time" &&
+    (!DATE_TIME_PATTERN.test(value) || Number.isNaN(Date.parse(value)))
+  ) {
+    invalid("format", path, "expected date-time");
+  }
+  if (spec.format === "email" && !EMAIL_PATTERN.test(value)) {
+    invalid("format", path, "expected email");
+  }
+  if (spec.format === "uri") {
+    try {
+      void new URL(value);
+    } catch {
+      invalid("format", path, "expected uri");
+    }
+  }
+  return value;
+}
+
+function checkNumber(
+  spec: Extract<SchemaSpec, { kind: "number" }>,
+  value: unknown,
+  path: string,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    invalid("type", path, "expected number");
+  }
+  if (spec.integer && !Number.isInteger(value)) {
+    invalid("format", path, "expected integer");
+  }
+  if (spec.enum !== undefined && !spec.enum.includes(value)) {
+    invalid("enum", path, "value not allowed");
+  }
+  if (spec.const !== undefined && value !== spec.const) {
+    invalid("const", path, "unexpected const value");
+  }
+  if (spec.minimum !== undefined && value < spec.minimum) {
+    invalid("minimum", path, `expected >= ${spec.minimum}`);
+  }
+  if (spec.maximum !== undefined && value > spec.maximum) {
+    invalid("maximum", path, `expected <= ${spec.maximum}`);
+  }
+  return value;
+}
+
+function checkBoolean(
+  spec: Extract<SchemaSpec, { kind: "boolean" }>,
+  value: unknown,
+  path: string,
+): boolean {
+  if (typeof value !== "boolean") invalid("type", path, "expected boolean");
+  if (spec.const !== undefined && value !== spec.const) {
+    invalid("const", path, "unexpected const value");
+  }
+  return value;
+}
+
+function checkObject(
+  spec: Extract<SchemaSpec, { kind: "object" }>,
+  value: unknown,
+  path: string,
+): unknown {
+  if (!isRecord(value)) invalid("type", path, "expected object");
+  const properties = spec.properties;
+  for (const key of spec.required) {
+    if (!(key in value)) {
+      invalid("required", `${path}.${key}`, "missing required property");
+    }
+  }
+  for (const key of Object.keys(value)) {
+    if (!(key in properties)) {
+      invalid("additionalProperties", `${path}.${key}`, "unexpected property");
+    }
+  }
+  for (const [key, propertySchema] of Object.entries(properties)) {
+    if (key in value) validateSpec(propertySchema, value[key], `${path}.${key}`);
+  }
+  return value;
+}
+
+function checkArray(
+  spec: Extract<SchemaSpec, { kind: "array" }>,
+  value: unknown,
+  path: string,
+): unknown {
+  if (!Array.isArray(value)) invalid("type", path, "expected array");
+  for (let index = 0; index < value.length; index += 1) {
+    validateSpec(spec.items, value[index], `${path}[${index}]`);
+  }
+  return value;
+}
+
+function checkUnion(
+  spec: Extract<SchemaSpec, { kind: "union" }>,
+  value: unknown,
+  path: string,
+): unknown {
+  let detail = "no members";
+  for (const member of spec.members) {
+    try {
+      validateSpec(member, value, path);
+      return value;
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return invalid("oneOf", path, `no branch matched (last: ${detail})`);
+}
+
+function checkIntersection(
+  spec: Extract<SchemaSpec, { kind: "intersection" }>,
+  value: unknown,
+  path: string,
+): unknown {
+  for (const member of spec.members) validateSpec(member, value, path);
+  return value;
+}
+
+function validateSpec(spec: SchemaSpec, value: unknown, path: string): void {
+  switch (spec.kind) {
+    case "ref":
+      validateSpec(SCHEMAS[spec.ref], value, path);
+      return;
+    case "string":
+      checkString(spec, value, path);
+      return;
+    case "number":
+      checkNumber(spec, value, path);
+      return;
+    case "boolean":
+      checkBoolean(spec, value, path);
+      return;
+    case "null":
+      if (value !== null) invalid("type", path, "expected null");
+      return;
+    case "array":
+      checkArray(spec, value, path);
+      return;
+    case "object":
+      checkObject(spec, value, path);
+      return;
+    case "union":
+      checkUnion(spec, value, path);
+      return;
+    case "intersection":
+      checkIntersection(spec, value, path);
+      return;
+    case "any":
+      return;
+    default:
+      return;
+  }
+}
+
+export function parseSchema<K extends SchemaName>(
+  schemaName: K,
+  value: unknown,
+): SchemaTypes[K] {
+  validateSpec(SCHEMAS[schemaName], value, "$");
+  return value as SchemaTypes[K];
+}
+
+export function isSchema<K extends SchemaName>(
+  schemaName: K,
+  value: unknown,
+): value is SchemaTypes[K] {
+  try {
+    validateSpec(SCHEMAS[schemaName], value, "$");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const DECIMAL_STRING_PATTERN = /^(0|[1-9][0-9]*)$/;
+
+export function isDecimalString(value: unknown): value is DecimalString {
+  return typeof value === "string" && DECIMAL_STRING_PATTERN.test(value);
+}
+
+export function parseDecimalString(value: unknown): DecimalString {
+  if (!isDecimalString(value)) {
+    invalid("decimal", "$", "expected canonical base-unit decimal string");
+  }
+  return value;
+}
+
+export function parseRequest<K extends RequestOperationId>(
+  operationId: K,
+  value: unknown,
+): RequestTypeMap[K] {
+  return parseSchema(REQUEST_SCHEMAS[operationId], value) as RequestTypeMap[K];
+}
+
+export function isRequest<K extends RequestOperationId>(
+  operationId: K,
+  value: unknown,
+): value is RequestTypeMap[K] {
+  return isSchema(REQUEST_SCHEMAS[operationId], value);
+}
+
+export function isAllowedOperationError<K extends OperationId>(
+  operationId: K,
+  code: string,
+): code is OperationError<K> {
+  return (
+    Object.values(OPERATION_ERRORS[operationId]) as readonly string[]
+  ).includes(code);
+}
+
+export function errorStatusFor<K extends OperationId>(
+  operationId: K,
+  code: string,
+): number {
+  for (const [status, mapped] of Object.entries(OPERATION_ERRORS[operationId])) {
+    if (mapped === code) return Number(status);
+  }
+  return invalid("errorStatus", operationId, `no status for ${String(code)}`);
+}
