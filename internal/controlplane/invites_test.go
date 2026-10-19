@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1670,32 +1672,277 @@ func TestInviteLegacyUnattributedRowsImmutable(t *testing.T) {
 // migration.
 // ---------------------------------------------------------------------------
 
+// frozenFeedKeyEnvelopeInvariantCond is migration 3's feed-key envelope
+// predicate as shipped at 8178a82, authored here so the historical fixture
+// never depends on a current production constant.
+const frozenFeedKeyEnvelopeInvariantCond = `(NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_nonce IS NULL)
+	OR (NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_version IS NULL)
+	OR (NEW.feed_key_version IS NOT NULL AND NEW.feed_key_version <= 0)
+	OR (NEW.feed_key_ciphertext IS NOT NULL AND length(NEW.feed_key_ciphertext) < 16)
+	OR (NEW.feed_key_nonce IS NOT NULL AND length(NEW.feed_key_nonce) != 12)`
+
+// frozenV4RegistriesSQL is the exact stored registries table a genuine
+// version-4 database carries at 8178a82: the migration-1 base table with
+// migration 2's three feed-key columns ALTER-appended (the leading
+// whitespace-before-comma artifact is what SQLite stores).
+const frozenV4RegistriesSQL = `CREATE TABLE registries (
+			id integer primary key autoincrement,
+			slug text not null unique,
+			host text not null unique,
+			ens_name text not null,
+			owner_user_id integer not null references users(id),
+			feed_owner_address text not null,
+			encrypted_feed_private_key text not null,
+			default_stamp_batch_id text not null,
+			anonymous_pull integer not null,
+			created_at text not null
+		, feed_key_ciphertext blob, feed_key_nonce blob, feed_key_version integer)`
+
+// frozenV4MembershipsSQL is the exact stored registry_memberships table shipped
+// at 8178a82 (migration 1).
+const frozenV4MembershipsSQL = `CREATE TABLE registry_memberships (
+			id integer primary key autoincrement,
+			registry_id integer not null references registries(id) on delete cascade,
+			user_id integer not null references users(id) on delete cascade,
+			role text not null,
+			can_pull integer not null,
+			can_push integer not null,
+			created_at text not null,
+			unique(registry_id, user_id)
+		)`
+
+// frozenV4InvitesSQL is the exact stored registry_invites table the 8178a82
+// migration 4 rebuilt (digest schema); migrations 5-21 do not alter it, so it
+// equals the authoritative v21 invite fingerprint.
+const frozenV4InvitesSQL = `CREATE TABLE registry_invites (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade,
+	email text not null,
+	role text not null,
+	can_pull integer not null,
+	can_push integer not null,
+	token_digest blob not null unique check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
+	status text not null check (status in ('pending','accepted','revoked')),
+	accepted_by_user_id integer references users(id),
+	legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
+	expires_at text not null,
+	accepted_at text,
+	revoked_at text,
+	created_at text not null,
+	check (can_pull = 1 or can_push = 1),
+	check ((status = 'revoked') = (revoked_at is not null)),
+	check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
+	check (accepted_at is null or status = 'accepted')
+)`
+
+// assertFrozenV4Fixture pins that the historical fixture reproduces, and
+// independently froze, the exact schema, trigger set, and historically
+// reachable rows shipped at 8178a82.
+func assertFrozenV4Fixture(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	for _, tc := range []struct{ table, want string }{
+		{"registries", frozenV4RegistriesSQL},
+		{"registry_memberships", frozenV4MembershipsSQL},
+		{"registry_invites", frozenV4InvitesSQL},
+	} {
+		var stored string
+		if err := db.QueryRowContext(ctx, `select sql from sqlite_master where type = 'table' and name = ?`, tc.table).Scan(&stored); err != nil {
+			t.Fatalf("read frozen %s SQL: %v", tc.table, err)
+		}
+		got, err := normalizeSQL(stored)
+		if err != nil {
+			t.Fatalf("normalize stored %s SQL: %v", tc.table, err)
+		}
+		want, err := normalizeSQL(tc.want)
+		if err != nil {
+			t.Fatalf("normalize expected %s SQL: %v", tc.table, err)
+		}
+		if got != want {
+			t.Fatalf("frozen v4 %s schema mismatch:\n--- stored ---\n%s\n--- want ---\n%s", tc.table, got, want)
+		}
+	}
+	for _, name := range []string{
+		"registries_feed_key_complete_insert",
+		"registries_feed_key_complete_update",
+		"registry_invites_born_pending",
+		"registry_invites_terminal_status",
+		"registry_invites_no_unattributed_acceptance",
+		"registry_invites_legacy_flag_locked",
+	} {
+		var n int
+		if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = ?`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("frozen v4 fixture must carry trigger %s, found %d", name, n)
+		}
+	}
+	var immutable int
+	if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = 'registry_invites_legacy_attribution_immutable'`).Scan(&immutable); err != nil {
+		t.Fatal(err)
+	}
+	if immutable != 0 {
+		t.Fatal("frozen pre-fix v4 fixture must NOT carry the immutability trigger")
+	}
+	// Historically reachable: at 8178a82 an accepted invite required a
+	// membership for the normalized recipient, so Bob and Carol must be members
+	// of registry 1 (in addition to the owner, Alice).
+	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+		var n int
+		if err := db.QueryRowContext(ctx, `select count(*) from registry_memberships m join users u on u.id = m.user_id where m.registry_id = 1 and u.email = ?`, email).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("frozen v4 fixture must seed the historically required recipient membership for %s, found %d", email, n)
+		}
+	}
+}
+
+// TestSeedPrefixV4DigestDBIsIndependentlyFrozen proves the historical
+// compatibility fixture reproduces the 8178a82 state with independent fidelity:
+// exact frozen table SQL, the exact shipped trigger set (and no immutability
+// trigger), and the recipient memberships an accepted invite required before
+// conversion.
+func TestSeedPrefixV4DigestDBIsIndependentlyFrozen(t *testing.T) {
+	t.Parallel()
+	db := openInviteMigDB(t, "v4_frozen_fixture")
+	seedPrefixV4DigestDB(t, db)
+	assertFrozenV4Fixture(t, db)
+}
+
+// TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations is a structural guard:
+// the frozen historical fixture must never call the current migration chain
+// (in particular the current migration 4), so a future edit to migrations 1-4
+// cannot silently make the historical regression absorb the fix.
+func TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations(t *testing.T) {
+	t.Parallel()
+	body := extractFuncSource(t, readTestFileSource(t), "seedPrefixV4DigestDB")
+	for _, forbidden := range []string{
+		"applyMigrationsThrough",
+		"applyMigration(",
+		"installInviteDigestSchema",
+		"installFeedKeyEnvelopeInvariant",
+		"legacyAttributionImmutableTriggerSQL",
+		"inviteDigestTableSQLFmt",
+		"feedKeyEnvelopeInvariantCond",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("frozen fixture must not use current-migration symbol %q", forbidden)
+		}
+	}
+}
+
+func readTestFileSource(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed to locate the test source file")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read test source %s: %v", file, err)
+	}
+	return string(b)
+}
+
+func extractFuncSource(t *testing.T, src, name string) string {
+	t.Helper()
+	marker := "\nfunc " + name + "("
+	i := strings.Index(src, marker)
+	if i < 0 {
+		t.Fatalf("function %s not found in test source", name)
+	}
+	rest := src[i+1:]
+	if j := strings.Index(rest, "\nfunc "); j >= 0 {
+		return rest[:j]
+	}
+	return rest
+}
+
 // seedPrefixV4DigestDB builds the EXACT schema state that migration 4 shipped
 // at head 8178a82 (the pre-fix migration): the digest-schema registry_invites
 // with the four state/attribution triggers (born_pending, terminal_status,
 // no_unattributed_acceptance, legacy_flag_locked) and WITHOUT
 // registry_invites_legacy_attribution_immutable. The immutability trigger was
-// added later by EDITING migration 4 (ef48240), so any database that applied
-// the pre-fix v4 records schema_migrations.version = 4 and skips the corrected
-// code forever — that is the delivery flaw this round fixes.
+// added later by EDITING migration 4 (ef48240), so any deployed database that
+// applied the pre-fix v4 records schema_migrations.version = 4 and skips the
+// corrected code forever — that is the delivery flaw this round fixes.
 //
-// A hand-written lookalike can no longer stand in for this state: migration 22
-// requires the complete project-produced CREATE TABLE text for every touched
-// table, so the fixture is built through the GENUINE migrations 1-4 (v1-v3
-// schema, seeded legacy rows, then migration 4's digest rebuild + backfill).
-// To reproduce the pre-fix v4 exactly, the immutability trigger migration 4 now
-// installs is DROPPED and the migration history is collapsed to version 4: the
-// tables are byte-identical to 8178a82's output and the trigger is genuinely
-// absent, so the historical vulnerability is real rather than simulated.
+// The fixture is INDEPENDENTLY FROZEN from the historical source at 8178a82
+// (`git show 8178a82:internal/controlplane/migrations.go`): it authors the v1
+// tables, the v2 feed-key ALTERs, the v3 feed-key triggers, and the v4 digest
+// table and triggers directly, and never calls the current migrations 1-4 or
+// reuses any current migration-4 SQL/constant/helper. That structural
+// independence is pinned by TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations,
+// and the reproduced schema/rows are pinned by
+// TestSeedPrefixV4DigestDBIsIndependentlyFrozen.
 func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
 
-	// Genuine v1-v3 schema (users/registries/registry_memberships plus the
-	// pre-digest registry_invites with its token_hash column and the feed-key
-	// envelope triggers).
-	if err := applyMigrationsThrough(ctx, db, 3); err != nil {
-		t.Fatalf("apply migrations through 3: %v", err)
+	// Frozen v1 tables (desiredSchema at 8178a82), the v2 feed-key columns
+	// (ALTERs at 8178a82), and the v4 digest table (the registry_invites clone
+	// migration 4 creates, renamed into place). The registries base text keeps
+	// a newline before its closing paren so the three ALTERs append exactly the
+	// whitespace SQLite stored at v4.
+	for _, stmt := range []string{
+		`create table schema_migrations (version integer primary key, applied_at text not null)`,
+		`create table users (
+			id integer primary key autoincrement,
+			email text not null unique,
+			password_hash text not null,
+			created_at text not null
+		)`,
+		`create table registries (
+			id integer primary key autoincrement,
+			slug text not null unique,
+			host text not null unique,
+			ens_name text not null,
+			owner_user_id integer not null references users(id),
+			feed_owner_address text not null,
+			encrypted_feed_private_key text not null,
+			default_stamp_batch_id text not null,
+			anonymous_pull integer not null,
+			created_at text not null
+		)`,
+		`alter table registries add column feed_key_ciphertext blob`,
+		`alter table registries add column feed_key_nonce blob`,
+		`alter table registries add column feed_key_version integer`,
+		`create table registry_memberships (
+			id integer primary key autoincrement,
+			registry_id integer not null references registries(id) on delete cascade,
+			user_id integer not null references users(id) on delete cascade,
+			role text not null,
+			can_pull integer not null,
+			can_push integer not null,
+			created_at text not null,
+			unique(registry_id, user_id)
+		)`,
+		`create table registry_invites (
+			id integer primary key autoincrement,
+			registry_id integer not null references registries(id) on delete cascade,
+			email text not null,
+			role text not null,
+			can_pull integer not null,
+			can_push integer not null,
+			token_digest blob not null unique check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
+			status text not null check (status in ('pending','accepted','revoked')),
+			accepted_by_user_id integer references users(id),
+			legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
+			expires_at text not null,
+			accepted_at text,
+			revoked_at text,
+			created_at text not null,
+			check (can_pull = 1 or can_push = 1),
+			check ((status = 'revoked') = (revoked_at is not null)),
+			check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
+			check (accepted_at is null or status = 'accepted')
+		)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("build frozen v4 schema: %v", err)
+		}
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -1703,7 +1950,7 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	seed := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, q, args...); err != nil {
-			t.Fatalf("seed pre-fix v4 row: %v", err)
+			t.Fatalf("seed frozen v4 row: %v", err)
 		}
 	}
 	seed(`insert into users (email, password_hash, created_at) values (?, ?, ?)`, "alice@example.com", "hash", now)
@@ -1713,47 +1960,65 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 		(slug, host, ens_name, owner_user_id, feed_owner_address, encrypted_feed_private_key, default_stamp_batch_id, anonymous_pull, created_at)
 		values ('alice', 'alice.example.test', 'alice.eth', 1, '0xfeed', '', 'batch-1', 1, ?)`, now)
 	seed(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (1, 1, 'owner', 1, 1, ?)`, now)
-	// Two valid legacy accepted rows in the pre-digest v3 shape: token_hash is
-	// the historical hex(raw token TEXT) encoding migration 4 converts to the
-	// SHA-256 token_digest, and accepted rows are backfilled as
-	// legacy_unattributed=1 with accepted_by_user_id NULL. Row 1 is the
-	// pre-fix vulnerability victim; row 2 stays pristine for the post-repair
-	// immutability battery.
+	// Historically reachable state: at 8178a82 accepted invites required a
+	// membership for the normalized recipient (the legacy flow created the
+	// membership atomically with acceptance), so Bob and Carol are members of
+	// registry 1 before conversion.
+	seed(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (1, 2, 'member', 1, 1, ?)`, now)
+	seed(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (1, 3, 'member', 1, 1, ?)`, now)
+	// The post-conversion v4 digest rows exactly as migration 4 produced them:
+	// accepted, accepted_by_user_id NULL, legacy_unattributed=1, and the digest
+	// SHA-256 over the canonical token text. Row 1 is the pre-fix vulnerability
+	// victim; row 2 stays pristine for the post-repair immutability battery.
 	seed(`insert into registry_invites
-		(registry_id, email, role, can_pull, can_push, token_hash, status, expires_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 1, ?, 'accepted', ?, ?)`,
-		hex.EncodeToString([]byte(tokenTextA)), expires, now)
+		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
+		values (1, 'bob@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
+		DigestInviteToken(tokenTextA), expires, now)
 	seed(`insert into registry_invites
-		(registry_id, email, role, can_pull, can_push, token_hash, status, expires_at, created_at)
-		values (1, 'carol@example.com', 'member', 1, 1, ?, 'accepted', ?, ?)`,
-		hex.EncodeToString([]byte(tokenTextB)), expires, now)
+		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
+		values (1, 'carol@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
+		DigestInviteToken(tokenTextB), expires, now)
 
-	// Genuine migration 4: rebuilds registry_invites into the digest schema,
-	// backfills the legacy rows, and (in the corrected code) installs the
-	// immutability trigger. The pre-fix migration produced identical tables
-	// without that trigger, so drop it to reach the exact pre-fix v4 state.
-	if err := applyMigrationsThrough(ctx, db, 4); err != nil {
-		t.Fatalf("apply migration 4: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `drop trigger registry_invites_legacy_attribution_immutable`); err != nil {
-		t.Fatalf("drop immutability trigger to reproduce pre-fix v4: %v", err)
-	}
-	// Collapse the recorded history to version 4, matching the fixture's
-	// original single-row contract (the fixture's v4 + forward 5..22).
-	if _, err := db.ExecContext(ctx, `delete from schema_migrations where version < 4`); err != nil {
-		t.Fatalf("collapse migration history to v4: %v", err)
+	// Frozen triggers: migration 3's two feed-key envelope triggers and
+	// migration 4's four state/attribution triggers plus the status index —
+	// exactly as shipped at 8178a82, with NO immutability trigger. Installed
+	// after the backfill so the born-pending trigger does not reject the
+	// accepted rows (mirroring the historical ordering).
+	for _, stmt := range []string{
+		`create trigger registries_feed_key_complete_insert before insert on registries
+			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
+		`create trigger registries_feed_key_complete_update before update on registries
+			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
+		`create trigger registry_invites_born_pending before insert on registry_invites
+			for each row when NEW.status != 'pending' or NEW.legacy_unattributed != 0
+			begin select raise(abort, 'invites must be created pending and attributed'); end`,
+		`create trigger registry_invites_terminal_status before update of status on registry_invites
+			for each row when OLD.status != 'pending' and NEW.status != OLD.status
+			begin select raise(abort, 'invite status is terminal and cannot be changed'); end`,
+		`create trigger registry_invites_no_unattributed_acceptance before update of status on registry_invites
+			for each row when NEW.status = 'accepted' and NEW.accepted_by_user_id is null
+			begin select raise(abort, 'acceptance requires an attributed accepter'); end`,
+		`create trigger registry_invites_legacy_flag_locked before update of legacy_unattributed on registry_invites
+			for each row when NEW.legacy_unattributed != OLD.legacy_unattributed and NEW.legacy_unattributed = 1
+			begin select raise(abort, 'legacy_unattributed is migration-only state and cannot be set'); end`,
+		`create index idx_registry_invites_registry_status on registry_invites(registry_id, status)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("install frozen v4 triggers: %v", err)
+		}
 	}
 
-	// Self-verify that the reproduced state really is the vulnerable one: if a
-	// future edit leaves the immutability trigger in place, the regression
-	// silently stops regressing.
-	var n int
-	if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = 'registry_invites_legacy_attribution_immutable'`).Scan(&n); err != nil {
+	// Record only version 4, as a deployed database that had already applied
+	// the pre-fix v4 would.
+	if _, err := db.ExecContext(ctx, `insert into schema_migrations (version, applied_at) values (4, ?)`, now); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Fatal("fixture defect: the pre-fix v4 fixture must NOT carry the immutability trigger")
-	}
+
+	// Pin the frozen schema, trigger set, absent immutability trigger, and the
+	// historically required recipient memberships.
+	assertFrozenV4Fixture(t, db)
 }
 
 // assertLegacyAttributionImmutableTrigger proves the immutability trigger is
@@ -1784,8 +2049,12 @@ func assertLegacyAttributionImmutableTrigger(t *testing.T, db *sql.DB) {
 // test reproduces that exact shipped state (never calling the current
 // migration 4), proves the attribution rewrite SUCCEEDS pre-repair, applies
 // the current migration chain so forward-only migration 5 runs, and proves the
-// rewrite now FAILS with the row unchanged, application token retries are
-// generic, and the new-attributed lifecycle is not weakened.
+// rewrite now FAILS with the row unchanged. v5 is deliberately data-free, so
+// the already-fabricated row persists; because the historically required
+// recipient membership exists, that fabricated row is indistinguishable from a
+// genuine attributed acceptance and its own accepter's token retry is the
+// documented idempotent success, while the untouched legacy row's retry stays
+// generic. The new-attributed lifecycle is not weakened.
 func TestInviteLegacyAttributionPrefixV4RepairedByMigrationV5(t *testing.T) {
 	t.Parallel()
 
@@ -1887,14 +2156,17 @@ func TestInviteLegacyAttributionPrefixV4RepairedByMigrationV5(t *testing.T) {
 		t.Fatalf("row 1 must remain as the pre-repair rewrite left it (v5 is data-free), got %+v", row1)
 	}
 
-	// ---- Application token retries fail generically against BOTH rows and
-	// mutate nothing.
+	// ---- Application token retries against the fabricated row: v5 is
+	// data-free, so row 1 stays attributed. Because the historically required
+	// recipient membership genuinely exists, Bob's retry is the documented
+	// idempotent success (no mutation); the untouched legacy row's retry stays
+	// generic.
 	store := &Store{DB: db}
 	if _, err := store.AcceptInvite(ctx, tokenTextB, User{ID: 3, Email: "carol@example.com"}); !errors.Is(err, errInviteNotFound) {
 		t.Fatalf("legacy_unattributed retry must fail generically after repair, got %v", err)
 	}
-	if _, err := store.AcceptInvite(ctx, tokenTextA, User{ID: 2, Email: "bob@example.com"}); !errors.Is(err, errInviteNotFound) {
-		t.Fatalf("attribution-rewritten row retry must fail generically, got %v", err)
+	if _, err := store.AcceptInvite(ctx, tokenTextA, User{ID: 2, Email: "bob@example.com"}); err != nil {
+		t.Fatalf("fabricated attributed row with its real recipient membership is an idempotent retry, got %v", err)
 	}
 	if after := readRow(2); after != pristine {
 		t.Fatalf("row 2 mutated by a generic retry: %+v != %+v", after, pristine)
