@@ -1741,12 +1741,23 @@ const frozenV4InvitesSQL = `CREATE TABLE registry_invites (
 // "CREATE TRIGGER"/"CREATE INDEX" followed by the verbatim remainder). They are
 // test-local frozen literals, never current production constants.
 const (
+	// Keep the expected feed-key bodies fully literal and independent from
+	// frozenFeedKeyEnvelopeInvariantCond, which fixture construction uses. A
+	// construction-predicate drift must not move its own oracle.
 	frozenV4FeedKeyInsertTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_insert before insert on registries
-			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			for each row when (NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_nonce IS NULL)
+	OR (NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_version IS NULL)
+	OR (NEW.feed_key_version IS NOT NULL AND NEW.feed_key_version <= 0)
+	OR (NEW.feed_key_ciphertext IS NOT NULL AND length(NEW.feed_key_ciphertext) < 16)
+	OR (NEW.feed_key_nonce IS NOT NULL AND length(NEW.feed_key_nonce) != 12)
 			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
 
 	frozenV4FeedKeyUpdateTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_update before update on registries
-			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			for each row when (NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_nonce IS NULL)
+	OR (NEW.feed_key_ciphertext IS NULL) != (NEW.feed_key_version IS NULL)
+	OR (NEW.feed_key_version IS NOT NULL AND NEW.feed_key_version <= 0)
+	OR (NEW.feed_key_ciphertext IS NOT NULL AND length(NEW.feed_key_ciphertext) < 16)
+	OR (NEW.feed_key_nonce IS NOT NULL AND length(NEW.feed_key_nonce) != 12)
 			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
 
 	frozenV4InvitesBornPendingTriggerSQL = `CREATE TRIGGER registry_invites_born_pending before insert on registry_invites
