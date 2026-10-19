@@ -1786,6 +1786,12 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	// vulnerable one: if a future edit sneaks the immutability trigger in
 	// here, the regression silently stops regressing.
 	for _, stmt := range []string{
+		`create trigger registries_feed_key_complete_insert before insert on registries
+			for each row when ` + feedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
+		`create trigger registries_feed_key_complete_update before update on registries
+			for each row when ` + feedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
 		`create trigger registry_invites_born_pending before insert on registry_invites
 			for each row when NEW.status != 'pending' or NEW.legacy_unattributed != 0
 			begin select raise(abort, 'invites must be created pending and attributed'); end`,

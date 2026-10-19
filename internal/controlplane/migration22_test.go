@@ -132,9 +132,11 @@ func TestMigration22UpgradesFromEverySupportedVersion(t *testing.T) {
 }
 
 // TestMigration22RejectsMalformedV21Lookalikes proves the migration validates
-// the exact v21 prerequisites before mutating: a missing/altered lifecycle
-// guard trigger, or an unexpected registries column shape, fails the migration
-// and leaves version 21 recorded.
+// the COMPLETE project-produced v21 prerequisite schema before mutating: a
+// weakened column type/default/constraint, a removed membership/invite
+// UNIQUE/FK, a missing invite index/trigger, or an altered guard trigger fails
+// the migration, leaves version 21 recorded, and changes neither schema nor
+// data of the (corrupted) v21 database.
 func TestMigration22RejectsMalformedV21Lookalikes(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -161,6 +163,102 @@ func TestMigration22RejectsMalformedV21Lookalikes(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "changed registry column type",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registries",
+					`provisioning_state text not null default 'ready'`,
+					`provisioning_state blob not null default 'ready'`)
+			},
+		},
+		{
+			name: "changed registry column default",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registries",
+					`default 'ready'`, `default 'provisioning'`)
+			},
+		},
+		{
+			name: "removed registry not-null constraint",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registries",
+					`slug text not null unique`, `slug text unique`)
+			},
+		},
+		{
+			name: "removed registries owner foreign key",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registries",
+					` references "users"(id)`, ``)
+			},
+		},
+		{
+			name: "missing membership unique constraint",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rebuildTableForTest(t, db, "registry_memberships", `CREATE TABLE "registry_memberships" (
+					id integer primary key autoincrement,
+					registry_id integer not null references "registries"(id) on delete cascade,
+					user_id integer not null references "users"(id) on delete cascade,
+					role text not null,
+					can_pull integer not null,
+					can_push integer not null,
+					created_at text not null
+				)`)
+			},
+		},
+		{
+			name: "missing membership registry foreign key",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rebuildTableForTest(t, db, "registry_memberships", `CREATE TABLE "registry_memberships" (
+					id integer primary key autoincrement,
+					registry_id integer not null,
+					user_id integer not null references "users"(id) on delete cascade,
+					role text not null,
+					can_pull integer not null,
+					can_push integer not null,
+					created_at text not null,
+					unique(registry_id, user_id)
+				)`)
+			},
+		},
+		{
+			name: "missing invite registry foreign key",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rebuildTableForTest(t, db, "registry_invites", v21InvitesTableSQLWithoutRegistryFK)
+				recreateV21InviteTriggersAndIndex(t, db)
+			},
+		},
+		{
+			name: "missing invite token_digest unique",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rebuildTableForTest(t, db, "registry_invites", v21InvitesTableSQLWithoutTokenUnique)
+				recreateV21InviteTriggersAndIndex(t, db)
+			},
+		},
+		{
+			name: "missing invite status index",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				if _, err := db.Exec(`drop index idx_registry_invites_registry_status`); err != nil {
+					t.Fatalf("drop index: %v", err)
+				}
+			},
+		},
+		{
+			name: "missing invite lifecycle trigger",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				if _, err := db.Exec(`drop trigger registry_invites_born_pending`); err != nil {
+					t.Fatalf("drop lifecycle trigger: %v", err)
+				}
+			},
+		},
+		{
+			name: "missing invite frozen-row trigger",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				if _, err := db.Exec(`drop trigger registry_invites_legacy_attribution_immutable`); err != nil {
+					t.Fatalf("drop frozen trigger: %v", err)
+				}
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,7 +267,22 @@ func TestMigration22RejectsMalformedV21Lookalikes(t *testing.T) {
 			if err := applyMigrationsThrough(ctx, db, 21); err != nil {
 				t.Fatalf("apply through 21: %v", err)
 			}
+			owner := seedV22User(t, db, "owner@example.com")
+			regID := seedV21Registry(t, db, "lookalike", "ready", owner)
+			if _, err := db.Exec(`insert into registry_memberships
+				(registry_id, user_id, role, can_pull, can_push, created_at)
+				values (?, ?, 'owner', 1, 1, '2026-01-01T00:00:00Z')`, regID, owner); err != nil {
+				t.Fatalf("seed membership: %v", err)
+			}
+			if _, err := db.Exec(`insert into registry_invites
+				(registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at)
+				values (?, 'i@example.com', 'member', 1, 0, randomblob(32), 'pending', '2026-02-01T00:00:00Z', '2026-01-01T00:00:00Z')`, regID); err != nil {
+				t.Fatalf("seed invite: %v", err)
+			}
 			tc.corrupt(t, db)
+			schemaBefore := snapshotSchemaObjects(t, db)
+			dataBefore := dumpAllTables(t, db)
+
 			if err := ApplyMigrations(ctx, db); err == nil {
 				t.Fatal("expected migration 22 to reject a malformed v21 lookalike, got nil")
 			}
@@ -183,7 +296,167 @@ func TestMigration22RejectsMalformedV21Lookalikes(t *testing.T) {
 			if migration22RegistryColumns(t, db)["failure_reason"] {
 				t.Fatal("no lifecycle column may be added on a rejected migration")
 			}
+			if got := snapshotSchemaObjects(t, db); got != schemaBefore {
+				t.Fatalf("schema changed across a rejected migration 22:\n--- before ---\n%s--- after ---\n%s", schemaBefore, got)
+			}
+			for table, want := range dataBefore {
+				if got := dumpTable(t, db, table); got != want {
+					t.Fatalf("table %s changed across a rejected migration 22:\n--- before ---\n%s--- after ---\n%s", table, want, got)
+				}
+			}
 		})
+	}
+}
+
+// rewriteSchemaSQLForTest edits one schema object's stored SQL through
+// writable_schema so a v21 lookalike can be built with identical column
+// names/order but a weakened type/default/constraint/FK. The schema_version
+// bump forces every pooled connection to reload the altered schema.
+func rewriteSchemaSQLForTest(t *testing.T, db *sql.DB, typ, name, old, new string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `pragma writable_schema = on`); err != nil {
+		t.Fatalf("writable_schema on: %v", err)
+	}
+	res, err := conn.ExecContext(ctx,
+		`update sqlite_master set sql = replace(sql, ?, ?) where type = ? and name = ?`,
+		old, new, typ, name)
+	if err != nil {
+		t.Fatalf("rewrite %s %s: %v", typ, name, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("rewrite %s %s: old substring not found (rows=%d)", typ, name, n)
+	}
+	if _, err := conn.ExecContext(ctx, `pragma writable_schema = off`); err != nil {
+		t.Fatalf("writable_schema off: %v", err)
+	}
+	var v int
+	if err := conn.QueryRowContext(ctx, `pragma schema_version`).Scan(&v); err != nil {
+		t.Fatalf("read schema_version: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("pragma schema_version = %d", v+1)); err != nil {
+		t.Fatalf("bump schema_version: %v", err)
+	}
+}
+
+// snapshotSchemaObjects renders every sqlite_master object (including an
+// intentionally altered lookalike's SQL) so a rejected migration can be proven
+// to leave the schema byte-identically unchanged.
+func snapshotSchemaObjects(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	rows, err := db.Query(`select type, name, ifnull(sql, '') from sqlite_master order by type, name`)
+	if err != nil {
+		t.Fatalf("snapshot sqlite_master: %v", err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var typ, name, ddl string
+		if err := rows.Scan(&typ, &name, &ddl); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "%s|%s|%s\n", typ, name, ddl)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// rebuildTableForTest replaces a table with a weakened definition while
+// preserving its rows. writable_schema alone cannot drop a UNIQUE constraint
+// (it would leave an orphan sqlite_autoindex and a malformed schema), so the
+// table is rebuilt out-of-line. Callers must recreate any triggers/indexes the
+// table owned.
+func rebuildTableForTest(t *testing.T, db *sql.DB, table, createSQL string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve conn: %v", err)
+	}
+	defer conn.Close()
+	for _, stmt := range []string{
+		`pragma foreign_keys = off`,
+		`create table ` + table + `__rebuild as select * from ` + table,
+		`drop table ` + table,
+		createSQL,
+		`insert into ` + table + ` select * from ` + table + `__rebuild`,
+		`drop table ` + table + `__rebuild`,
+		`pragma foreign_keys = on`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("rebuild %s (%q): %v", table, stmt, err)
+		}
+	}
+}
+
+// v21InvitesTableSQLWithoutRegistryFK is the genuine v21 invite table with its
+// registry_id foreign key removed (same column names/order).
+const v21InvitesTableSQLWithoutRegistryFK = `CREATE TABLE "registry_invites" (
+	id integer primary key autoincrement,
+	registry_id integer not null,
+	email text not null,
+	role text not null,
+	can_pull integer not null,
+	can_push integer not null,
+	token_digest blob not null unique check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
+	status text not null check (status in ('pending','accepted','revoked')),
+	accepted_by_user_id integer references users(id),
+	legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
+	expires_at text not null,
+	accepted_at text,
+	revoked_at text,
+	created_at text not null,
+	check (can_pull = 1 or can_push = 1),
+	check ((status = 'revoked') = (revoked_at is not null)),
+	check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
+	check (accepted_at is null or status = 'accepted')
+)`
+
+// v21InvitesTableSQLWithoutTokenUnique is the genuine v21 invite table with the
+// token_digest UNIQUE constraint removed (same column names/order).
+const v21InvitesTableSQLWithoutTokenUnique = `CREATE TABLE "registry_invites" (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade,
+	email text not null,
+	role text not null,
+	can_pull integer not null,
+	can_push integer not null,
+	token_digest blob not null check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
+	status text not null check (status in ('pending','accepted','revoked')),
+	accepted_by_user_id integer references users(id),
+	legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
+	expires_at text not null,
+	accepted_at text,
+	revoked_at text,
+	created_at text not null,
+	check (can_pull = 1 or can_push = 1),
+	check ((status = 'revoked') = (revoked_at is not null)),
+	check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
+	check (accepted_at is null or status = 'accepted')
+)`
+
+// recreateV21InviteTriggersAndIndex restores the invite triggers and status
+// index that a rebuildTableForTest drop removed.
+func recreateV21InviteTriggersAndIndex(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, stmt := range []string{
+		`CREATE INDEX idx_registry_invites_registry_status on registry_invites(registry_id, status)`,
+		inviteBornPendingTriggerSQL,
+		inviteTerminalStatusTriggerSQL,
+		inviteNoUnattributedAcceptanceTriggerSQL,
+		inviteLegacyFlagLockedTriggerSQL,
+		legacyAttributionImmutableTriggerSQL,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("recreate invite schema object: %v", err)
+		}
 	}
 }
 
@@ -460,10 +733,18 @@ func TestMigration22DirectSQLGuards(t *testing.T) {
 	if err := insertOp("buy", "create", "reserved", nil, nil, nil); err == nil {
 		t.Fatal("expected a second active op for the same registry to be rejected")
 	}
-	if err := insertOp("topup", "topup", "confirmed", int64(9), []byte("raw"), "0xunique"); err != nil {
+	if _, err := db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, nonce, raw_transaction, transaction_hash, attempts,
+		 receipt_status, receipt_block_number, receipt_data, created_at, updated_at)
+		values (?, 'topup', 'topup', 'confirmed', 9, ?, '0xunique', 0, 1, 5, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+		regID, []byte("raw"), []byte("receipt")); err != nil {
 		t.Fatalf("confirmed op must insert: %v", err)
 	}
-	if err := insertOp("buy", "create", "confirmed", int64(10), []byte("raw"), "0xunique"); err == nil {
+	if _, err := db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, nonce, raw_transaction, transaction_hash, attempts,
+		 receipt_status, receipt_block_number, receipt_data, created_at, updated_at)
+		values (?, 'buy', 'create', 'confirmed', 10, ?, '0xunique', 0, 1, 6, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+		regID, []byte("raw"), []byte("receipt")); err == nil {
 		t.Fatal("expected duplicate transaction_hash to be rejected")
 	}
 }
@@ -636,5 +917,246 @@ func TestMigration22SchemaHistoryFingerprintIntact(t *testing.T) {
 	}
 	if err := applyMigrationsThrough(ctx, db, 5); err != nil {
 		t.Fatalf("migration 5 must accept its own v4 fingerprint: %v", err)
+	}
+}
+
+// TestMigration22OwnerMembershipImmutability proves the owner membership and a
+// registry's ownership cannot be moved, deleted, or demoted via direct SQL,
+// while ordinary non-owner memberships stay mutable.
+func TestMigration22OwnerMembershipImmutability(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "owner@example.com")
+	other := seedV22User(t, db, "other@example.com")
+	third := seedV22User(t, db, "third@example.com")
+	regID := seedV21Registry(t, db, "ownerlock", "ready", owner)
+	reg2 := seedV21Registry(t, db, "ownerlock2", "ready", owner)
+	reg3 := seedV21Registry(t, db, "ownerlock3", "ready", owner)
+	if _, err := db.Exec(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at)
+		values (?, ?, 'admin', 1, 1, '2026-01-01T00:00:00Z')`, regID, owner); err != nil {
+		t.Fatalf("seed owner membership: %v", err)
+	}
+	if _, err := db.Exec(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at)
+		values (?, ?, 'writer', 1, 1, '2026-01-01T00:00:00Z')`, regID, other); err != nil {
+		t.Fatalf("seed non-owner membership: %v", err)
+	}
+
+	mustFail := func(name, query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err == nil {
+			t.Fatalf("expected %s to be rejected", name)
+		}
+	}
+	mustPass := func(name, query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatalf("expected %s to pass: %v", name, err)
+		}
+	}
+
+	mustFail("owner membership delete",
+		`delete from registry_memberships where registry_id = ? and user_id = ?`, regID, owner)
+	mustFail("owner membership user_id change",
+		`update registry_memberships set user_id = ? where registry_id = ? and user_id = ?`, third, regID, owner)
+	mustFail("owner membership registry_id change",
+		`update registry_memberships set registry_id = ? where registry_id = ? and user_id = ?`, reg2, regID, owner)
+	mustFail("ownership transfer",
+		`update registries set owner_user_id = ? where id = ?`, other, regID)
+	mustFail("owner demotion",
+		`update registry_memberships set role = 'reader', can_pull = 1, can_push = 0 where registry_id = ? and user_id = ?`, regID, owner)
+	mustFail("non-admin owner insert",
+		`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at)
+			values (?, ?, 'reader', 1, 0, '2026-01-01T00:00:00Z')`, reg3, owner)
+	mustPass("admin owner insert",
+		`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at)
+			values (?, ?, 'admin', 1, 1, '2026-01-01T00:00:00Z')`, reg3, owner)
+	mustPass("non-owner update",
+		`update registry_memberships set role = 'reader', can_pull = 1, can_push = 0 where registry_id = ? and user_id = ?`, regID, other)
+	mustPass("non-owner delete",
+		`delete from registry_memberships where registry_id = ? and user_id = ?`, regID, other)
+
+	// The owner's own membership survived every rejected write.
+	var role string
+	var pull, push int
+	if err := db.QueryRow(`select role, can_pull, can_push from registry_memberships where registry_id = ? and user_id = ?`, regID, owner).
+		Scan(&role, &pull, &push); err != nil {
+		t.Fatalf("read owner membership: %v", err)
+	}
+	if role != "admin" || pull != 1 || push != 1 {
+		t.Fatalf("owner membership changed: role=%q pull=%d push=%d", role, pull, push)
+	}
+	var ownerUserID int64
+	if err := db.QueryRow(`select owner_user_id from registries where id = ?`, regID).Scan(&ownerUserID); err != nil {
+		t.Fatalf("read owner_user_id: %v", err)
+	}
+	if ownerUserID != owner {
+		t.Fatalf("ownership changed to %d, want %d", ownerUserID, owner)
+	}
+}
+
+// TestMigration22RegistryStorageClasses proves SQLite cannot coerce a
+// scanner-breaking storage class (REAL/TEXT) into the integer/boolean/text
+// registry columns added by migration 22.
+func TestMigration22RegistryStorageClasses(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "owner@example.com")
+	regID := seedV21Registry(t, db, "storage", "ready", owner)
+
+	mustFail := func(name, query string) {
+		t.Helper()
+		if _, err := db.Exec(query, regID); err == nil {
+			t.Fatalf("expected %s to be rejected", name)
+		}
+	}
+	mustPass := func(name, query string) {
+		t.Helper()
+		if _, err := db.Exec(query, regID); err != nil {
+			t.Fatalf("expected %s to pass: %v", name, err)
+		}
+	}
+
+	mustFail("REAL quote_size_bytes", `update registries set quote_size_bytes = 1.5, quote_duration_days = 30, quote_redundancy = 'none' where id = ?`)
+	mustFail("REAL quote_duration_days", `update registries set quote_size_bytes = 100, quote_duration_days = 1.5, quote_redundancy = 'none' where id = ?`)
+	mustFail("TEXT quote_size_bytes", `update registries set quote_size_bytes = 'abc', quote_duration_days = 30, quote_redundancy = 'none' where id = ?`)
+	mustFail("TEXT retryable", `update registries set retryable = 'abc' where id = ?`)
+	mustFail("REAL policy_pending", `update registries set policy_pending = 1.5 where id = ?`)
+	mustFail("BLOB lifecycle_updated_at", `update registries set lifecycle_updated_at = x'00' where id = ?`)
+	mustFail("BLOB failure_reason on failed", `update registries set provisioning_state = 'failed', failure_reason = x'00', retry_from_state = 'publishing' where id = ?`)
+	mustPass("integer quote inputs", `update registries set quote_size_bytes = 100, quote_duration_days = 30, quote_redundancy = 'none' where id = ?`)
+	mustPass("text lifecycle_updated_at", `update registries set lifecycle_updated_at = '2026-01-01T00:00:00Z' where id = ?`)
+}
+
+// TestMigration22ChainStorageClasses proves the chain_operations columns reject
+// incompatible SQLite storage classes before a scanner can ever see them.
+func TestMigration22ChainStorageClasses(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "owner@example.com")
+	regID := seedV21Registry(t, db, "chainstorage", "ready", owner)
+
+	insert := func(status string, nonce, raw, hash, receiptStatus, receiptBlock, receiptData, createdAt any) error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, nonce, raw_transaction, transaction_hash, attempts,
+			 receipt_status, receipt_block_number, receipt_data, failure_reason, retryable, created_at, updated_at)
+			values (?, 'buy', 'approve', ?, ?, ?, ?, 0, ?, ?, ?, null, 0, ?, '2026-01-01T00:00:00Z')`,
+			regID, status, nonce, raw, hash, receiptStatus, receiptBlock, receiptData, createdAt)
+		return err
+	}
+	mustFail := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected %s to be rejected", name)
+		}
+	}
+
+	mustFail("REAL nonce", insert("signed", 1.5, []byte("raw"), "0xh", nil, nil, nil, "2026-01-01T00:00:00Z"))
+	mustFail("TEXT nonce", insert("signed", "abc", []byte("raw"), "0xh", nil, nil, nil, "2026-01-01T00:00:00Z"))
+	mustFail("TEXT raw_transaction", insert("signed", 1, "raw-text", "0xh", nil, nil, nil, "2026-01-01T00:00:00Z"))
+	mustFail("TEXT receipt_data", insert("confirmed", 1, []byte("raw"), "0xh", 1, 5, "receipt-text", "2026-01-01T00:00:00Z"))
+	mustFail("BLOB created_at", insert("signed", 1, []byte("raw"), "0xh", nil, nil, nil, []byte{0x00}))
+	mustFail("REAL attempts not insertable", func() error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, attempts, created_at, updated_at)
+			values (?, 'buy', 'approve', 'reserved', 1.5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, regID)
+		return err
+	}())
+
+	if err := insert("signed", 1, []byte("raw"), "0xh", nil, nil, nil, "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatalf("valid signed operation must insert: %v", err)
+	}
+}
+
+// TestMigration22ChainReceiptCoherence proves the corrected receipt contract:
+// confirmed requires a successful receipt, failed may carry a reverted receipt
+// (or none) and must carry a bounded reason, and reserved/signed/broadcast may
+// carry no receipt fields at all.
+func TestMigration22ChainReceiptCoherence(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "owner@example.com")
+	regID := seedV21Registry(t, db, "receipts", "ready", owner)
+
+	insert := func(status string, nonce, raw, hash, receiptStatus, receiptBlock, receiptData, failureReason any, retryable int) error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, nonce, raw_transaction, transaction_hash, attempts,
+			 receipt_status, receipt_block_number, receipt_data, failure_reason, retryable, created_at, updated_at)
+			values (?, 'buy', 'approve', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			regID, status, nonce, raw, hash, receiptStatus, receiptBlock, receiptData, failureReason, retryable)
+		return err
+	}
+	accepted := []struct {
+		name string
+		err  error
+	}{
+		{"confirmed with successful receipt", insert("confirmed", 7, []byte("raw"), "0xc1", 1, 5, []byte("rcpt"), nil, 0)},
+		{"failed with no receipt", insert("failed", 8, []byte("raw"), "0xf1", nil, nil, nil, "reverted", 1)},
+		{"failed without signed material", insert("failed", nil, nil, nil, nil, nil, nil, "pre-receipt failure", 0)},
+		{"failed with reverted receipt", insert("failed", 9, []byte("raw"), "0xf2", 0, 6, []byte("revert"), "reverted", 1)},
+	}
+	for _, c := range accepted {
+		if c.err != nil {
+			t.Fatalf("expected %q to be accepted: %v", c.name, c.err)
+		}
+	}
+	rejected := []struct {
+		name string
+		err  error
+	}{
+		{"confirmed with reverted receipt", insert("confirmed", 7, []byte("raw"), "0xc2", 0, 5, []byte("rcpt"), nil, 0)},
+		{"confirmed without receipt", insert("confirmed", 7, []byte("raw"), "0xc3", nil, nil, nil, nil, 0)},
+		{"failed with successful receipt", insert("failed", 8, []byte("raw"), "0xf3", 1, 5, []byte("rcpt"), "reverted", 1)},
+		{"failed without reason", insert("failed", 8, []byte("raw"), "0xf4", nil, nil, nil, nil, 0)},
+		{"signed with receipt", insert("signed", 8, []byte("raw"), "0xf5", 0, 5, []byte("rcpt"), nil, 0)},
+		{"reserved with receipt", insert("reserved", nil, nil, nil, 0, 5, []byte("rcpt"), nil, 0)},
+		{"broadcast with receipt", insert("broadcast", 8, []byte("raw"), "0xf6", 0, 5, []byte("rcpt"), nil, 0)},
+		{"failed with partial receipt", insert("failed", 8, []byte("raw"), "0xf7", 0, nil, nil, "reverted", 1)},
+		{"non-failed with failure reason", insert("signed", 8, []byte("raw"), "0xf8", nil, nil, nil, "boom", 0)},
+	}
+	for _, c := range rejected {
+		if c.err == nil {
+			t.Fatalf("expected %q to be rejected", c.name)
+		}
+	}
+
+	// The reverted failed row scans back with its BLOBs intact and cloned.
+	var op ChainOperation
+	row := db.QueryRowContext(ctx, `select `+chainOperationColumns+` from chain_operations where status = 'failed' and receipt_status = 0`)
+	if err := scanChainOperation(row, &op); err != nil {
+		t.Fatalf("scan reverted failed operation: %v", err)
+	}
+	if op.Status != "failed" || op.ReceiptStatus == nil || *op.ReceiptStatus != 0 {
+		t.Fatalf("reverted operation receipt mismatch: %+v", op)
+	}
+	if op.ReceiptBlockNumber == nil || *op.ReceiptBlockNumber != 6 {
+		t.Fatalf("reverted block mismatch: %+v", op.ReceiptBlockNumber)
+	}
+	if string(op.ReceiptData) != "revert" || string(op.RawTransaction) != "raw" {
+		t.Fatalf("reverted BLOBs mismatch: receipt=%q raw=%q", op.ReceiptData, op.RawTransaction)
+	}
+	if op.FailureReason == nil || *op.FailureReason != "reverted" {
+		t.Fatalf("reverted failure reason mismatch: %+v", op.FailureReason)
+	}
+	firstReceipt := op.ReceiptData
+	if len(firstReceipt) > 0 {
+		firstReceipt[0] ^= 0xff
+	}
+	if err := scanChainOperation(db.QueryRowContext(ctx, `select `+chainOperationColumns+` from chain_operations where status = 'failed' and receipt_status = 0`), &op); err != nil {
+		t.Fatalf("re-scan reverted failed operation: %v", err)
+	}
+	if string(op.ReceiptData) != "revert" {
+		t.Fatalf("scanner returned aliased (not cloned) receipt BLOB: %q", op.ReceiptData)
 	}
 }

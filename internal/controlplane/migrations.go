@@ -2131,18 +2131,6 @@ func installInviteDigestSchema(ctx context.Context, tx *sql.Tx) error {
 // Migration 22: lifecycle, roles, invite delivery, and chain operations.
 // ---------------------------------------------------------------------------
 
-// v21RegistryColumns is the exact physical column order of the registries table
-// as produced by migrations 1, 2, and 6. Migration 22 validates this shape
-// before touching the table so a malformed v21 lookalike (missing/renamed
-// columns, or extra columns from a partial manual attempt) is rejected by name
-// AND order rather than accepted by column name alone.
-var v21RegistryColumns = []string{
-	"id", "slug", "host", "ens_name", "owner_user_id", "feed_owner_address",
-	"encrypted_feed_private_key", "default_stamp_batch_id", "anonymous_pull",
-	"created_at", "feed_key_ciphertext", "feed_key_nonce", "feed_key_version",
-	"provisioning_state",
-}
-
 // v21ProvisioningUpdateGuardTriggerSQL is the exact stored form of migration
 // 6's BEFORE UPDATE guard. SQLite canonicalizes the leading `create trigger`
 // keywords to `CREATE TRIGGER`, so the expected form is written in that case
@@ -2166,15 +2154,18 @@ const v21ProvisioningInsertGuardTriggerSQL = `CREATE TRIGGER registries_provisio
 // projection, the quote inputs, or the policy-pending flag are incoherent.
 const registryLifecycleCoherenceCond = `
 	new.provisioning_state not in ('created','awaiting_funds','funded','buying','publishing','ready','failed')
+	or typeof(new.retryable) <> 'integer'
 	or new.retryable not in (0,1)
+	or typeof(new.policy_pending) <> 'integer'
 	or new.policy_pending not in (0,1)
-	or (new.quote_size_bytes is not null and new.quote_size_bytes <= 0)
-	or (new.quote_duration_days is not null and new.quote_duration_days <= 0)
-	or (new.quote_redundancy is not null and new.quote_redundancy not in ('none','medium'))
+	or (new.quote_size_bytes is not null and (typeof(new.quote_size_bytes) <> 'integer' or new.quote_size_bytes <= 0))
+	or (new.quote_duration_days is not null and (typeof(new.quote_duration_days) <> 'integer' or new.quote_duration_days <= 0))
+	or (new.quote_redundancy is not null and (typeof(new.quote_redundancy) <> 'text' or new.quote_redundancy not in ('none','medium')))
 	or ((new.quote_size_bytes is null) <> (new.quote_duration_days is null))
 	or ((new.quote_size_bytes is null) <> (new.quote_redundancy is null))
-	or (new.retry_from_state is not null and new.retry_from_state not in ('created','awaiting_funds','funded','buying','publishing'))
-	or (new.failure_reason is not null and (length(new.failure_reason) < 1 or length(new.failure_reason) > 512))
+	or (new.retry_from_state is not null and (typeof(new.retry_from_state) <> 'text' or new.retry_from_state not in ('created','awaiting_funds','funded','buying','publishing')))
+	or (new.failure_reason is not null and (typeof(new.failure_reason) <> 'text' or length(new.failure_reason) < 1 or length(new.failure_reason) > 512))
+	or (new.lifecycle_updated_at is not null and typeof(new.lifecycle_updated_at) <> 'text')
 	or (new.provisioning_state = 'failed' and (new.failure_reason is null or new.retry_from_state is null))
 	or (new.provisioning_state <> 'failed' and (new.failure_reason is not null or new.retry_from_state is not null or new.retryable <> 0))`
 
@@ -2213,7 +2204,14 @@ const registryMembershipOwnerLockInsertCond = `new.user_id = (select owner_user_
 const registryMembershipOwnerLockUpdateCond = `(new.user_id = (select owner_user_id from registries where registries.id = new.registry_id)
 		and new.role <> 'admin')
 	or (old.user_id = (select owner_user_id from registries where registries.id = old.registry_id)
-		and new.role <> 'admin')`
+		and new.role <> 'admin')
+	or (old.user_id = (select owner_user_id from registries where registries.id = old.registry_id)
+		and (new.registry_id <> old.registry_id or new.user_id <> old.user_id))`
+
+// registryMembershipOwnerDeleteCond is true when the DELETE would remove the
+// registry owner's membership, stripping the owner's admin access. Ownership
+// transfer is not offered in v1, so the owner membership can never be deleted.
+const registryMembershipOwnerDeleteCond = `old.user_id = (select owner_user_id from registries where registries.id = old.registry_id)`
 
 const registryMembershipOwnerLockInsertTriggerSQL = `create trigger registry_memberships_owner_lock_guard before insert on registry_memberships
 	for each row when ` + registryMembershipOwnerLockInsertCond + `
@@ -2222,6 +2220,18 @@ const registryMembershipOwnerLockInsertTriggerSQL = `create trigger registry_mem
 const registryMembershipOwnerLockUpdateTriggerSQL = `create trigger registry_memberships_owner_lock_guard_update before update on registry_memberships
 	for each row when ` + registryMembershipOwnerLockUpdateCond + `
 	begin select raise(abort, 'registry owner membership must be admin'); end`
+
+const registryMembershipOwnerDeleteTriggerSQL = `create trigger registry_memberships_owner_lock_guard_delete before delete on registry_memberships
+	for each row when ` + registryMembershipOwnerDeleteCond + `
+	begin select raise(abort, 'registry owner membership cannot be deleted'); end`
+
+// registriesOwnershipTransferGuardTriggerSQL rejects any change to a registry's
+// owner_user_id. Ownership transfer is not offered in v1, so a direct SQL update
+// must not be able to hand ownership (and the schema-enforced admin membership)
+// to another principal.
+const registriesOwnershipTransferGuardTriggerSQL = `create trigger registries_ownership_transfer_guard before update of owner_user_id on registries
+	for each row when new.owner_user_id <> old.owner_user_id
+	begin select raise(abort, 'registry ownership transfer is not supported'); end`
 
 // inviteRoleProjectionCond mirrors membershipRoleProjectionCond for invites.
 const inviteRoleProjectionCond = `not (
@@ -2265,21 +2275,22 @@ const registryInviteDeliveryUpdateGuardTriggerSQL = `create trigger registry_inv
 // registry while historical confirmed/failed rows accumulate.
 const chainOperationsTableSQL = `create table chain_operations (
 	id integer primary key autoincrement,
-	registry_id integer not null references registries(id) on delete cascade,
+	registry_id integer not null references registries(id) on delete cascade
+		check (typeof(registry_id) = 'integer' and registry_id > 0),
 	kind text not null check (typeof(kind) = 'text' and kind in ('buy','topup')),
 	step text not null check (typeof(step) = 'text' and step in ('approve','create','topup')),
 	status text not null check (typeof(status) = 'text' and status in ('reserved','signed','broadcast','confirmed','failed')),
-	nonce integer,
-	raw_transaction blob,
+	nonce integer check (nonce is null or typeof(nonce) = 'integer'),
+	raw_transaction blob check (raw_transaction is null or typeof(raw_transaction) = 'blob'),
 	transaction_hash text check (transaction_hash is null or (typeof(transaction_hash) = 'text' and length(transaction_hash) between 1 and 128)),
 	attempts integer not null default 0 check (typeof(attempts) = 'integer' and attempts >= 0),
 	receipt_status integer check (receipt_status is null or (typeof(receipt_status) = 'integer' and receipt_status in (0,1))),
 	receipt_block_number integer check (receipt_block_number is null or (typeof(receipt_block_number) = 'integer' and receipt_block_number >= 0)),
-	receipt_data blob,
+	receipt_data blob check (receipt_data is null or typeof(receipt_data) = 'blob'),
 	failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),
-	retryable integer not null default 0 check (retryable in (0,1)),
-	created_at text not null,
-	updated_at text not null,
+	retryable integer not null default 0 check (typeof(retryable) = 'integer' and retryable in (0,1)),
+	created_at text not null check (typeof(created_at) = 'text'),
+	updated_at text not null check (typeof(updated_at) = 'text'),
 	-- step/kind agreement
 	check ((step = 'approve' and kind in ('buy','topup')) or (step = 'create' and kind = 'buy') or (step = 'topup' and kind = 'topup')),
 	-- signed material is all-null or all-present
@@ -2287,11 +2298,15 @@ const chainOperationsTableSQL = `create table chain_operations (
 	check ((nonce is null) = (transaction_hash is null)),
 	check (status not in ('signed','broadcast','confirmed') or (nonce is not null and raw_transaction is not null and transaction_hash is not null)),
 	check (status <> 'reserved' or (nonce is null and raw_transaction is null and transaction_hash is null)),
-	-- receipt fields are all-null or all-present, and only confirmed may carry them
+	-- receipt fields are all-null or all-present; only confirmed/failed may carry
+	-- them, confirmed only as a successful receipt, failed only as a reverted one.
 	check ((receipt_status is null) = (receipt_block_number is null)),
 	check ((receipt_status is null) = (receipt_data is null)),
-	check (status = 'confirmed' or (receipt_status is null and receipt_block_number is null and receipt_data is null)),
-	-- failed-only failure projection
+	check (status in ('confirmed','failed') or (receipt_status is null and receipt_block_number is null and receipt_data is null)),
+	check (status <> 'confirmed' or (receipt_status is not null and receipt_status = 1)),
+	check (status <> 'failed' or receipt_status is null or receipt_status = 0),
+	-- failed-only failure projection; every failed row carries a bounded reason
+	check (status <> 'failed' or failure_reason is not null),
 	check (status = 'failed' or failure_reason is null),
 	check (status = 'failed' or retryable = 0)
 )`
@@ -2313,14 +2328,14 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	// NULL DEFAULT and CHECK is supported and applies the default to existing
 	// rows (controller-verified).
 	for _, stmt := range []string{
-		`alter table registries add column failure_reason text check (failure_reason is null or length(failure_reason) between 1 and 512)`,
-		`alter table registries add column retry_from_state text check (retry_from_state is null or retry_from_state in ('created','awaiting_funds','funded','buying','publishing'))`,
-		`alter table registries add column retryable integer not null default 0 check (retryable in (0,1))`,
-		`alter table registries add column quote_size_bytes integer check (quote_size_bytes is null or quote_size_bytes > 0)`,
-		`alter table registries add column quote_duration_days integer check (quote_duration_days is null or quote_duration_days > 0)`,
-		`alter table registries add column quote_redundancy text check (quote_redundancy is null or quote_redundancy in ('none','medium'))`,
-		`alter table registries add column policy_pending integer not null default 0 check (policy_pending in (0,1))`,
-		`alter table registries add column lifecycle_updated_at text`,
+		`alter table registries add column failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512))`,
+		`alter table registries add column retry_from_state text check (retry_from_state is null or (typeof(retry_from_state) = 'text' and retry_from_state in ('created','awaiting_funds','funded','buying','publishing')))`,
+		`alter table registries add column retryable integer not null default 0 check (typeof(retryable) = 'integer' and retryable in (0,1))`,
+		`alter table registries add column quote_size_bytes integer check (quote_size_bytes is null or (typeof(quote_size_bytes) = 'integer' and quote_size_bytes > 0))`,
+		`alter table registries add column quote_duration_days integer check (quote_duration_days is null or (typeof(quote_duration_days) = 'integer' and quote_duration_days > 0))`,
+		`alter table registries add column quote_redundancy text check (quote_redundancy is null or (typeof(quote_redundancy) = 'text' and quote_redundancy in ('none','medium')))`,
+		`alter table registries add column policy_pending integer not null default 0 check (typeof(policy_pending) = 'integer' and policy_pending in (0,1))`,
+		`alter table registries add column lifecycle_updated_at text check (lifecycle_updated_at is null or typeof(lifecycle_updated_at) = 'text')`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: add registry lifecycle column: %w", err)
@@ -2354,8 +2369,9 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("migration 22: %d registry rows violate the lifecycle invariants; refusing to migrate", bad)
 	}
 
-	// 5. Install the lifecycle guards.
-	for _, stmt := range []string{registryLifecycleInsertGuardTriggerSQL, registryLifecycleUpdateGuardTriggerSQL} {
+	// 5. Install the lifecycle guards plus the ownership-transfer guard (a
+	// registry's owner_user_id is immutable in v1).
+	for _, stmt := range []string{registryLifecycleInsertGuardTriggerSQL, registryLifecycleUpdateGuardTriggerSQL, registriesOwnershipTransferGuardTriggerSQL} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: install lifecycle guard: %w", err)
 		}
@@ -2397,6 +2413,7 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 		registryMembershipRoleUpdateGuardTriggerSQL,
 		registryMembershipOwnerLockInsertTriggerSQL,
 		registryMembershipOwnerLockUpdateTriggerSQL,
+		registryMembershipOwnerDeleteTriggerSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: install membership guard: %w", err)
@@ -2463,69 +2480,396 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 }
 
 // validateV21LifecyclePrerequisites refuses migration 22 unless the database
-// carries the exact v21 registries column shape AND the two provisioning-state
-// guard triggers with their genuine guarding semantics. A malformed v21
-// lookalike is rejected before any DDL or data change.
+// carries the complete project-produced v21 prerequisite schema for every table
+// migration 22 touches (registries, registry_memberships, registry_invites):
+// the exact columns in order with their declared types, NOT NULL, defaults and
+// primary keys; the required CHECK fragments; the required UNIQUE indexes and
+// foreign keys (including cascade actions); the required invite status index;
+// and the required guard/lifecycle triggers. A v21 lookalike whose column
+// type/default/constraint, UNIQUE/FK/cascade, index, or trigger was weakened or
+// removed is rejected before any DDL or data mutation, so a malformed v21
+// database fails atomically with version 21 still recorded.
 func validateV21LifecyclePrerequisites(ctx context.Context, tx *sql.Tx) error {
-	var objType string
-	if err := tx.QueryRowContext(ctx, `select type from sqlite_master where name = 'registries'`).Scan(&objType); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("migration 22 prerequisite: registries table is missing")
+	for _, table := range []string{"registries", "registry_memberships", "registry_invites"} {
+		if err := validateV21TableColumns(ctx, tx, table, v21PrerequisiteColumns[table]); err != nil {
+			return err
 		}
-		return fmt.Errorf("migration 22 prerequisite: read registries object type: %w", err)
-	}
-	if objType != "table" {
-		return fmt.Errorf("migration 22 prerequisite: registries is not a table")
-	}
-
-	rows, err := tx.QueryContext(ctx, `select name from pragma_table_info('registries')`)
-	if err != nil {
-		return fmt.Errorf("migration 22 prerequisite: read registries columns: %w", err)
-	}
-	var got []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return fmt.Errorf("migration 22 prerequisite: scan registries column: %w", err)
-		}
-		got = append(got, name)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("migration 22 prerequisite: iterate registries columns: %w", err)
-	}
-	if len(got) != len(v21RegistryColumns) {
-		return fmt.Errorf("migration 22 prerequisite: registries has %d columns, want the v21 shape", len(got))
-	}
-	for i, want := range v21RegistryColumns {
-		if got[i] != want {
-			return fmt.Errorf("migration 22 prerequisite: registries column %d is %q, want %q", i, got[i], want)
+		if err := validateV21RequiredChecks(ctx, tx, table, v21PrerequisiteChecks[table]); err != nil {
+			return err
 		}
 	}
-
-	for _, tc := range []struct{ name, want string }{
-		{"registries_provisioning_state_guard", v21ProvisioningUpdateGuardTriggerSQL},
-		{"registries_provisioning_state_guard_insert", v21ProvisioningInsertGuardTriggerSQL},
-	} {
-		stored, ok, err := storedObjectSQL(ctx, tx, "trigger", tc.name)
-		if err != nil {
-			return fmt.Errorf("migration 22 prerequisite: read trigger %s: %w", tc.name, err)
-		}
-		if !ok {
-			return fmt.Errorf("migration 22 prerequisite: trigger %s is missing", tc.name)
-		}
-		gotNorm, err := normalizeSQL(stored)
-		if err != nil {
-			return fmt.Errorf("migration 22 prerequisite: trigger %s is malformed", tc.name)
-		}
-		wantNorm, err := normalizeSQL(tc.want)
-		if err != nil {
-			return fmt.Errorf("migration 22 prerequisite: canonical guard is malformed")
-		}
-		if gotNorm != wantNorm {
-			return fmt.Errorf("migration 22 prerequisite: trigger %s does not carry the v21 guarding semantics", tc.name)
+	if err := validateV21UniqueIndexes(ctx, tx, "registries", [][]string{{"slug"}, {"host"}}); err != nil {
+		return err
+	}
+	if err := validateV21RegistriesOwnerConstraint(ctx, tx); err != nil {
+		return err
+	}
+	if err := validateV21RegistryMembershipsConstraints(ctx, tx); err != nil {
+		return err
+	}
+	if err := validateV21InviteConstraints(ctx, tx); err != nil {
+		return err
+	}
+	if err := validateV21NamedIndex(ctx, tx, "registry_invites", "idx_registry_invites_registry_status", v21InviteStatusIndexSQL); err != nil {
+		return err
+	}
+	for _, tc := range v21PrerequisiteTriggers {
+		if err := validateV21ObjectSQL(ctx, tx, "trigger", tc.name, tc.want, "trigger"); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// v21PrerequisiteTriggers is the exact set of triggers migrations 1-21 install
+// on the tables migration 22 touches. A missing or rewritten trigger (including
+// a same-name lookalike) is a malformed v21 prerequisite.
+var v21PrerequisiteTriggers = []struct{ name, want string }{
+	{"registries_feed_key_complete_insert", v21FeedKeyCompleteInsertTriggerSQL},
+	{"registries_feed_key_complete_update", v21FeedKeyCompleteUpdateTriggerSQL},
+	{"registries_provisioning_state_guard", v21ProvisioningUpdateGuardTriggerSQL},
+	{"registries_provisioning_state_guard_insert", v21ProvisioningInsertGuardTriggerSQL},
+	{"registry_invites_born_pending", inviteBornPendingTriggerSQL},
+	{"registry_invites_terminal_status", inviteTerminalStatusTriggerSQL},
+	{"registry_invites_no_unattributed_acceptance", inviteNoUnattributedAcceptanceTriggerSQL},
+	{"registry_invites_legacy_flag_locked", inviteLegacyFlagLockedTriggerSQL},
+	{"registry_invites_legacy_attribution_immutable", v21InviteLegacyAttributionImmutableTriggerSQL},
+}
+
+// v21FeedKeyCompleteInsertTriggerSQL is the SQLite-stored (leading keywords
+// uppercased) form of mutation 2's feed-key envelope INSERT trigger.
+const v21FeedKeyCompleteInsertTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_insert before insert on registries
+			for each row when ` + feedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
+
+// v21FeedKeyCompleteUpdateTriggerSQL is the SQLite-stored form of migration 2's
+// feed-key envelope UPDATE trigger.
+const v21FeedKeyCompleteUpdateTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_update before update on registries
+			for each row when ` + feedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
+
+// v21InviteLegacyAttributionImmutableTriggerSQL is the SQLite-stored form of the
+// legacy-attribution immutability trigger (production writes it lowercase;
+// SQLite stores the leading keywords uppercased).
+const v21InviteLegacyAttributionImmutableTriggerSQL = `CREATE TRIGGER registry_invites_legacy_attribution_immutable before update on registry_invites
+	for each row when OLD.legacy_unattributed = 1
+	begin select raise(abort, 'legacy_unattributed invites are immutable historical records'); end`
+
+// v21PrerequisiteColumn is the required physical shape of one v21 prerequisite
+// column, as reported by SQLite's table_info introspection: declared type,
+// NOT NULL, default literal, and primary-key membership.
+type v21PrerequisiteColumn struct {
+	name       string
+	typ        string
+	notNull    bool
+	defaultSQL string
+	pk         bool
+}
+
+// v21PrerequisiteColumns is the exact column shape (name, order, declared type,
+// NOT NULL, default, primary key) migrations 1-21 produce for each table
+// migration 22 touches. A v21 lookalike that changes a column's type, drops a
+// NOT NULL, or alters a default is rejected.
+var v21PrerequisiteColumns = map[string][]v21PrerequisiteColumn{
+	"registries": {
+		{name: "id", typ: "integer", pk: true},
+		{name: "slug", typ: "text", notNull: true},
+		{name: "host", typ: "text", notNull: true},
+		{name: "ens_name", typ: "text", notNull: true},
+		{name: "owner_user_id", typ: "integer", notNull: true},
+		{name: "feed_owner_address", typ: "text", notNull: true},
+		{name: "encrypted_feed_private_key", typ: "text", notNull: true},
+		{name: "default_stamp_batch_id", typ: "text", notNull: true},
+		{name: "anonymous_pull", typ: "integer", notNull: true},
+		{name: "created_at", typ: "text", notNull: true},
+		{name: "feed_key_ciphertext", typ: "blob"},
+		{name: "feed_key_nonce", typ: "blob"},
+		{name: "feed_key_version", typ: "integer"},
+		{name: "provisioning_state", typ: "text", notNull: true, defaultSQL: "'ready'"},
+	},
+	"registry_memberships": {
+		{name: "id", typ: "integer", pk: true},
+		{name: "registry_id", typ: "integer", notNull: true},
+		{name: "user_id", typ: "integer", notNull: true},
+		{name: "role", typ: "text", notNull: true},
+		{name: "can_pull", typ: "integer", notNull: true},
+		{name: "can_push", typ: "integer", notNull: true},
+		{name: "created_at", typ: "text", notNull: true},
+	},
+	"registry_invites": {
+		{name: "id", typ: "integer", pk: true},
+		{name: "registry_id", typ: "integer", notNull: true},
+		{name: "email", typ: "text", notNull: true},
+		{name: "role", typ: "text", notNull: true},
+		{name: "can_pull", typ: "integer", notNull: true},
+		{name: "can_push", typ: "integer", notNull: true},
+		{name: "token_digest", typ: "blob", notNull: true},
+		{name: "status", typ: "text", notNull: true},
+		{name: "accepted_by_user_id", typ: "integer"},
+		{name: "legacy_unattributed", typ: "integer", notNull: true, defaultSQL: "0"},
+		{name: "expires_at", typ: "text", notNull: true},
+		{name: "accepted_at", typ: "text"},
+		{name: "revoked_at", typ: "text"},
+		{name: "created_at", typ: "text", notNull: true},
+	},
+}
+
+// v21PrerequisiteChecks lists CHECK constraints that must survive verbatim
+// (after whitespace normalization) in each table's stored SQL. CHECK bodies are
+// not introspectable through pragmas, so requiring the exact normalized
+// fragment rejects a weakened or removed CHECK.
+var v21PrerequisiteChecks = map[string][]string{
+	"registry_invites": {
+		`check (typeof(token_digest) = 'blob' and length(token_digest) = 32)`,
+		`check (status in ('pending','accepted','revoked'))`,
+		`check (legacy_unattributed in (0,1))`,
+		`check (can_pull = 1 or can_push = 1)`,
+		`check ((status = 'revoked') = (revoked_at is not null))`,
+		`check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1)`,
+		`check (accepted_at is null or status = 'accepted')`,
+	},
+}
+
+// validateV21TableColumns compares a table's introspected column shape with the
+// required v21 shape in order, failing on any name, type, NOT NULL, default, or
+// primary-key difference.
+func validateV21TableColumns(ctx context.Context, tx *sql.Tx, table string, want []v21PrerequisiteColumn) error {
+	rows, err := tx.QueryContext(ctx, `select "name", "type", "notnull", "dflt_value", "pk" from pragma_table_info(?) order by cid`, table)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	var got []v21PrerequisiteColumn
+	for rows.Next() {
+		var c v21PrerequisiteColumn
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&c.name, &c.typ, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("migration 22 prerequisite: scan %s columns: %w", table, err)
+		}
+		c.notNull = notNull == 1
+		c.pk = pk >= 1
+		if dflt.Valid {
+			c.defaultSQL = dflt.String
+		}
+		got = append(got, c)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read %s columns: %w", table, err)
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("migration 22 prerequisite: table %s has %d columns, want %d", table, len(got), len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.name != w.name {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %d is %q, want %q", table, i, g.name, w.name)
+		}
+		if !strings.EqualFold(strings.TrimSpace(g.typ), strings.TrimSpace(w.typ)) {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %s has type %q, want %q", table, w.name, g.typ, w.typ)
+		}
+		if g.notNull != w.notNull {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %s NOT NULL is %v, want %v", table, w.name, g.notNull, w.notNull)
+		}
+		if g.pk != w.pk {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %s primary key is %v, want %v", table, w.name, g.pk, w.pk)
+		}
+		gotDefault, err := normalizeSQL(g.defaultSQL)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %s has a malformed default", table, w.name)
+		}
+		wantDefault, err := normalizeSQL(w.defaultSQL)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: canonical default for %s.%s is malformed", table, w.name)
+		}
+		if gotDefault != wantDefault {
+			return fmt.Errorf("migration 22 prerequisite: table %s column %s has default %q, want %q", table, w.name, g.defaultSQL, w.defaultSQL)
+		}
+	}
+	return nil
+}
+
+// validateV21RequiredChecks requires each listed CHECK fragment to appear in the
+// table's normalized stored SQL.
+func validateV21RequiredChecks(ctx context.Context, tx *sql.Tx, table string, checks []string) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	stored, ok, err := storedObjectSQL(ctx, tx, "table", table)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read table %s: %w", table, err)
+	}
+	if !ok {
+		return fmt.Errorf("migration 22 prerequisite: table %s is missing", table)
+	}
+	norm, err := normalizeSQL(stored)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: table %s is malformed", table)
+	}
+	for _, c := range checks {
+		want, err := normalizeSQL(c)
+		if err != nil {
+			return fmt.Errorf("migration 22 prerequisite: canonical check for %s is malformed", table)
+		}
+		if !strings.Contains(norm, want) {
+			return fmt.Errorf("migration 22 prerequisite: table %s is missing required check %s", table, c)
+		}
+	}
+	return nil
+}
+
+// validateV21UniqueIndexes requires each listed column set to be enforced by a
+// UNIQUE constraint on the table.
+func validateV21UniqueIndexes(ctx context.Context, tx *sql.Tx, table string, want [][]string) error {
+	indexes, err := readAutoUniqueIndexColumns(ctx, tx, table)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read %s unique indexes: %w", table, err)
+	}
+	for _, cols := range want {
+		if !containsColumnSet(indexes, cols) {
+			return fmt.Errorf("migration 22 prerequisite: %s is missing unique(%s)", table, strings.Join(cols, ", "))
+		}
+	}
+	return nil
+}
+
+// v21InviteStatusIndexSQL is the explicit invite status index created by
+// migration 4.
+const v21InviteStatusIndexSQL = `CREATE INDEX idx_registry_invites_registry_status on registry_invites(registry_id, status)`
+
+// validateV21ObjectSQL compares the normalized stored SQL of one named schema
+// object against the exact expected project-produced text.
+func validateV21ObjectSQL(ctx context.Context, tx *sql.Tx, typ, name, want, label string) error {
+	stored, ok, err := storedObjectSQL(ctx, tx, typ, name)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read %s %s: %w", label, name, err)
+	}
+	if !ok {
+		return fmt.Errorf("migration 22 prerequisite: %s %s is missing", label, name)
+	}
+	gotNorm, err := normalizeSQL(stored)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: %s %s is malformed", label, name)
+	}
+	wantNorm, err := normalizeSQL(want)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: canonical %s %s is malformed", label, name)
+	}
+	if gotNorm != wantNorm {
+		return fmt.Errorf("migration 22 prerequisite: %s %s does not match the project-produced v21 shape", label, name)
+	}
+	return nil
+}
+
+// validateV21NamedIndex compares a named index's normalized stored SQL with the
+// expected text, failing when it is missing or altered.
+func validateV21NamedIndex(ctx context.Context, tx *sql.Tx, tbl, name, want string) error {
+	cols, err := readIndexColumns(ctx, tx, tbl, name)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read index %s: %w", name, err)
+	}
+	if cols == nil {
+		return fmt.Errorf("migration 22 prerequisite: index %s is missing", name)
+	}
+	return validateV21ObjectSQL(ctx, tx, "index", name, want, "index")
+}
+
+// validateV21RegistriesOwnerConstraint re-checks the registries table's required
+// owner_user_id -> users(id) foreign key.
+func validateV21RegistriesOwnerConstraint(ctx context.Context, tx *sql.Tx) error {
+	fks, err := readInviteForeignKeys(ctx, tx, "registries")
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read registries foreign keys: %w", err)
+	}
+	want := inviteForeignKey{table: "users", fromCol: "owner_user_id", toCol: "id", onUpdate: "NO ACTION", onDelete: "NO ACTION"}
+	got, ok := fks["owner_user_id"]
+	if !ok {
+		return fmt.Errorf("migration 22 prerequisite: registries is missing the owner_user_id foreign key")
+	}
+	if got != want {
+		return fmt.Errorf("migration 22 prerequisite: registries foreign key owner_user_id is %+v, want %+v", got, want)
+	}
+	return nil
+}
+
+// validateV21RegistryMembershipsConstraints re-checks the membership table's
+// required foreign keys (registry_id -> registries ON DELETE CASCADE,
+// user_id -> users ON DELETE CASCADE) and unique(registry_id, user_id).
+func validateV21RegistryMembershipsConstraints(ctx context.Context, tx *sql.Tx) error {
+	fks, err := readInviteForeignKeys(ctx, tx, "registry_memberships")
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read membership foreign keys: %w", err)
+	}
+	want := []inviteForeignKey{
+		{table: "registries", fromCol: "registry_id", toCol: "id", onUpdate: "NO ACTION", onDelete: "CASCADE"},
+		{table: "users", fromCol: "user_id", toCol: "id", onUpdate: "NO ACTION", onDelete: "CASCADE"},
+	}
+	for _, w := range want {
+		got, ok := fks[w.fromCol]
+		if !ok {
+			return fmt.Errorf("migration 22 prerequisite: registry_memberships is missing the %s foreign key", w.fromCol)
+		}
+		if got != w {
+			return fmt.Errorf("migration 22 prerequisite: registry_memberships foreign key %s is %+v, want %+v", w.fromCol, got, w)
+		}
+	}
+	indexes, err := readAutoUniqueIndexColumns(ctx, tx, "registry_memberships")
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read membership unique indexes: %w", err)
+	}
+	if !containsColumnSet(indexes, []string{"registry_id", "user_id"}) {
+		return fmt.Errorf("migration 22 prerequisite: registry_memberships is missing unique(registry_id, user_id)")
+	}
+	return nil
+}
+
+// validateV21InviteConstraints re-checks the invite table's required foreign
+// keys (registry_id -> registries ON DELETE CASCADE, accepted_by_user_id ->
+// users) and unique token_digest.
+func validateV21InviteConstraints(ctx context.Context, tx *sql.Tx) error {
+	fks, err := readInviteForeignKeys(ctx, tx, "registry_invites")
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read invite foreign keys: %w", err)
+	}
+	want := []inviteForeignKey{
+		{table: "registries", fromCol: "registry_id", toCol: "id", onUpdate: "NO ACTION", onDelete: "CASCADE"},
+		{table: "users", fromCol: "accepted_by_user_id", toCol: "id", onUpdate: "NO ACTION", onDelete: "NO ACTION"},
+	}
+	for _, w := range want {
+		got, ok := fks[w.fromCol]
+		if !ok {
+			return fmt.Errorf("migration 22 prerequisite: registry_invites is missing the %s foreign key", w.fromCol)
+		}
+		if got != w {
+			return fmt.Errorf("migration 22 prerequisite: registry_invites foreign key %s is %+v, want %+v", w.fromCol, got, w)
+		}
+	}
+	indexes, err := readAutoUniqueIndexColumns(ctx, tx, "registry_invites")
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read invite unique indexes: %w", err)
+	}
+	if !containsColumnSet(indexes, []string{"token_digest"}) {
+		return fmt.Errorf("migration 22 prerequisite: registry_invites is missing unique(token_digest)")
+	}
+	return nil
+}
+
+// containsColumnSet reports whether any of the index column lists equals want.
+func containsColumnSet(have [][]string, want []string) bool {
+	for _, cols := range have {
+		if len(cols) != len(want) {
+			continue
+		}
+		match := true
+		for i := range want {
+			if cols[i] != want[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
