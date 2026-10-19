@@ -626,6 +626,43 @@ func (c *Client) Broadcast(ctx context.Context, raw []byte) error {
 	return nil
 }
 
+// TransactionByHash reports whether the exact transaction is known to the
+// endpoint. A null result is absent, not an error. A non-null result must carry
+// the requested hash, decode canonically to a transaction whose computed hash
+// and chain id match the request; anything else is rejected as malformed.
+func (c *Client) TransactionByHash(ctx context.Context, hash common.Hash) (bool, error) {
+	if hash == (common.Hash{}) {
+		return false, ErrRPCBadResponse
+	}
+	if err := c.verifyChain(ctx); err != nil {
+		return false, err
+	}
+	raw, err := c.call(ctx, "eth_getTransactionByHash", []any{hash})
+	if err != nil {
+		return false, err
+	}
+	if isNullResult(raw) {
+		return false, nil
+	}
+	var identity struct {
+		Hash common.Hash `json:"hash"`
+	}
+	if err := json.Unmarshal(raw, &identity); err != nil || identity.Hash != hash {
+		return false, ErrRPCBadResponse
+	}
+	var tx types.Transaction
+	if err := json.Unmarshal(raw, &tx); err != nil {
+		return false, ErrRPCBadResponse
+	}
+	if tx.Hash() != hash {
+		return false, ErrRPCBadResponse
+	}
+	if tx.ChainId() == nil || !tx.ChainId().IsUint64() || tx.ChainId().Uint64() != c.cfg.ChainID {
+		return false, ErrRPCBadResponse
+	}
+	return true, nil
+}
+
 // ---------------------------------------------------------------------------
 // Receipts
 // ---------------------------------------------------------------------------

@@ -23,10 +23,20 @@ import (
 	"github.com/uncloud-registry/registry/internal/controlplane/chain"
 )
 
-var testPostageContract = common.HexToAddress("0x1111111111111111111111111111111111111111")
+const testExecutorChainID uint64 = 11155111
+
+var (
+	testPostageContract = common.HexToAddress("0x1111111111111111111111111111111111111111")
+	testBZZToken        = common.HexToAddress("0x2222222222222222222222222222222222222222")
+)
 
 type fakePostageTransactions struct {
-	mu sync.Mutex
+	mu     sync.Mutex
+	signer PostageTransactions
+
+	approveBuild func(ApproveRequest) (SignedTransaction, error)
+	createBuild  func(CreateBatchRequest) (SignedTransaction, error)
+	topUpBuild   func(TopUpRequest) (SignedTransaction, error)
 
 	approveCalls int
 	createCalls  int
@@ -45,16 +55,6 @@ type fakePostageTransactions struct {
 	topUpReqs     []TopUpRequest
 }
 
-func signedFixture(prefix string, nonce uint64) SignedTransaction {
-	raw := []byte(fmt.Sprintf("%s-%d", prefix, nonce))
-	return SignedTransaction{
-		Raw:   raw,
-		Hash:  ethcrypto.Keccak256Hash(raw),
-		Nonce: nonce,
-		To:    testPostageContract,
-	}
-}
-
 func (f *fakePostageTransactions) recordKey(key []byte) {
 	f.lastKey = key
 	cp := append([]byte(nil), key...)
@@ -71,7 +71,10 @@ func (f *fakePostageTransactions) Approve(req ApproveRequest) (SignedTransaction
 	if f.approveErr != nil {
 		return SignedTransaction{}, f.approveErr
 	}
-	return signedFixture("approve", req.Nonce), nil
+	if f.approveBuild != nil {
+		return f.approveBuild(req)
+	}
+	return f.signer.Approve(req)
 }
 
 func (f *fakePostageTransactions) CreateBatch(req CreateBatchRequest) (SignedTransaction, error) {
@@ -84,7 +87,10 @@ func (f *fakePostageTransactions) CreateBatch(req CreateBatchRequest) (SignedTra
 	if f.createErr != nil {
 		return SignedTransaction{}, f.createErr
 	}
-	return signedFixture("create", req.Nonce), nil
+	if f.createBuild != nil {
+		return f.createBuild(req)
+	}
+	return f.signer.CreateBatch(req)
 }
 
 func (f *fakePostageTransactions) TopUp(req TopUpRequest) (SignedTransaction, error) {
@@ -97,7 +103,10 @@ func (f *fakePostageTransactions) TopUp(req TopUpRequest) (SignedTransaction, er
 	if f.topUpErr != nil {
 		return SignedTransaction{}, f.topUpErr
 	}
-	return signedFixture("topup", req.Nonce), nil
+	if f.topUpBuild != nil {
+		return f.topUpBuild(req)
+	}
+	return f.signer.TopUp(req)
 }
 
 type fakeTransactionNetwork struct {
@@ -106,8 +115,14 @@ type fakeTransactionNetwork struct {
 	broadcastCalls int
 	broadcastRaws  [][]byte
 	broadcastErrs  []error
+	broadcastHook  func(int)
+
+	transactionKnown bool
+	transactionErr   error
+	transactionCalls int
 
 	receiptCalls  int
+	receiptHook   func(int)
 	receiptErr    error
 	receiptStatus chain.ReceiptStatus
 	receiptBlock  uint64
@@ -117,33 +132,65 @@ type fakeTransactionNetwork struct {
 
 func (f *fakeTransactionNetwork) Broadcast(_ context.Context, raw []byte) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.broadcastCalls++
+	call := f.broadcastCalls
 	f.broadcastRaws = append(f.broadcastRaws, append([]byte(nil), raw...))
+	var err error
 	if len(f.broadcastErrs) > 0 {
-		err := f.broadcastErrs[0]
+		err = f.broadcastErrs[0]
 		f.broadcastErrs = f.broadcastErrs[1:]
-		return err
 	}
-	return nil
+	hook := f.broadcastHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	return err
+}
+
+func (f *fakeTransactionNetwork) TransactionByHash(_ context.Context, _ common.Hash) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.transactionCalls++
+	if f.transactionErr != nil {
+		return false, f.transactionErr
+	}
+	return f.transactionKnown, nil
 }
 
 func (f *fakeTransactionNetwork) Receipt(_ context.Context, hash common.Hash) (ReceiptState, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.receiptCalls++
+	call := f.receiptCalls
 	if f.receiptErr != nil {
-		return ReceiptState{}, f.receiptErr
+		err := f.receiptErr
+		f.mu.Unlock()
+		return ReceiptState{}, err
 	}
 	if f.receiptHash != nil {
 		hash = *f.receiptHash
 	}
-	return ReceiptState{
+	logs := append([]types.Log(nil), f.receiptLogs...)
+	for i := range logs {
+		if logs[i].TxHash == (common.Hash{}) {
+			logs[i].TxHash = hash
+		}
+		if logs[i].BlockNumber == 0 {
+			logs[i].BlockNumber = f.receiptBlock
+		}
+	}
+	hook := f.receiptHook
+	state := ReceiptState{
 		Status:      f.receiptStatus,
 		TxHash:      hash,
 		BlockNumber: f.receiptBlock,
-		Logs:        f.receiptLogs,
-	}, nil
+		Logs:        logs,
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	return state, nil
 }
 
 type fakeBatchCreatedDecoder struct {
@@ -207,10 +254,20 @@ func newChainExecutorHarness(t *testing.T) *chainExecutorHarness {
 	}
 
 	service := &Service{Store: store, FeedKeys: cipher}
-	txs := &fakePostageTransactions{}
-	network := &fakeTransactionNetwork{receiptStatus: chain.ReceiptSuccess, receiptBlock: 11}
+	signer, err := NewPostageTransactions(ChainTransactionConfig{
+		ChainID:         new(big.Int).SetUint64(testExecutorChainID),
+		BZZToken:        testBZZToken,
+		PostageContract: testPostageContract,
+	})
+	if err != nil {
+		t.Fatalf("new postage transactions: %v", err)
+	}
+	txs := &fakePostageTransactions{signer: signer}
+	network := &fakeTransactionNetwork{transactionKnown: true, receiptStatus: chain.ReceiptSuccess, receiptBlock: 11}
 	decoder := &fakeBatchCreatedDecoder{}
 	exec, err := NewChainExecutor(store, service, txs, network, ChainExecutorConfig{
+		ChainID:         testExecutorChainID,
+		BZZToken:        testBZZToken,
 		PostageContract: testPostageContract,
 		BatchCreated:    decoder,
 	})
@@ -272,8 +329,8 @@ func TestChainExecutorSignsAndBroadcastsInsideKeyBoundary(t *testing.T) {
 	if h.network.broadcastCalls != 1 || h.network.receiptCalls != 1 {
 		t.Fatalf("expected one broadcast and one receipt, got %d/%d", h.network.broadcastCalls, h.network.receiptCalls)
 	}
-	if !bytes.Contains(h.network.broadcastRaws[0], []byte("approve-0")) {
-		t.Fatalf("broadcast did not use the signed raw bytes: %q", h.network.broadcastRaws[0])
+	if !bytes.Equal(h.network.broadcastRaws[0], op.RawTransaction) {
+		t.Fatal("broadcast did not use the exact signed raw bytes")
 	}
 	rowDump := fmt.Sprintf("%s|%s|%s", string(op.RawTransaction), derefString(op.TransactionHash), derefString(op.FailureReason))
 	if strings.Contains(rowDump, string(h.key)) {
@@ -286,7 +343,7 @@ func TestChainExecutorReservedBeforeSigningCrashWindow(t *testing.T) {
 	ctx := context.Background()
 	h.txs.approveErr = errors.New("signer unavailable")
 
-	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); err == nil {
+	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); err == nil {
 		t.Fatal("expected signing failure")
 	}
 	reserved := h.activeOperation(t, h.reg.ID)
@@ -296,7 +353,7 @@ func TestChainExecutorReservedBeforeSigningCrashWindow(t *testing.T) {
 	assertKeyWiped(t, h.txs.lastKey)
 
 	h.txs.approveErr = nil
-	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract})
+	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
 	if err != nil {
 		t.Fatalf("retry after reserved crash: %v", err)
 	}
@@ -313,7 +370,7 @@ func TestChainExecutorSignedBeforeBroadcastCrashWindow(t *testing.T) {
 	ctx := context.Background()
 	h.network.broadcastErrs = []error{errors.New("rpc unavailable")}
 
-	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); err == nil {
+	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); err == nil {
 		t.Fatal("expected broadcast failure")
 	}
 	signed := h.activeOperation(t, h.reg.ID)
@@ -324,7 +381,7 @@ func TestChainExecutorSignedBeforeBroadcastCrashWindow(t *testing.T) {
 	firstHash := *signed.TransactionHash
 	firstNonce := *signed.Nonce
 
-	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract})
+	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
 	if err != nil {
 		t.Fatalf("retry after signed crash: %v", err)
 	}
@@ -356,7 +413,7 @@ func TestChainExecutorTreatsKnownAndUnderpricedBroadcastsAsIdempotent(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			h := newChainExecutorHarness(t)
 			h.network.broadcastErrs = []error{tc.err}
-			op, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract})
+			op, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
 			if err != nil {
 				t.Fatalf("idempotent broadcast outcome must not fail: %v", err)
 			}
@@ -375,7 +432,7 @@ func TestChainExecutorBroadcastBeforeReceiptCrashWindow(t *testing.T) {
 	ctx := context.Background()
 	h.network.receiptErr = chain.ErrReceiptTimeout
 
-	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); err == nil {
+	if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); err == nil {
 		t.Fatal("expected pending receipt failure")
 	}
 	broadcast := h.activeOperation(t, h.reg.ID)
@@ -385,7 +442,7 @@ func TestChainExecutorBroadcastBeforeReceiptCrashWindow(t *testing.T) {
 	firstRaw := append([]byte(nil), broadcast.RawTransaction...)
 
 	h.network.receiptErr = nil
-	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract})
+	op, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
 	if err != nil {
 		t.Fatalf("retry after broadcast crash: %v", err)
 	}
@@ -411,8 +468,15 @@ func TestChainExecutorReceiptBeforeCompletionCrashWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
+	topUp, err := h.txs.signer.TopUp(TopUpRequest{BatchID: [32]byte{1}, AmountPerChunk: bigFromInt(9), Nonce: 0, PrivateKey: h.key})
+	if err != nil {
+		t.Fatalf("sign topup fixture: %v", err)
+	}
 	if _, err := h.store.SignReservedChainOperation(ctx, op.ID, func(nonce uint64) ([]byte, string, error) {
-		return []byte("topup-raw"), testOperationHash(nonce), nil
+		if nonce != topUp.Nonce {
+			t.Fatalf("fixture nonce = %d, allocated %d", topUp.Nonce, nonce)
+		}
+		return topUp.Raw, topUp.Hash.Hex(), nil
 	}); err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -488,7 +552,7 @@ func TestChainExecutorReceiptAgreement(t *testing.T) {
 		h := newChainExecutorHarness(t)
 		other := common.HexToHash("0xdead")
 		h.network.receiptHash = &other
-		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); !errors.Is(err, ErrChainReceiptMismatch) {
+		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); !errors.Is(err, ErrChainReceiptMismatch) {
 			t.Fatalf("expected receipt mismatch, got %v", err)
 		}
 		op := h.activeOperation(t, h.reg.ID)
@@ -500,7 +564,7 @@ func TestChainExecutorReceiptAgreement(t *testing.T) {
 	t.Run("reverted receipt is terminal", func(t *testing.T) {
 		h := newChainExecutorHarness(t)
 		h.network.receiptStatus = chain.ReceiptReverted
-		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); !errors.Is(err, ErrChainTransactionReverted) {
+		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); !errors.Is(err, ErrChainTransactionReverted) {
 			t.Fatalf("expected reverted error, got %v", err)
 		}
 		rows, err := h.store.ListChainOperationsForRegistry(context.Background(), h.reg.ID)
@@ -519,7 +583,7 @@ func TestChainExecutorReceiptAgreement(t *testing.T) {
 	t.Run("pending receipt stays retryable", func(t *testing.T) {
 		h := newChainExecutorHarness(t)
 		h.network.receiptStatus = chain.ReceiptPending
-		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract}); !errors.Is(err, ErrChainTransactionPending) {
+		if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}); !errors.Is(err, ErrChainTransactionPending) {
 			t.Fatalf("expected pending error, got %v", err)
 		}
 		op := h.activeOperation(t, h.reg.ID)
@@ -563,6 +627,7 @@ func TestChainExecutorReceiptAgreement(t *testing.T) {
 	t.Run("create event mismatch stays retryable", func(t *testing.T) {
 		h := newChainExecutorHarness(t)
 		h.decoder.err = chain.ErrBatchCreatedMismatch
+		h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
 		if _, _, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, CreateBatchRequest{Owner: common.HexToAddress("0x44"), InitialBalance: bigFromInt(1), Depth: 21, BucketDepth: 16}); !errors.Is(err, chain.ErrBatchCreatedMismatch) {
 			t.Fatalf("expected event mismatch, got %v", err)
 		}
@@ -583,7 +648,7 @@ func TestChainExecutorConcurrentBuyAndTopUp(t *testing.T) {
 	}
 	results := make(chan result, 2)
 	go func() {
-		_, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract})
+		_, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
 		results <- result{kind: ChainOperationKindBuy, err: err}
 	}()
 	go func() {
@@ -870,5 +935,771 @@ func TestProductionBroadcastClassification(t *testing.T) {
 		if err := client.Broadcast(context.Background(), raw); !errors.Is(err, chain.ErrRPCBadResponse) {
 			t.Fatalf("want bad response, got %v", err)
 		}
+	})
+}
+
+func signExecutorTransaction(t *testing.T, key []byte, chainID *big.Int, nonce uint64, to common.Address, value *big.Int, data []byte) SignedTransaction {
+	t.Helper()
+	priv, err := ethcrypto.ToECDSA(key)
+	if err != nil {
+		t.Fatalf("derive signing key: %v", err)
+	}
+	if value == nil {
+		value = new(big.Int)
+	}
+	tx := types.NewTx(&types.DynamicFeeTx{
+		ChainID:   chainID,
+		Nonce:     nonce,
+		GasTipCap: big.NewInt(1),
+		GasFeeCap: big.NewInt(2),
+		Gas:       100000,
+		To:        &to,
+		Value:     value,
+		Data:      data,
+	})
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(chainID), priv)
+	if err != nil {
+		t.Fatalf("sign transaction: %v", err)
+	}
+	raw, err := signed.MarshalBinary()
+	if err != nil {
+		t.Fatalf("marshal transaction: %v", err)
+	}
+	return SignedTransaction{
+		Raw:   raw,
+		Hash:  signed.Hash(),
+		Nonce: signed.Nonce(),
+		To:    to,
+		Value: new(big.Int).Set(value),
+	}
+}
+
+func mustEncodeApprove(t *testing.T, spender common.Address, amount *big.Int) []byte {
+	t.Helper()
+	data, err := chain.EncodeApprove(spender, amount)
+	if err != nil {
+		t.Fatalf("encode approve: %v", err)
+	}
+	return data
+}
+
+func mustEncodeCreate(t *testing.T, req CreateBatchRequest) []byte {
+	t.Helper()
+	data, err := chain.EncodeCreateBatch(req.Owner, req.InitialBalance, req.Depth, req.BucketDepth, req.BatchNonce, req.Immutable)
+	if err != nil {
+		t.Fatalf("encode create: %v", err)
+	}
+	return data
+}
+
+func TestChainExecutorRejectsMalformedSignerTransaction(t *testing.T) {
+	chainID := new(big.Int).SetUint64(testExecutorChainID)
+	req := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(7), GasLimit: 100000}
+	data := mustEncodeApprove(t, req.Spender, req.Amount)
+	otherKey := bytes.Repeat([]byte{0x42}, 32)
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction
+	}{
+		{
+			name: "non-canonical raw",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				valid.Raw = append(append([]byte(nil), valid.Raw...), 0x00)
+				return valid
+			},
+		},
+		{
+			name: "empty raw",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				valid.Raw = nil
+				return valid
+			},
+		},
+		{
+			name: "wrong allocated nonce",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, h.key, chainID, 9, testBZZToken, new(big.Int), data)
+			},
+		},
+		{
+			name: "wrong chain id",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, h.key, big.NewInt(1), 0, testBZZToken, new(big.Int), data)
+			},
+		},
+		{
+			name: "wrong destination",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, h.key, chainID, 0, testPostageContract, new(big.Int), data)
+			},
+		},
+		{
+			name: "nonzero native value",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, h.key, chainID, 0, testBZZToken, big.NewInt(1), data)
+			},
+		},
+		{
+			name: "wrong signer",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, otherKey, chainID, 0, testBZZToken, new(big.Int), data)
+			},
+		},
+		{
+			name: "wrong calldata",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				return signExecutorTransaction(t, h.key, chainID, 0, testBZZToken, new(big.Int), mustEncodeApprove(t, req.Spender, bigFromInt(8)))
+			},
+		},
+		{
+			name: "reported hash mismatch",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				valid.Hash = common.HexToHash("0xdead")
+				return valid
+			},
+		},
+		{
+			name: "reported nonce mismatch",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				valid.Nonce = 99
+				return valid
+			},
+		},
+		{
+			name: "reported destination mismatch",
+			mutate: func(t *testing.T, h *chainExecutorHarness, valid SignedTransaction) SignedTransaction {
+				valid.To = testPostageContract
+				return valid
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
+				valid := signExecutorTransaction(t, h.key, chainID, 0, testBZZToken, new(big.Int), data)
+				return tc.mutate(t, h, valid), nil
+			}
+			if _, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, req); !errors.Is(err, ErrChainTransactionInvalid) {
+				t.Fatalf("want invalid transaction, got %v", err)
+			}
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusReserved || op.RawTransaction != nil || op.TransactionHash != nil {
+				t.Fatalf("malformed signer result must fail before persistence: %+v", op)
+			}
+			if h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+				t.Fatalf("malformed signer result must not broadcast or read receipts: %d/%d", h.network.broadcastCalls, h.network.receiptCalls)
+			}
+		})
+	}
+}
+
+func TestChainExecutorRejectsMalformedPersistedTransaction(t *testing.T) {
+	ctx := context.Background()
+	chainID := new(big.Int).SetUint64(testExecutorChainID)
+	t.Run("signed row signed by another key", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		req := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(3)}
+		op, err := h.store.ReserveChainOperation(ctx, h.reg.ID, ChainOperationKindBuy, ChainOperationStepApprove)
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		bad := signExecutorTransaction(t, bytes.Repeat([]byte{0x43}, 32), chainID, 0, testBZZToken, new(big.Int), mustEncodeApprove(t, req.Spender, req.Amount))
+		if _, err := h.store.SignReservedChainOperation(ctx, op.ID, func(uint64) ([]byte, string, error) {
+			return bad.Raw, bad.Hash.Hex(), nil
+		}); err != nil {
+			t.Fatalf("persist fixture: %v", err)
+		}
+		if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, req); !errors.Is(err, ErrChainTransactionInvalid) {
+			t.Fatalf("want invalid transaction, got %v", err)
+		}
+		stored, err := h.store.GetChainOperation(ctx, op.ID)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if stored.Status != ChainOperationStatusSigned {
+			t.Fatalf("invalid persisted row must remain signed: %+v", stored)
+		}
+		if h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+			t.Fatalf("invalid persisted row must not broadcast or read receipts: %d/%d", h.network.broadcastCalls, h.network.receiptCalls)
+		}
+	})
+
+	t.Run("broadcast row with malformed raw", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		req := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(4)}
+		op, err := h.store.ReserveChainOperation(ctx, h.reg.ID, ChainOperationKindBuy, ChainOperationStepApprove)
+		if err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		valid := signExecutorTransaction(t, h.key, chainID, 0, testBZZToken, new(big.Int), mustEncodeApprove(t, req.Spender, req.Amount))
+		if _, err := h.store.SignReservedChainOperation(ctx, op.ID, func(uint64) ([]byte, string, error) {
+			return valid.Raw, valid.Hash.Hex(), nil
+		}); err != nil {
+			t.Fatalf("persist fixture: %v", err)
+		}
+		if _, err := h.store.MarkChainOperationBroadcast(ctx, op.ID); err != nil {
+			t.Fatalf("mark broadcast: %v", err)
+		}
+		if _, err := h.store.DB.ExecContext(ctx, `update chain_operations set raw_transaction = ? where id = ?`, append(append([]byte(nil), valid.Raw...), 0x00), op.ID); err != nil {
+			t.Fatalf("tamper raw: %v", err)
+		}
+		if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, req); !errors.Is(err, ErrChainTransactionInvalid) {
+			t.Fatalf("want invalid transaction, got %v", err)
+		}
+		if h.network.receiptCalls != 0 {
+			t.Fatalf("invalid persisted row must not read a receipt: %d", h.network.receiptCalls)
+		}
+	})
+
+	t.Run("terminal create request mismatch", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		req := CreateBatchRequest{Owner: common.HexToAddress("0x3333333333333333333333333333333333333333"), InitialBalance: bigFromInt(50), Depth: 20, BucketDepth: 16}
+		h.decoder.created = chain.BatchCreated{BatchID: [32]byte{0xaa}, Owner: req.Owner, Depth: req.Depth, BucketDepth: req.BucketDepth, Immutable: req.Immutable}
+		h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
+		if _, _, err := h.exec.ExecuteCreateBatch(ctx, h.reg.ID, req); err != nil {
+			t.Fatalf("create fixture: %v", err)
+		}
+		signs, broadcasts, receipts := h.txs.createCalls, h.network.broadcastCalls, h.network.receiptCalls
+		req.InitialBalance = bigFromInt(51)
+		if _, _, err := h.exec.ExecuteCreateBatch(ctx, h.reg.ID, req); !errors.Is(err, ErrChainTransactionInvalid) {
+			t.Fatalf("want request mismatch, got %v", err)
+		}
+		rows, err := h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("mismatched replay must not allocate a row: %v rows=%d", err, len(rows))
+		}
+		if h.txs.createCalls != signs || h.network.broadcastCalls != broadcasts || h.network.receiptCalls != receipts {
+			t.Fatal("mismatched terminal replay must have no side effects")
+		}
+	})
+
+	t.Run("terminal approve request mismatch", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		req := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(5)}
+		if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, req); err != nil {
+			t.Fatalf("approve fixture: %v", err)
+		}
+		req.Amount = bigFromInt(6)
+		if _, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, req); !errors.Is(err, ErrChainTransactionInvalid) {
+			t.Fatalf("want request mismatch, got %v", err)
+		}
+	})
+}
+
+func TestChainExecutorRequiresBroadcastLookupProof(t *testing.T) {
+	req := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}
+	for _, tc := range []struct {
+		name       string
+		broadcast  error
+		known      bool
+		lookupErr  error
+		want       error
+		wantLookup int
+	}{
+		{name: "known identical", broadcast: ErrChainBroadcastKnown, known: true, wantLookup: 1},
+		{name: "underpriced identical", broadcast: ErrChainBroadcastUnderpriced, known: true, wantLookup: 1},
+		{name: "known absent", broadcast: ErrChainBroadcastKnown, known: false, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
+		{name: "underpriced absent", broadcast: ErrChainBroadcastUnderpriced, known: false, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
+		{name: "lookup malformed", broadcast: ErrChainBroadcastUnderpriced, lookupErr: chain.ErrRPCBadResponse, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
+		{name: "lookup dependency error", broadcast: ErrChainBroadcastUnderpriced, lookupErr: errors.New("https://user:pass@rpc.example.test/secret 0xdeadbeef"), want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
+		{name: "lookup cancellation", broadcast: ErrChainBroadcastUnderpriced, lookupErr: context.Canceled, want: context.Canceled, wantLookup: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.network.broadcastErrs = []error{tc.broadcast}
+			h.network.transactionKnown = tc.known
+			h.network.transactionErr = tc.lookupErr
+			op, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, req)
+			if tc.want == nil && err != nil {
+				t.Fatalf("expected convergence, got %v", err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+			if h.network.transactionCalls != tc.wantLookup {
+				t.Fatalf("lookup calls = %d, want %d", h.network.transactionCalls, tc.wantLookup)
+			}
+			if tc.want != nil {
+				if op.Status != ChainOperationStatusSigned {
+					t.Fatalf("unconfirmed send must remain signed: %+v", op)
+				}
+				if h.network.receiptCalls != 0 {
+					t.Fatalf("unconfirmed send must not read a receipt: %d", h.network.receiptCalls)
+				}
+			}
+		})
+	}
+}
+
+type lookupRPC struct {
+	mu       sync.Mutex
+	response json.RawMessage
+	status   int
+	calls    int
+	hashSent common.Hash
+}
+
+func (s *lookupRPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "", http.StatusBadRequest)
+		return
+	}
+	if req.Method == "eth_chainId" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": fmt.Sprintf("0x%x", testExecutorChainID)})
+		return
+	}
+	if req.Method != "eth_getTransactionByHash" {
+		http.Error(w, "", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.calls++
+	if len(req.Params) == 1 {
+		_ = json.Unmarshal(req.Params[0], &s.hashSent)
+	}
+	response, status := s.response, s.status
+	s.mu.Unlock()
+	if status != 0 {
+		http.Error(w, "", status)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": json.RawMessage(response)})
+}
+
+func TestProductionTransactionByHash(t *testing.T) {
+	key, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	rawKey := ethcrypto.FromECDSA(key)
+	good := signExecutorTransaction(t, rawKey, big.NewInt(int64(testExecutorChainID)), 5, testBZZToken, new(big.Int), []byte{1, 2, 3})
+	var goodTx types.Transaction
+	if err := goodTx.UnmarshalBinary(good.Raw); err != nil {
+		t.Fatalf("decode good tx: %v", err)
+	}
+	goodJSON, err := json.Marshal(&goodTx)
+	if err != nil {
+		t.Fatalf("marshal good tx: %v", err)
+	}
+
+	newClient := func(t *testing.T, rpc *lookupRPC) *chain.Client {
+		t.Helper()
+		ts := httptest.NewServer(rpc)
+		t.Cleanup(ts.Close)
+		rpcURL, _ := url.Parse(ts.URL)
+		explorerURL, _ := url.Parse("https://explorer.example.test")
+		client, err := chain.NewClient(chain.Config{
+			ChainID:         testExecutorChainID,
+			Name:            "test",
+			RPCURL:          rpcURL,
+			BZZToken:        testBZZToken,
+			PostageContract: testPostageContract,
+			ExplorerURL:     explorerURL,
+			NativeSymbol:    "ETH",
+			BlockTime:       time.Second,
+			QuoteTTL:        time.Minute,
+			GasMarginBPS:    100,
+			ReceiptTimeout:  time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new client: %v", err)
+		}
+		return client
+	}
+
+	t.Run("known exact transaction", func(t *testing.T) {
+		rpc := &lookupRPC{response: goodJSON}
+		known, err := newClient(t, rpc).TransactionByHash(context.Background(), good.Hash)
+		if err != nil || !known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+		if rpc.calls != 1 || rpc.hashSent != good.Hash {
+			t.Fatalf("lookup calls=%d hash=%s", rpc.calls, rpc.hashSent)
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		known, err := newClient(t, &lookupRPC{response: json.RawMessage("null")}).TransactionByHash(context.Background(), good.Hash)
+		if err != nil || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+
+	t.Run("mismatched identity hash", func(t *testing.T) {
+		var fields map[string]any
+		if err := json.Unmarshal(goodJSON, &fields); err != nil {
+			t.Fatalf("unmarshal fixture: %v", err)
+		}
+		fields["hash"] = common.HexToHash("0xdead").Hex()
+		response, _ := json.Marshal(fields)
+		if known, err := newClient(t, &lookupRPC{response: response}).TransactionByHash(context.Background(), good.Hash); !errors.Is(err, chain.ErrRPCBadResponse) || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+
+	t.Run("malformed transaction", func(t *testing.T) {
+		response, _ := json.Marshal(map[string]any{"hash": good.Hash.Hex(), "type": "0x2"})
+		if known, err := newClient(t, &lookupRPC{response: response}).TransactionByHash(context.Background(), good.Hash); !errors.Is(err, chain.ErrRPCBadResponse) || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+
+	t.Run("wrong chain id", func(t *testing.T) {
+		other := signExecutorTransaction(t, rawKey, big.NewInt(1), 5, testBZZToken, new(big.Int), []byte{1, 2, 3})
+		var otherTx types.Transaction
+		if err := otherTx.UnmarshalBinary(other.Raw); err != nil {
+			t.Fatalf("decode other tx: %v", err)
+		}
+		response, _ := json.Marshal(&otherTx)
+		var fields map[string]any
+		_ = json.Unmarshal(response, &fields)
+		fields["hash"] = other.Hash.Hex()
+		response, _ = json.Marshal(fields)
+		if known, err := newClient(t, &lookupRPC{response: response}).TransactionByHash(context.Background(), other.Hash); !errors.Is(err, chain.ErrRPCBadResponse) || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+
+	t.Run("dependency failure", func(t *testing.T) {
+		if known, err := newClient(t, &lookupRPC{status: http.StatusInternalServerError}).TransactionByHash(context.Background(), good.Hash); !errors.Is(err, chain.ErrRPCUnavailable) || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if known, err := newClient(t, &lookupRPC{response: goodJSON}).TransactionByHash(ctx, good.Hash); !errors.Is(err, context.Canceled) || known {
+			t.Fatalf("known=%v err=%v", known, err)
+		}
+	})
+}
+
+func TestChainExecutorBatchLogBinding(t *testing.T) {
+	req := CreateBatchRequest{
+		Owner:          common.HexToAddress("0x3333333333333333333333333333333333333333"),
+		InitialBalance: bigFromInt(500),
+		Depth:          21,
+		BucketDepth:    chain.BucketDepth,
+		BatchNonce:     [32]byte{0xaa},
+		Immutable:      true,
+	}
+	created := chain.BatchCreated{BatchID: [32]byte{0xbb}, Owner: req.Owner, Depth: req.Depth, BucketDepth: req.BucketDepth, Immutable: req.Immutable}
+	for _, tc := range []struct {
+		name string
+		log  types.Log
+	}{
+		{name: "cross transaction", log: types.Log{Address: testPostageContract, TxHash: common.HexToHash("0xdead")}},
+		{name: "cross block", log: types.Log{Address: testPostageContract, BlockNumber: 999}},
+		{name: "removed log", log: types.Log{Address: testPostageContract, Removed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.decoder.created = created
+			h.network.receiptLogs = []types.Log{tc.log}
+			if _, _, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req); !errors.Is(err, ErrChainBatchEventMismatch) {
+				t.Fatalf("want BatchCreated binding failure, got %v", err)
+			}
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusBroadcast {
+				t.Fatalf("unbound event must stay retryable: %+v", op)
+			}
+			if h.decoder.calls != 0 {
+				t.Fatalf("unbound log must be rejected before decoding: %d", h.decoder.calls)
+			}
+		})
+	}
+}
+
+type barrierFeedKeys struct {
+	inner   FeedKeyProvider
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *barrierFeedKeys) WithDecryptedFeedKey(ctx context.Context, registryID int64, fn func([]byte) error) error {
+	b.mu.Lock()
+	b.calls++
+	call := b.calls
+	b.mu.Unlock()
+	return b.inner.WithDecryptedFeedKey(ctx, registryID, func(key []byte) error {
+		if call == 1 {
+			close(b.entered)
+			<-b.release
+		}
+		return fn(key)
+	})
+}
+
+type convergenceResult struct {
+	op    ChainOperation
+	batch *chain.BatchCreated
+	err   error
+}
+
+func TestChainExecutorConcurrentSameStepConverges(t *testing.T) {
+	req := CreateBatchRequest{
+		Owner:          common.HexToAddress("0x3333333333333333333333333333333333333333"),
+		InitialBalance: bigFromInt(50),
+		Depth:          20,
+		BucketDepth:    chain.BucketDepth,
+		BatchNonce:     [32]byte{0x77},
+	}
+	created := chain.BatchCreated{BatchID: [32]byte{0x88}, Owner: req.Owner, Depth: req.Depth, BucketDepth: req.BucketDepth, Immutable: req.Immutable}
+
+	assertConverged := func(t *testing.T, h *chainExecutorHarness, a, b convergenceResult, wantBroadcasts, wantReceipts int) {
+		t.Helper()
+		for _, result := range []convergenceResult{a, b} {
+			if result.err != nil {
+				t.Fatalf("joining caller returned %v", result.err)
+			}
+			if result.op.Status != ChainOperationStatusConfirmed {
+				t.Fatalf("joining caller did not converge to confirmed: %+v", result.op)
+			}
+			if result.batch == nil || result.batch.BatchID != created.BatchID {
+				t.Fatalf("joining caller lost the durable batch identity: %+v", result.batch)
+			}
+		}
+		rows, err := h.store.ListChainOperationsForRegistry(context.Background(), h.reg.ID)
+		if err != nil || len(rows) != 1 || rows[0].Status != ChainOperationStatusConfirmed {
+			t.Fatalf("expected one confirmed row: %v rows=%+v", err, rows)
+		}
+		if h.txs.createCalls != 1 {
+			t.Fatalf("signer calls = %d, want 1", h.txs.createCalls)
+		}
+		if h.network.broadcastCalls != wantBroadcasts {
+			t.Fatalf("broadcast calls = %d, want %d", h.network.broadcastCalls, wantBroadcasts)
+		}
+		if h.network.receiptCalls != wantReceipts {
+			t.Fatalf("receipt calls = %d, want %d", h.network.receiptCalls, wantReceipts)
+		}
+	}
+
+	newHarness := func(t *testing.T) *chainExecutorHarness {
+		h := newChainExecutorHarness(t)
+		h.decoder.created = created
+		h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
+		return h
+	}
+
+	t.Run("sign transition", func(t *testing.T) {
+		h := newHarness(t)
+		keys := &barrierFeedKeys{inner: h.service, entered: make(chan struct{}), release: make(chan struct{})}
+		h.exec.keys = keys
+		results := make(chan convergenceResult, 2)
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		<-keys.entered
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		second := <-results
+		close(keys.release)
+		first := <-results
+		assertConverged(t, h, first, second, 1, 1)
+	})
+
+	t.Run("broadcast transition", func(t *testing.T) {
+		h := newHarness(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.network.broadcastHook = func(call int) {
+			if call == 1 {
+				close(entered)
+				<-release
+			}
+		}
+		results := make(chan convergenceResult, 2)
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		<-entered
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		second := <-results
+		close(release)
+		first := <-results
+		assertConverged(t, h, first, second, 2, 1)
+	})
+
+	t.Run("completion transition", func(t *testing.T) {
+		h := newHarness(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.network.receiptHook = func(call int) {
+			if call == 1 {
+				close(entered)
+				<-release
+			}
+		}
+		results := make(chan convergenceResult, 2)
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		<-entered
+		go func() {
+			op, batch, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			results <- convergenceResult{op: op, batch: batch, err: err}
+		}()
+		second := <-results
+		close(release)
+		first := <-results
+		assertConverged(t, h, first, second, 2, 2)
+	})
+}
+
+const hostileBoundaryError = "https://user:pass@rpc.example.test/v1?token=supersecret 0xdeadbeefdeadbeef BEGIN PRIVATE KEY topsecret"
+
+func assertBoundedExecutorError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("want %v, got %v", want, err)
+	}
+	msg := err.Error()
+	if len(msg) > 200 {
+		t.Fatalf("error must be bounded, got %d bytes: %q", len(msg), msg)
+	}
+	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+		if strings.Contains(msg, forbidden) {
+			t.Fatalf("error leaked %q: %q", forbidden, msg)
+		}
+	}
+}
+
+func TestChainExecutorBoundaryErrorsAreBounded(t *testing.T) {
+	approveReq := ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)}
+	createReq := CreateBatchRequest{Owner: common.HexToAddress("0x3333333333333333333333333333333333333333"), InitialBalance: bigFromInt(10), Depth: 20, BucketDepth: 16}
+
+	for _, tc := range []struct {
+		name   string
+		setup  func(h *chainExecutorHarness)
+		run    func(h *chainExecutorHarness) error
+		want   error
+		status string
+	}{
+		{
+			name: "signer",
+			setup: func(h *chainExecutorHarness) {
+				h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
+					return SignedTransaction{}, errors.New(hostileBoundaryError)
+				}
+			},
+			run: func(h *chainExecutorHarness) error {
+				_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, approveReq)
+				return err
+			},
+			want:   ErrChainSignerFailed,
+			status: ChainOperationStatusReserved,
+		},
+		{
+			name: "broadcast",
+			setup: func(h *chainExecutorHarness) {
+				h.network.broadcastErrs = []error{errors.New(hostileBoundaryError)}
+			},
+			run: func(h *chainExecutorHarness) error {
+				_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, approveReq)
+				return err
+			},
+			want:   ErrChainBroadcastFailed,
+			status: ChainOperationStatusSigned,
+		},
+		{
+			name: "lookup",
+			setup: func(h *chainExecutorHarness) {
+				h.network.broadcastErrs = []error{ErrChainBroadcastUnderpriced}
+				h.network.transactionErr = errors.New(hostileBoundaryError)
+			},
+			run: func(h *chainExecutorHarness) error {
+				_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, approveReq)
+				return err
+			},
+			want:   ErrChainBroadcastUnconfirmed,
+			status: ChainOperationStatusSigned,
+		},
+		{
+			name: "receipt",
+			setup: func(h *chainExecutorHarness) {
+				h.network.receiptErr = errors.New(hostileBoundaryError)
+			},
+			run: func(h *chainExecutorHarness) error {
+				_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, approveReq)
+				return err
+			},
+			want:   ErrChainReceiptFailed,
+			status: ChainOperationStatusBroadcast,
+		},
+		{
+			name: "decoder",
+			setup: func(h *chainExecutorHarness) {
+				h.decoder.err = errors.New(hostileBoundaryError)
+				h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
+			},
+			run: func(h *chainExecutorHarness) error {
+				_, _, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, createReq)
+				return err
+			},
+			want:   ErrChainEventFailed,
+			status: ChainOperationStatusBroadcast,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			tc.setup(h)
+			err := tc.run(h)
+			assertBoundedExecutorError(t, err, tc.want)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != tc.status {
+				t.Fatalf("status = %s, want %s", op.Status, tc.status)
+			}
+			durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
+			for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+				if strings.Contains(durable, forbidden) {
+					t.Fatalf("durable row leaked %q", forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestChainExecutorPreservesContextErrors(t *testing.T) {
+	t.Run("cancelled before start", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
+		assertBoundedExecutorError(t, err, context.Canceled)
+	})
+
+	t.Run("signer deadline", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
+			return SignedTransaction{}, context.DeadlineExceeded
+		}
+		_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
+		assertBoundedExecutorError(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("receipt cancellation", func(t *testing.T) {
+		h := newChainExecutorHarness(t)
+		h.network.receiptErr = context.Canceled
+		_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
+		assertBoundedExecutorError(t, err, context.Canceled)
 	})
 }

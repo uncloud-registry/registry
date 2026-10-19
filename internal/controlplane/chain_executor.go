@@ -1,10 +1,10 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -94,6 +94,7 @@ type PostageTransactions interface {
 // of identical bytes is not misclassified as a new failure.
 type TransactionNetwork interface {
 	Broadcast(context.Context, []byte) error
+	TransactionByHash(context.Context, common.Hash) (bool, error)
 	Receipt(context.Context, common.Hash) (ReceiptState, error)
 }
 
@@ -107,6 +108,14 @@ var (
 	ErrChainTransactionReverted  = errors.New("controlplane: chain transaction reverted")
 	ErrChainReceiptMismatch      = errors.New("controlplane: chain receipt does not match the operation")
 	ErrChainBatchEventMismatch   = errors.New("controlplane: BatchCreated event does not match the request")
+	ErrChainTransactionInvalid   = errors.New("controlplane: chain transaction does not match the operation")
+	ErrChainBroadcastUnconfirmed = errors.New("controlplane: chain broadcast outcome is unconfirmed")
+	ErrChainBroadcastFailed      = errors.New("controlplane: chain broadcast failed")
+	ErrChainSignerFailed         = errors.New("controlplane: chain signer failed")
+	ErrChainLookupFailed         = errors.New("controlplane: chain lookup failed")
+	ErrChainReceiptFailed        = errors.New("controlplane: chain receipt lookup failed")
+	ErrChainEventFailed          = errors.New("controlplane: chain event verification failed")
+	ErrChainExecutorFailed       = errors.New("controlplane: chain executor failed")
 )
 
 const chainTransactionRevertedReason = "chain transaction reverted"
@@ -129,6 +138,8 @@ type FeedKeyProvider interface {
 // ChainExecutorConfig carries the immutable chain facts needed to validate a
 // createBatch receipt.
 type ChainExecutorConfig struct {
+	ChainID         uint64
+	BZZToken        common.Address
 	PostageContract common.Address
 	BatchCreated    BatchCreatedDecoder
 }
@@ -142,6 +153,8 @@ type ChainExecutor struct {
 	keys            FeedKeyProvider
 	transactions    PostageTransactions
 	network         TransactionNetwork
+	chainID         uint64
+	bzzToken        common.Address
 	postageContract common.Address
 	batchCreated    BatchCreatedDecoder
 }
@@ -150,14 +163,16 @@ func NewChainExecutor(store *Store, keys FeedKeyProvider, transactions PostageTr
 	if store == nil || keys == nil || transactions == nil || network == nil {
 		return nil, errors.New("chain executor: store, key provider, transactions, and network are required")
 	}
-	if cfg.PostageContract == (common.Address{}) {
-		return nil, errors.New("chain executor: postage contract is required")
+	if cfg.ChainID == 0 || cfg.BZZToken == (common.Address{}) || cfg.PostageContract == (common.Address{}) {
+		return nil, errors.New("chain executor: chain id, token, and postage contract are required")
 	}
 	return &ChainExecutor{
 		store:           store,
 		keys:            keys,
 		transactions:    transactions,
 		network:         network,
+		chainID:         cfg.ChainID,
+		bzzToken:        cfg.BZZToken,
 		postageContract: cfg.PostageContract,
 		batchCreated:    cfg.BatchCreated,
 	}, nil
@@ -170,12 +185,30 @@ type batchExpectation struct {
 	immutable   bool
 }
 
+type operationExpectation struct {
+	kind     string
+	step     string
+	to       common.Address
+	calldata []byte
+	batch    *batchExpectation
+}
+
 // ExecuteApprove durably executes an approve step for kind buy or topup.
 func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, kind string, req ApproveRequest) (ChainOperation, error) {
 	if kind != ChainOperationKindBuy && kind != ChainOperationKindTopUp {
 		return ChainOperation{}, ErrChainOperationInvalid
 	}
-	op, _, err := e.execute(ctx, registryID, kind, ChainOperationStepApprove, nil, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	data, err := chainpkg.EncodeApprove(req.Spender, req.Amount)
+	if err != nil {
+		return ChainOperation{}, ErrChainOperationInvalid
+	}
+	exp := operationExpectation{
+		kind:     kind,
+		step:     ChainOperationStepApprove,
+		to:       e.bzzToken,
+		calldata: data,
+	}
+	op, _, err := e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.Approve(req)
@@ -186,13 +219,23 @@ func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, ki
 // ExecuteCreateBatch durably executes the createBatch step. A successful
 // receipt is returned only after the exact BatchCreated event is verified.
 func (e *ChainExecutor) ExecuteCreateBatch(ctx context.Context, registryID int64, req CreateBatchRequest) (ChainOperation, *chainpkg.BatchCreated, error) {
-	expect := &batchExpectation{
-		owner:       req.Owner,
-		depth:       req.Depth,
-		bucketDepth: req.BucketDepth,
-		immutable:   req.Immutable,
+	data, err := chainpkg.EncodeCreateBatch(req.Owner, req.InitialBalance, req.Depth, req.BucketDepth, req.BatchNonce, req.Immutable)
+	if err != nil {
+		return ChainOperation{}, nil, ErrChainOperationInvalid
 	}
-	return e.execute(ctx, registryID, ChainOperationKindBuy, ChainOperationStepCreate, expect, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	exp := operationExpectation{
+		kind:     ChainOperationKindBuy,
+		step:     ChainOperationStepCreate,
+		to:       e.postageContract,
+		calldata: data,
+		batch: &batchExpectation{
+			owner:       req.Owner,
+			depth:       req.Depth,
+			bucketDepth: req.BucketDepth,
+			immutable:   req.Immutable,
+		},
+	}
+	return e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.CreateBatch(req)
@@ -201,7 +244,17 @@ func (e *ChainExecutor) ExecuteCreateBatch(ctx context.Context, registryID int64
 
 // ExecuteTopUp durably executes the topUp step.
 func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req TopUpRequest) (ChainOperation, error) {
-	op, _, err := e.execute(ctx, registryID, ChainOperationKindTopUp, ChainOperationStepTopUp, nil, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	data, err := chainpkg.EncodeTopUp(req.BatchID, req.AmountPerChunk)
+	if err != nil {
+		return ChainOperation{}, ErrChainOperationInvalid
+	}
+	exp := operationExpectation{
+		kind:     ChainOperationKindTopUp,
+		step:     ChainOperationStepTopUp,
+		to:       e.postageContract,
+		calldata: data,
+	}
+	op, _, err := e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.TopUp(req)
@@ -209,88 +262,105 @@ func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req 
 	return op, err
 }
 
-func (e *ChainExecutor) execute(ctx context.Context, registryID int64, kind, step string, expect *batchExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
-	op, err := e.acquire(ctx, registryID, kind, step)
+func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
+	op, err := e.acquire(ctx, registryID, exp.kind, exp.step)
 	if err != nil {
-		return ChainOperation{}, nil, err
+		return ChainOperation{}, nil, boundedBoundaryError(err, ErrChainExecutorFailed)
 	}
-	switch op.Status {
-	case ChainOperationStatusConfirmed:
-		if expect != nil {
-			created, err := replayBatchCreated(op)
-			return op, created, err
+	const maxConvergenceSteps = 8
+	for stride := 0; stride < maxConvergenceSteps; stride++ {
+		switch op.Status {
+		case ChainOperationStatusConfirmed:
+			if err := e.verifyPersistedTransaction(ctx, op, exp); err != nil {
+				return op, nil, err
+			}
+			if exp.batch != nil {
+				created, err := replayBatchCreated(op, exp.batch)
+				return op, created, err
+			}
+			return op, nil, nil
+		case ChainOperationStatusFailed:
+			if err := e.verifyPersistedTransaction(ctx, op, exp); err != nil {
+				return op, nil, err
+			}
+			if op.ReceiptStatus != nil && *op.ReceiptStatus == 0 {
+				return op, nil, ErrChainTransactionReverted
+			}
+			return op, nil, ErrChainOperationTerminal
+		case ChainOperationStatusReserved:
+			op, err = e.sign(ctx, op, exp, build)
+			if err != nil {
+				return op, nil, err
+			}
+			// A concurrent signer may have advanced the row while this caller
+			// waited; re-enter the single convergence path for its new status.
+			continue
+		case ChainOperationStatusSigned, ChainOperationStatusBroadcast:
+			if err := e.verifyPersistedTransaction(ctx, op, exp); err != nil {
+				return op, nil, err
+			}
+		default:
+			return op, nil, ErrChainOperationTransition
 		}
-		return op, nil, nil
-	case ChainOperationStatusFailed:
-		if op.ReceiptStatus != nil && *op.ReceiptStatus == 0 {
-			return op, nil, ErrChainTransactionReverted
-		}
-		return op, nil, ErrChainOperationTerminal
-	case ChainOperationStatusReserved:
-		op, err = e.sign(ctx, op, build)
-		if err != nil {
-			return op, nil, err
-		}
-	case ChainOperationStatusSigned, ChainOperationStatusBroadcast:
-		// Signed bytes are immutable: never sign again, even on retry.
-	default:
-		return op, nil, ErrChainOperationTransition
-	}
 
-	if op.Status == ChainOperationStatusSigned || op.Status == ChainOperationStatusBroadcast {
 		if err := e.broadcast(ctx, op); err != nil {
 			return op, nil, err
 		}
-		op, err = e.store.MarkChainOperationBroadcast(ctx, op.ID)
+		marked, err := e.store.MarkChainOperationBroadcast(ctx, op.ID)
 		if err != nil {
-			// A concurrent worker may have completed the row between our
-			// broadcast and the status write. Reload and honor the terminal
-			// result instead of surfacing a spurious transition failure.
-			if reloaded, rerr := e.store.GetChainOperation(ctx, op.ID); rerr == nil {
-				if reloaded.Status == ChainOperationStatusConfirmed {
-					return reloaded, nil, nil
-				}
-				if reloaded.Status == ChainOperationStatusFailed {
-					return reloaded, nil, ErrChainTransactionReverted
-				}
+			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
+			if reloadErr != nil {
+				return op, nil, boundedBoundaryError(reloadErr, ErrChainExecutorFailed)
 			}
+			op = next
+			continue
+		}
+		op = marked
+		if op.Status != ChainOperationStatusBroadcast || op.TransactionHash == nil {
+			return op, nil, ErrChainOperationTransition
+		}
+
+		receipt, err := e.fetchReceipt(ctx, common.HexToHash(*op.TransactionHash))
+		if err != nil {
+			// Pending/timeout and transport errors leave the row broadcast so
+			// the identical transaction can be checked again on the next
+			// attempt.
 			return op, nil, err
 		}
-	}
-	if op.Status != ChainOperationStatusBroadcast {
-		return op, nil, ErrChainOperationTransition
-	}
-	if op.TransactionHash == nil {
-		return op, nil, ErrChainOperationInvalid
-	}
-
-	receipt, err := e.fetchReceipt(ctx, common.HexToHash(*op.TransactionHash))
-	if err != nil {
-		// Pending/timeout and transport errors leave the row broadcast so the
-		// identical transaction can be checked again on the next attempt.
-		return op, nil, err
-	}
-	created, err := e.verifyReceipt(op, receipt, expect)
-	if err != nil {
-		return op, nil, err
-	}
-	data, err := encodeChainReceiptData(receipt, created)
-	if err != nil {
-		return op, nil, err
-	}
-
-	if receipt.Status == ReceiptReverted {
-		op, err = e.store.CompleteChainOperation(ctx, op.ID, 0, int64(receipt.BlockNumber), data, chainTransactionRevertedReason)
+		created, err := e.verifyReceipt(op, receipt, exp.batch)
 		if err != nil {
 			return op, nil, err
 		}
-		return op, nil, ErrChainTransactionReverted
+		data, err := encodeChainReceiptData(receipt, created)
+		if err != nil {
+			return op, nil, err
+		}
+
+		receiptStatus := 1
+		reason := ""
+		if receipt.Status == ReceiptReverted {
+			receiptStatus = 0
+			reason = chainTransactionRevertedReason
+		}
+		completed, err := e.store.CompleteChainOperation(ctx, op.ID, receiptStatus, int64(receipt.BlockNumber), data, reason)
+		if err != nil {
+			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
+			if reloadErr != nil {
+				return op, nil, boundedBoundaryError(reloadErr, ErrChainExecutorFailed)
+			}
+			op = next
+			continue
+		}
+		if receipt.Status == ReceiptReverted {
+			return completed, nil, ErrChainTransactionReverted
+		}
+		return completed, created, nil
 	}
-	op, err = e.store.CompleteChainOperation(ctx, op.ID, 1, int64(receipt.BlockNumber), data, "")
-	if err != nil {
-		return op, nil, err
-	}
-	return op, created, nil
+	return op, nil, ErrChainOperationTransition
+}
+
+func (e *ChainExecutor) reloadChainOperation(ctx context.Context, id int64) (ChainOperation, error) {
+	return e.store.GetChainOperation(ctx, id)
 }
 
 func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, step string) (ChainOperation, error) {
@@ -337,19 +407,23 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 	return op, ErrChainOperationActive
 }
 
-func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, error) {
+func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, error) {
 	var signedOp ChainOperation
+	var signerErr error
 	err := e.keys.WithDecryptedFeedKey(ctx, op.RegistryID, func(key []byte) error {
+		signer, err := signerAddress(key)
+		if err != nil {
+			signerErr = err
+			return err
+		}
 		updated, err := e.store.SignReservedChainOperation(ctx, op.ID, func(nonce uint64) ([]byte, string, error) {
 			signed, err := build(nonce, key)
 			if err != nil {
+				signerErr = err
 				return nil, "", err
 			}
-			if signed.Nonce != nonce {
-				return nil, "", fmt.Errorf("chain executor: signer returned nonce %d, allocated %d", signed.Nonce, nonce)
-			}
-			if len(signed.Raw) == 0 || signed.Hash == (common.Hash{}) {
-				return nil, "", errors.New("chain executor: signer returned an empty transaction")
+			if err := e.verifySignedTransaction(signed, nonce, exp, signer); err != nil {
+				return nil, "", err
 			}
 			return signed.Raw, signed.Hash.Hex(), nil
 		})
@@ -360,28 +434,143 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, build func(
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrChainOperationTransition) {
-			// A concurrent worker signed (or advanced) the same reserved row
-			// while this one was waiting on the writer lock. Continue from the
-			// durable state rather than attempting a second signature.
+		if errors.Is(err, ErrChainTransactionInvalid) {
+			return op, err
+		}
+		if signerErr != nil {
+			return op, boundedBoundaryError(signerErr, ErrChainSignerFailed)
+		}
+		if errors.Is(err, ErrChainOperationTransition) || errors.Is(err, ErrChainOperationTerminal) {
+			// A concurrent worker signed, advanced, or completed the same
+			// reserved row while this one was waiting on the writer lock.
+			// Continue from the durable state rather than attempting a second
+			// signature or surfacing a false transition.
 			if reloaded, rerr := e.store.GetChainOperation(ctx, op.ID); rerr == nil && reloaded.Status != ChainOperationStatusReserved {
 				return reloaded, nil
 			}
 		}
-		return op, err
+		return op, boundedBoundaryError(err, ErrChainSignerFailed)
 	}
 	return signedOp, nil
 }
 
+func signerAddress(key []byte) (common.Address, error) {
+	priv, err := ethcrypto.ToECDSA(key)
+	if err != nil {
+		return common.Address{}, ErrChainTransactionInvalid
+	}
+	return ethcrypto.PubkeyToAddress(priv.PublicKey), nil
+}
+
+func (e *ChainExecutor) verifySignedTransaction(signed SignedTransaction, nonce uint64, exp operationExpectation, signer common.Address) error {
+	tx, err := e.parseTransaction(signed.Raw, nonce, exp, signer)
+	if err != nil {
+		return err
+	}
+	if signed.Hash != tx.Hash() {
+		return ErrChainTransactionInvalid
+	}
+	if signed.Nonce != nonce {
+		return ErrChainTransactionInvalid
+	}
+	if tx.To() == nil || signed.To != *tx.To() {
+		return ErrChainTransactionInvalid
+	}
+	if signed.Value != nil && signed.Value.Sign() != 0 {
+		return ErrChainTransactionInvalid
+	}
+	return nil
+}
+
+func (e *ChainExecutor) parseTransaction(raw []byte, nonce uint64, exp operationExpectation, signer common.Address) (*types.Transaction, error) {
+	if len(raw) == 0 || len(raw) > maxChainTransactionBytes {
+		return nil, ErrChainTransactionInvalid
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(raw); err != nil {
+		return nil, ErrChainTransactionInvalid
+	}
+	canonical, err := tx.MarshalBinary()
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, ErrChainTransactionInvalid
+	}
+	if tx.Nonce() != nonce {
+		return nil, ErrChainTransactionInvalid
+	}
+	if tx.ChainId() == nil || !tx.ChainId().IsUint64() || tx.ChainId().Uint64() != e.chainID {
+		return nil, ErrChainTransactionInvalid
+	}
+	if tx.To() == nil || *tx.To() != exp.to {
+		return nil, ErrChainTransactionInvalid
+	}
+	if tx.Value().Sign() != 0 {
+		return nil, ErrChainTransactionInvalid
+	}
+	if !bytes.Equal(tx.Data(), exp.calldata) {
+		return nil, ErrChainTransactionInvalid
+	}
+	recovered, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), &tx)
+	if err != nil || recovered != signer {
+		return nil, ErrChainTransactionInvalid
+	}
+	return &tx, nil
+}
+
+func (e *ChainExecutor) verifyPersistedTransaction(ctx context.Context, op ChainOperation, exp operationExpectation) error {
+	if op.Nonce == nil || *op.Nonce < 0 || op.TransactionHash == nil || !common.IsHexHash(*op.TransactionHash) {
+		return ErrChainTransactionInvalid
+	}
+	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
+	if err != nil {
+		return boundedBoundaryError(err, ErrChainLookupFailed)
+	}
+	if !common.IsHexAddress(registry.FeedOwnerAddress) {
+		return ErrChainTransactionInvalid
+	}
+	tx, err := e.parseTransaction(op.RawTransaction, uint64(*op.Nonce), exp, common.HexToAddress(registry.FeedOwnerAddress))
+	if err != nil {
+		return err
+	}
+	if tx.Hash() != common.HexToHash(*op.TransactionHash) {
+		return ErrChainTransactionInvalid
+	}
+	return nil
+}
+
 func (e *ChainExecutor) broadcast(ctx context.Context, op ChainOperation) error {
-	if len(op.RawTransaction) == 0 {
-		return ErrChainOperationInvalid
+	if len(op.RawTransaction) == 0 || op.TransactionHash == nil || !common.IsHexHash(*op.TransactionHash) {
+		return ErrChainTransactionInvalid
 	}
 	err := e.network.Broadcast(ctx, op.RawTransaction)
-	if err == nil || isIdempotentBroadcast(err) {
+	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("chain executor: broadcast: %w", err)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if !isIdempotentBroadcast(err) {
+		if bounded, ok := contextBoundaryError(err); ok {
+			return bounded
+		}
+		return ErrChainBroadcastFailed
+	}
+
+	// An RPC phrase alone is not proof. Only advance when a bounded
+	// transaction-by-hash lookup returns the exact locally computed hash.
+	known, lookupErr := e.network.TransactionByHash(ctx, common.HexToHash(*op.TransactionHash))
+	if lookupErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if bounded, ok := contextBoundaryError(lookupErr); ok {
+			return bounded
+		}
+		return ErrChainBroadcastUnconfirmed
+	}
+	if !known {
+		return ErrChainBroadcastUnconfirmed
+	}
+	return nil
 }
 
 func isIdempotentBroadcast(err error) bool {
@@ -392,7 +581,45 @@ func isIdempotentBroadcast(err error) bool {
 }
 
 func (e *ChainExecutor) fetchReceipt(ctx context.Context, hash common.Hash) (ReceiptState, error) {
-	return e.network.Receipt(ctx, hash)
+	receipt, err := e.network.Receipt(ctx, hash)
+	if err == nil {
+		return receipt, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ReceiptState{}, ctxErr
+	}
+	if bounded, ok := contextBoundaryError(err); ok {
+		return ReceiptState{}, bounded
+	}
+	if errors.Is(err, chainpkg.ErrReceiptTimeout) {
+		return ReceiptState{}, ErrChainTransactionPending
+	}
+	if err == ErrChainReceiptMismatch {
+		return ReceiptState{}, err
+	}
+	return ReceiptState{}, ErrChainReceiptFailed
+}
+
+func contextBoundaryError(err error) (error, bool) {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded, true
+	}
+	return nil, false
+}
+
+func boundedBoundaryError(err, fallback error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	if err == ErrChainTransactionInvalid || err == ErrChainOperationActive || err == ErrChainOperationInvalid ||
+		err == ErrChainOperationNotFound || err == ErrChainOperationTransition || err == ErrChainOperationTerminal ||
+		err == ErrChainOperationReceiptConflict {
+		return err
+	}
+	return fallback
 }
 
 func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, expect *batchExpectation) (*chainpkg.BatchCreated, error) {
@@ -416,6 +643,9 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 		if e.batchCreated == nil {
 			return nil, errors.New("chain executor: BatchCreated decoder is not configured")
 		}
+		if err := e.verifyBatchLogBinding(receipt); err != nil {
+			return nil, err
+		}
 		expected := chainpkg.BatchCreatedExpectation{
 			Owner:       expect.owner,
 			Depth:       expect.depth,
@@ -424,17 +654,9 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 		}
 		created, err := e.batchCreated.DecodeBatchCreated(receipt.Logs, expected)
 		if err != nil {
-			return nil, err
+			return nil, boundedDecoderError(err)
 		}
-		contractLog := false
-		for _, log := range receipt.Logs {
-			if log.Address == e.postageContract {
-				contractLog = true
-				break
-			}
-		}
-		if !contractLog ||
-			created.BatchID == ([32]byte{}) ||
+		if created.BatchID == ([32]byte{}) ||
 			created.Owner != expected.Owner ||
 			created.Depth != expected.Depth ||
 			created.BucketDepth != expected.BucketDepth ||
@@ -445,6 +667,35 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 	default:
 		return nil, ErrChainReceiptMismatch
 	}
+}
+
+func boundedDecoderError(err error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	switch err {
+	case chainpkg.ErrBatchCreatedMismatch, chainpkg.ErrBatchCreatedNotFound, chainpkg.ErrBatchCreatedDecode:
+		return err
+	default:
+		return ErrChainEventFailed
+	}
+}
+
+func (e *ChainExecutor) verifyBatchLogBinding(receipt ReceiptState) error {
+	found := false
+	for _, log := range receipt.Logs {
+		if log.Address != e.postageContract {
+			continue
+		}
+		if log.Removed || log.TxHash != receipt.TxHash || log.BlockNumber != receipt.BlockNumber {
+			return ErrChainBatchEventMismatch
+		}
+		found = true
+	}
+	if !found {
+		return ErrChainBatchEventMismatch
+	}
+	return nil
 }
 
 type chainReceiptBatch struct {
@@ -478,28 +729,42 @@ func encodeChainReceiptData(receipt ReceiptState, created *chainpkg.BatchCreated
 // replayBatchCreated reconstructs the verified BatchCreated identity persisted
 // atomically with a successful create completion, so a retry after the
 // completion commit can still return the batch ID produced by this operation.
-func replayBatchCreated(op ChainOperation) (*chainpkg.BatchCreated, error) {
-	if op.Step != ChainOperationStepCreate || len(op.ReceiptData) == 0 {
-		return nil, nil
+func replayBatchCreated(op ChainOperation, expect *batchExpectation) (*chainpkg.BatchCreated, error) {
+	if op.Step != ChainOperationStepCreate || expect == nil || len(op.ReceiptData) == 0 {
+		return nil, ErrChainReceiptMismatch
 	}
 	var record chainReceiptRecord
 	if err := json.Unmarshal(op.ReceiptData, &record); err != nil {
 		return nil, ErrChainReceiptMismatch
 	}
-	if record.Batch == nil {
-		return nil, nil
+	if record.Status != int(ReceiptSuccess) || record.Batch == nil {
+		return nil, ErrChainReceiptMismatch
+	}
+	if op.ReceiptStatus != nil && *op.ReceiptStatus != record.Status {
+		return nil, ErrChainReceiptMismatch
+	}
+	if op.ReceiptBlockNumber != nil && uint64(*op.ReceiptBlockNumber) != record.BlockNumber {
+		return nil, ErrChainReceiptMismatch
+	}
+	if !common.IsHexAddress(record.Batch.Owner) || !common.IsHexHash(record.Batch.BatchID) {
+		return nil, ErrChainReceiptMismatch
 	}
 	batchID := common.HexToHash(record.Batch.BatchID)
 	if batchID == (common.Hash{}) {
 		return nil, ErrChainReceiptMismatch
 	}
-	return &chainpkg.BatchCreated{
+	created := &chainpkg.BatchCreated{
 		BatchID:     [32]byte(batchID),
 		Owner:       common.HexToAddress(record.Batch.Owner),
 		Depth:       record.Batch.Depth,
 		BucketDepth: record.Batch.BucketDepth,
 		Immutable:   record.Batch.Immutable,
-	}, nil
+	}
+	if created.Owner != expect.owner || created.Depth != expect.depth ||
+		created.BucketDepth != expect.bucketDepth || created.Immutable != expect.immutable {
+		return nil, ErrChainBatchEventMismatch
+	}
+	return created, nil
 }
 
 // ---------------------------------------------------------------------------

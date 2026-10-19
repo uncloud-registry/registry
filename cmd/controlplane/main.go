@@ -409,6 +409,8 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 		return nil, err
 	}
 	return controlplane.NewChainExecutor(store, service, transactions, client, controlplane.ChainExecutorConfig{
+		ChainID:         cfg.ChainID,
+		BZZToken:        cfg.ChainBZZToken,
 		PostageContract: cfg.ChainPostageContract,
 		BatchCreated:    client,
 	})
