@@ -39,6 +39,11 @@ type Service struct {
 	// set or create with a batch it owns. It is nil when no chunk backend is
 	// configured.
 	BatchOwnerCheck func(ctx context.Context, registryID int64, batchID string) error
+	// ChainExecutor is the durable approve/create/top-up executor assembled at
+	// startup when postage-chain configuration is present. Construction only:
+	// this task starts no worker and exposes no endpoint over it; lifecycle
+	// tasks invoke it explicitly. It is nil when no chain is configured.
+	ChainExecutor *ChainExecutor
 }
 
 // errInvalidCredentials is the single, public credential failure. It is

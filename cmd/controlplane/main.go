@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/uncloud-registry/registry/internal/auth"
 	"github.com/uncloud-registry/registry/internal/config"
 	"github.com/uncloud-registry/registry/internal/controlplane"
+	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 	"github.com/uncloud-registry/registry/internal/credential"
 	"github.com/uncloud-registry/registry/internal/observability"
 	"github.com/uncloud-registry/registry/internal/server"
@@ -366,6 +369,51 @@ type controlPlaneComponents struct {
 	chunk *chunkComponents
 }
 
+// buildChainExecutor constructs the persisted chain executor for a configured
+// postage chain. It performs no network access, signing, broadcast, or spend:
+// chain.NewClient dials lazily and the signer only constructs when called.
+func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Store, service *controlplane.Service) (*controlplane.ChainExecutor, error) {
+	if cfg.ChainRPCURL == "" {
+		return nil, nil
+	}
+	rpcURL, err := url.Parse(cfg.ChainRPCURL)
+	if err != nil {
+		return nil, errors.New("chain configuration: invalid rpc url")
+	}
+	explorerURL, err := url.Parse(cfg.ChainExplorerURL)
+	if err != nil {
+		return nil, errors.New("chain configuration: invalid explorer url")
+	}
+	client, err := chainpkg.NewClient(chainpkg.Config{
+		ChainID:         cfg.ChainID,
+		Name:            cfg.ChainName,
+		RPCURL:          rpcURL,
+		BZZToken:        cfg.ChainBZZToken,
+		PostageContract: cfg.ChainPostageContract,
+		ExplorerURL:     explorerURL,
+		NativeSymbol:    cfg.ChainNativeSymbol,
+		BlockTime:       cfg.ChainBlockTime,
+		QuoteTTL:        cfg.ChainQuoteTTL,
+		GasMarginBPS:    cfg.ChainGasMarginBPS,
+		ReceiptTimeout:  cfg.ChainReceiptTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	transactions, err := controlplane.NewPostageTransactions(controlplane.ChainTransactionConfig{
+		ChainID:         new(big.Int).SetUint64(cfg.ChainID),
+		BZZToken:        cfg.ChainBZZToken,
+		PostageContract: cfg.ChainPostageContract,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return controlplane.NewChainExecutor(store, service, transactions, client, controlplane.ChainExecutorConfig{
+		PostageContract: cfg.ChainPostageContract,
+		BatchCreated:    client,
+	})
+}
+
 // prepareControlPlane assembles every component strictly in dependency order:
 // session manager → master-key file → registry seed → TLS keypair (direct) →
 // database → service → optional legacy migration → publisher → HTTP handler.
@@ -464,6 +512,16 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		FeedKeys:       feedKeyCipher,
 		SessionTTL:     cfg.SessionTTL,
 	}
+
+	// Construction-only chain execution wiring: when the postage-chain block is
+	// configured, assemble the durable executor over the existing bounded
+	// JSON-RPC client and pinned ABI signer. No worker starts and no endpoint
+	// is exposed; lifecycle tasks call the executor explicitly.
+	chainExecutor, err := buildChainExecutor(cfg, store, service)
+	if err != nil {
+		return nil, err
+	}
+	service.ChainExecutor = chainExecutor
 
 	// Legacy plaintext feed keys are read and encrypted ONLY under the
 	// validated explicit opt-in (CONTROLPLANE_MIGRATE_LEGACY_KEYS=true, already

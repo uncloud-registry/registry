@@ -48,8 +48,15 @@ var (
 	ErrBatchCreatedNotFound = errors.New("chain: BatchCreated event not found")
 	ErrBatchCreatedMismatch = errors.New("chain: BatchCreated event does not match request")
 	ErrBatchCreatedDecode   = errors.New("chain: BatchCreated event could not be decoded")
-	errInvalidAmount        = errors.New("chain: amount must be positive")
-	errInvalidConfig        = errors.New("chain: invalid configuration")
+	// ErrTransactionAlreadyKnown and ErrTransactionReplacementUnderpriced are
+	// the two idempotent eth_sendRawTransaction outcomes for identical bytes:
+	// the transaction is already in the mempool (or an identical replacement
+	// was rejected as underpriced). Callers must treat both as broadcast
+	// success and continue to receipt polling.
+	ErrTransactionAlreadyKnown           = errors.New("chain: transaction already known")
+	ErrTransactionReplacementUnderpriced = errors.New("chain: transaction replacement underpriced")
+	errInvalidAmount                     = errors.New("chain: amount must be positive")
+	errInvalidConfig                     = errors.New("chain: invalid configuration")
 )
 
 // Client is the bounded JSON-RPC read client. It is safe for concurrent use.
@@ -226,9 +233,29 @@ type estimateGasObject struct {
 	Input hexutil.Bytes  `json:"input"`
 }
 
+type rpcErrorObject struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
 // call performs one bounded, cancellable JSON-RPC request and returns the raw
 // result. The outbound body and inbound response are hard-bounded before use.
+// An RPC-level error is collapsed to the fixed ErrRPCError sentinel.
 func (c *Client) call(ctx context.Context, method string, params []any) (json.RawMessage, error) {
+	result, rpcErr, err := c.callEnvelope(ctx, method, params)
+	if err != nil {
+		return nil, err
+	}
+	if rpcErr != nil {
+		return nil, ErrRPCError
+	}
+	return result, nil
+}
+
+// callEnvelope is call plus the decoded RPC error object. Only broadcast needs
+// the message (to classify already-known/underpriced); every other caller uses
+// call's fixed sentinel.
+func (c *Client) callEnvelope(ctx context.Context, method string, params []any) (json.RawMessage, *rpcErrorObject, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
@@ -238,54 +265,60 @@ func (c *Client) call(ctx context.Context, method string, params []any) (json.Ra
 	id := c.nextID.Add(1)
 	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	if err != nil {
-		return nil, ErrRPCBadResponse
+		return nil, nil, ErrRPCBadResponse
 	}
 	if len(body) > maxRPCRequestBytes {
-		return nil, ErrRPCRequestTooLarge
+		return nil, nil, ErrRPCRequestTooLarge
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, errInvalidConfig
+		return nil, nil, errInvalidConfig
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, nil, ctxErr
 		}
-		return nil, ErrRPCUnavailable
+		return nil, nil, ErrRPCUnavailable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, ErrRPCUnavailable
+		return nil, nil, ErrRPCUnavailable
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
 	if err != nil {
-		return nil, ErrRPCUnavailable
+		return nil, nil, ErrRPCUnavailable
 	}
 	if len(data) > maxRPCResponseBytes {
-		return nil, ErrRPCResponseTooLarge
+		return nil, nil, ErrRPCResponseTooLarge
 	}
 	var env rpcResponse
 	if err := json.Unmarshal(data, &env); err != nil {
-		return nil, ErrRPCBadResponse
+		return nil, nil, ErrRPCBadResponse
 	}
 	if env.JSONRPC != "2.0" {
-		return nil, ErrRPCBadResponse
+		return nil, nil, ErrRPCBadResponse
 	}
 	hasResult := len(env.Result) > 0
 	hasError := len(env.Error) > 0 && !isNullResult(env.Error)
 	if hasResult == hasError {
 		// Both present, or neither present: not a valid single-result envelope.
-		return nil, ErrRPCBadResponse
+		return nil, nil, ErrRPCBadResponse
 	}
 	if !jsonIDEquals(env.ID, id) {
-		return nil, ErrRPCBadResponse
+		return nil, nil, ErrRPCBadResponse
 	}
 	if hasError {
-		return nil, ErrRPCError
+		var rpcErr rpcErrorObject
+		if err := json.Unmarshal(env.Error, &rpcErr); err != nil {
+			// Preserve call's historical ErrRPCError classification for any
+			// non-null error shape we cannot decode.
+			return nil, &rpcErrorObject{}, nil
+		}
+		return nil, &rpcErr, nil
 	}
-	return env.Result, nil
+	return env.Result, nil, nil
 }
 
 func jsonIDEquals(raw json.RawMessage, want uint64) bool {
@@ -535,6 +568,62 @@ func (c *Client) EstimateGas(ctx context.Context, from common.Address, to common
 		return 0, ErrRPCBadResponse
 	}
 	return v.Uint64(), nil
+}
+
+// Broadcast sends an already-signed raw transaction via
+// eth_sendRawTransaction after verifying the endpoint serves the configured
+// chain. The returned hash must equal the locally computed transaction hash;
+// identical-byte already-known/underpriced errors are exposed as the fixed
+// idempotent sentinels. It never signs, mutates the bytes, or retries here.
+func (c *Client) Broadcast(ctx context.Context, raw []byte) error {
+	if len(raw) == 0 {
+		return ErrRPCBadResponse
+	}
+	if len(raw) > maxRPCRequestBytes {
+		return ErrRPCRequestTooLarge
+	}
+	var tx types.Transaction
+	if err := tx.UnmarshalBinary(raw); err != nil {
+		return ErrRPCBadResponse
+	}
+	if tx.ChainId() == nil || !tx.ChainId().IsUint64() || tx.ChainId().Uint64() != c.cfg.ChainID {
+		return ErrRPCBadResponse
+	}
+	if to := tx.To(); to == nil || (*to != c.bzz && *to != c.postage) {
+		return ErrRPCBadResponse
+	}
+	if tx.Value().Sign() != 0 {
+		return ErrRPCBadResponse
+	}
+	if err := c.verifyChain(ctx); err != nil {
+		return err
+	}
+	result, rpcErr, err := c.callEnvelope(ctx, "eth_sendRawTransaction", []any{hexutil.Encode(raw)})
+	if err != nil {
+		return err
+	}
+	if rpcErr != nil {
+		msg := strings.ToLower(rpcErr.Message)
+		switch {
+		case strings.Contains(msg, "already known"),
+			strings.Contains(msg, "known transaction"),
+			strings.Contains(msg, "alreadyknown"):
+			return ErrTransactionAlreadyKnown
+		case strings.Contains(msg, "replacement transaction underpriced"),
+			strings.Contains(msg, "replacement underpriced"):
+			return ErrTransactionReplacementUnderpriced
+		default:
+			return ErrRPCError
+		}
+	}
+	var got common.Hash
+	if err := json.Unmarshal(result, &got); err != nil {
+		return ErrRPCBadResponse
+	}
+	if got != tx.Hash() {
+		return ErrRPCBadResponse
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
