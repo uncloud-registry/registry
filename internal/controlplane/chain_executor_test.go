@@ -1748,6 +1748,280 @@ func TestChainExecutorCanonicalizesSignerSentinelWrappers(t *testing.T) {
 	}
 }
 
+type boundarySentinel struct {
+	name string
+	err  error
+}
+
+func executorBoundarySentinels() []boundarySentinel {
+	return []boundarySentinel{
+		{"broadcast known", ErrChainBroadcastKnown},
+		{"broadcast underpriced", ErrChainBroadcastUnderpriced},
+		{"transaction pending", ErrChainTransactionPending},
+		{"transaction reverted", ErrChainTransactionReverted},
+		{"receipt mismatch", ErrChainReceiptMismatch},
+		{"batch event mismatch", ErrChainBatchEventMismatch},
+		{"transaction invalid", ErrChainTransactionInvalid},
+		{"broadcast unconfirmed", ErrChainBroadcastUnconfirmed},
+		{"broadcast failed", ErrChainBroadcastFailed},
+		{"signer failed", ErrChainSignerFailed},
+		{"lookup failed", ErrChainLookupFailed},
+		{"receipt failed", ErrChainReceiptFailed},
+		{"event failed", ErrChainEventFailed},
+		{"executor failed", ErrChainExecutorFailed},
+		{"operation invalid", ErrChainOperationInvalid},
+		{"operation active", ErrChainOperationActive},
+		{"operation not found", ErrChainOperationNotFound},
+		{"operation transition", ErrChainOperationTransition},
+		{"operation terminal", ErrChainOperationTerminal},
+		{"operation receipt conflict", ErrChainOperationReceiptConflict},
+	}
+}
+
+func wrapBoundarySentinel(err error) error {
+	return fmt.Errorf("%s: %w", hostileBoundaryError, err)
+}
+
+func assertNoDurableHostileText(t *testing.T, op ChainOperation) {
+	t.Helper()
+	durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
+	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+		if strings.Contains(durable, forbidden) {
+			t.Fatalf("durable row leaked %q", forbidden)
+		}
+	}
+}
+
+func TestChainExecutorSignerBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
+				return SignedTransaction{}, wrapBoundarySentinel(tc.err)
+			}
+
+			_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+				Spender: testPostageContract,
+				Amount:  bigFromInt(5),
+			})
+			want := ErrChainSignerFailed
+			if errors.Is(tc.err, ErrChainTransactionInvalid) {
+				want = ErrChainTransactionInvalid
+			}
+			if err != want {
+				t.Fatalf("want exact %v, got %v", want, err)
+			}
+			assertBoundedExecutorError(t, err, want)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusReserved {
+				t.Fatalf("status = %s, want reserved", op.Status)
+			}
+			if op.Nonce != nil || len(op.RawTransaction) != 0 || op.TransactionHash != nil {
+				t.Fatalf("signer sentinel persisted signed material: %+v", op)
+			}
+			assertNoDurableHostileText(t, op)
+			if h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+				t.Fatalf("signer sentinel reached chain: broadcasts=%d receipts=%d", h.network.broadcastCalls, h.network.receiptCalls)
+			}
+		})
+	}
+}
+
+func TestChainExecutorReceiptBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.network.receiptErr = wrapBoundarySentinel(tc.err)
+
+			_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+				Spender: testPostageContract,
+				Amount:  bigFromInt(5),
+			})
+			if err != ErrChainReceiptFailed {
+				t.Fatalf("want exact ErrChainReceiptFailed, got %v", err)
+			}
+			assertBoundedExecutorError(t, err, ErrChainReceiptFailed)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusBroadcast {
+				t.Fatalf("status = %s, want broadcast", op.Status)
+			}
+			if op.ReceiptStatus != nil || op.ReceiptBlockNumber != nil {
+				t.Fatalf("receipt sentinel produced terminal receipt state: %+v", op)
+			}
+			if h.network.broadcastCalls != 1 || h.network.receiptCalls != 1 {
+				t.Fatalf("unexpected chain calls: broadcasts=%d receipts=%d", h.network.broadcastCalls, h.network.receiptCalls)
+			}
+			assertNoDurableHostileText(t, op)
+		})
+	}
+}
+
+func TestChainExecutorBroadcastBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.network.broadcastErrs = []error{wrapBoundarySentinel(tc.err)}
+
+			_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+				Spender: testPostageContract,
+				Amount:  bigFromInt(5),
+			})
+			owned := errors.Is(tc.err, ErrChainBroadcastKnown) || errors.Is(tc.err, ErrChainBroadcastUnderpriced)
+			if owned {
+				if err != nil {
+					t.Fatalf("owned broadcast classification failed: %v", err)
+				}
+				if h.network.receiptCalls != 1 {
+					t.Fatalf("owned broadcast must check receipt once: %d", h.network.receiptCalls)
+				}
+				return
+			}
+			if err != ErrChainBroadcastFailed {
+				t.Fatalf("want exact ErrChainBroadcastFailed, got %v", err)
+			}
+			assertBoundedExecutorError(t, err, ErrChainBroadcastFailed)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusSigned {
+				t.Fatalf("status = %s, want signed", op.Status)
+			}
+			if h.network.receiptCalls != 0 {
+				t.Fatalf("failed broadcast checked receipt: %d", h.network.receiptCalls)
+			}
+			assertNoDurableHostileText(t, op)
+		})
+	}
+}
+
+func TestChainExecutorTransactionLookupBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.network.broadcastErrs = []error{ErrChainBroadcastUnderpriced}
+			h.network.transactionErr = wrapBoundarySentinel(tc.err)
+
+			_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+				Spender: testPostageContract,
+				Amount:  bigFromInt(5),
+			})
+			if err != ErrChainBroadcastUnconfirmed {
+				t.Fatalf("want exact ErrChainBroadcastUnconfirmed, got %v", err)
+			}
+			assertBoundedExecutorError(t, err, ErrChainBroadcastUnconfirmed)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusSigned {
+				t.Fatalf("status = %s, want signed", op.Status)
+			}
+			if h.network.receiptCalls != 0 {
+				t.Fatalf("failed lookup checked receipt: %d", h.network.receiptCalls)
+			}
+			assertNoDurableHostileText(t, op)
+		})
+	}
+}
+
+func TestChainExecutorDecoderBoundarySentinelAllowlist(t *testing.T) {
+	req := CreateBatchRequest{
+		Owner:          common.HexToAddress("0x3333333333333333333333333333333333333333"),
+		InitialBalance: bigFromInt(10),
+		Depth:          20,
+		BucketDepth:    16,
+	}
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
+			h.decoder.err = wrapBoundarySentinel(tc.err)
+
+			_, _, err := h.exec.ExecuteCreateBatch(context.Background(), h.reg.ID, req)
+			if err != ErrChainEventFailed {
+				t.Fatalf("want exact ErrChainEventFailed, got %v", err)
+			}
+			assertBoundedExecutorError(t, err, ErrChainEventFailed)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusBroadcast {
+				t.Fatalf("status = %s, want broadcast", op.Status)
+			}
+			if op.ReceiptStatus != nil || op.ReceiptBlockNumber != nil {
+				t.Fatalf("decoder sentinel produced terminal receipt state: %+v", op)
+			}
+			assertNoDurableHostileText(t, op)
+		})
+	}
+}
+
+type failingFeedKeys struct {
+	err error
+}
+
+func (f failingFeedKeys) WithDecryptedFeedKey(context.Context, int64, func([]byte) error) error {
+	return f.err
+}
+
+func TestChainExecutorKeyBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChainExecutorHarness(t)
+			h.exec.keys = failingFeedKeys{err: wrapBoundarySentinel(tc.err)}
+
+			_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+				Spender: testPostageContract,
+				Amount:  bigFromInt(5),
+			})
+			want := ErrChainSignerFailed
+			if errors.Is(tc.err, ErrChainTransactionInvalid) {
+				want = ErrChainTransactionInvalid
+			}
+			if err != want {
+				t.Fatalf("want exact %v, got %v", want, err)
+			}
+			assertBoundedExecutorError(t, err, want)
+			op := h.activeOperation(t, h.reg.ID)
+			if op.Status != ChainOperationStatusReserved {
+				t.Fatalf("status = %s, want reserved", op.Status)
+			}
+			if op.Nonce != nil || len(op.RawTransaction) != 0 || op.TransactionHash != nil {
+				t.Fatalf("key boundary sentinel persisted signed material: %+v", op)
+			}
+			assertNoDurableHostileText(t, op)
+			if h.txs.approveCalls != 0 || h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+				t.Fatalf("key boundary sentinel reached signer/chain: sign=%d broadcast=%d receipt=%d", h.txs.approveCalls, h.network.broadcastCalls, h.network.receiptCalls)
+			}
+		})
+	}
+}
+
+func TestChainExecutorLookupBoundarySentinelAllowlist(t *testing.T) {
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lookupBoundaryError(wrapBoundarySentinel(tc.err)); got != ErrChainLookupFailed {
+				t.Fatalf("want exact ErrChainLookupFailed, got %v", got)
+			}
+		})
+	}
+}
+
+func TestChainExecutorStoreBoundarySentinelAllowlist(t *testing.T) {
+	owned := map[error]bool{
+		ErrChainOperationInvalid:         true,
+		ErrChainOperationActive:          true,
+		ErrChainOperationNotFound:        true,
+		ErrChainOperationTransition:      true,
+		ErrChainOperationTerminal:        true,
+		ErrChainOperationReceiptConflict: true,
+	}
+	for _, tc := range executorBoundarySentinels() {
+		t.Run(tc.name, func(t *testing.T) {
+			want := error(ErrChainExecutorFailed)
+			if owned[tc.err] {
+				want = tc.err
+			}
+			if got := storeBoundaryError(wrapBoundarySentinel(tc.err), ErrChainExecutorFailed); got != want {
+				t.Fatalf("want exact %v, got %v", want, got)
+			}
+		})
+	}
+}
+
 func TestChainExecutorPreservesContextErrors(t *testing.T) {
 	t.Run("cancelled before start", func(t *testing.T) {
 		h := newChainExecutorHarness(t)

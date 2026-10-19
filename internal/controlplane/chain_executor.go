@@ -265,7 +265,7 @@ func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req 
 func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
 	op, err := e.acquire(ctx, registryID, exp.kind, exp.step)
 	if err != nil {
-		return ChainOperation{}, nil, boundedBoundaryError(err, ErrChainExecutorFailed)
+		return ChainOperation{}, nil, storeBoundaryError(err, ErrChainExecutorFailed)
 	}
 	const maxConvergenceSteps = 8
 	for stride := 0; stride < maxConvergenceSteps; stride++ {
@@ -310,7 +310,7 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 		if err != nil {
 			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
 			if reloadErr != nil {
-				return op, nil, boundedBoundaryError(reloadErr, ErrChainExecutorFailed)
+				return op, nil, storeBoundaryError(reloadErr, ErrChainExecutorFailed)
 			}
 			op = next
 			continue
@@ -346,7 +346,7 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 		if err != nil {
 			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
 			if reloadErr != nil {
-				return op, nil, boundedBoundaryError(reloadErr, ErrChainExecutorFailed)
+				return op, nil, storeBoundaryError(reloadErr, ErrChainExecutorFailed)
 			}
 			op = next
 			continue
@@ -410,7 +410,7 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, error) {
 	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
 	if err != nil {
-		return op, boundedBoundaryError(err, ErrChainLookupFailed)
+		return op, lookupBoundaryError(err)
 	}
 	if !common.IsHexAddress(registry.FeedOwnerAddress) {
 		return op, ErrChainTransactionInvalid
@@ -419,6 +419,7 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 
 	var signedOp ChainOperation
 	var signerErr error
+	var storeErr error
 	err = e.keys.WithDecryptedFeedKey(ctx, op.RegistryID, func(key []byte) error {
 		signer, err := signerAddress(key)
 		if err != nil {
@@ -436,33 +437,37 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 				return nil, "", err
 			}
 			if err := e.verifySignedTransaction(signed, nonce, exp, owner); err != nil {
+				signerErr = err
 				return nil, "", err
 			}
 			return signed.Raw, signed.Hash.Hex(), nil
 		})
 		if err != nil {
+			if signerErr == nil {
+				storeErr = err
+			}
 			return err
 		}
 		signedOp = updated
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrChainTransactionInvalid) {
-			return op, ErrChainTransactionInvalid
-		}
 		if signerErr != nil {
-			return op, boundedBoundaryError(signerErr, ErrChainSignerFailed)
+			return op, signerBoundaryError(signerErr)
 		}
-		if errors.Is(err, ErrChainOperationTransition) || errors.Is(err, ErrChainOperationTerminal) {
-			// A concurrent worker signed, advanced, or completed the same
-			// reserved row while this one was waiting on the writer lock.
-			// Continue from the durable state rather than attempting a second
-			// signature or surfacing a false transition.
-			if reloaded, rerr := e.store.GetChainOperation(ctx, op.ID); rerr == nil && reloaded.Status != ChainOperationStatusReserved {
-				return reloaded, nil
+		if storeErr != nil {
+			if errors.Is(storeErr, ErrChainOperationTransition) || errors.Is(storeErr, ErrChainOperationTerminal) {
+				// A concurrent worker signed, advanced, or completed the same
+				// reserved row while this one was waiting on the writer lock.
+				// Continue from the durable state rather than attempting a second
+				// signature or surfacing a false transition.
+				if reloaded, rerr := e.store.GetChainOperation(ctx, op.ID); rerr == nil && reloaded.Status != ChainOperationStatusReserved {
+					return reloaded, nil
+				}
 			}
+			return op, storeBoundaryError(storeErr, ErrChainExecutorFailed)
 		}
-		return op, boundedBoundaryError(err, ErrChainSignerFailed)
+		return op, signerBoundaryError(err)
 	}
 	return signedOp, nil
 }
@@ -535,7 +540,7 @@ func (e *ChainExecutor) verifyPersistedTransaction(ctx context.Context, op Chain
 	}
 	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
 	if err != nil {
-		return boundedBoundaryError(err, ErrChainLookupFailed)
+		return lookupBoundaryError(err)
 	}
 	if !common.IsHexAddress(registry.FeedOwnerAddress) {
 		return ErrChainTransactionInvalid
@@ -562,10 +567,7 @@ func (e *ChainExecutor) broadcast(ctx context.Context, op ChainOperation) error 
 		return ctxErr
 	}
 	if !isIdempotentBroadcast(err) {
-		if bounded, ok := contextBoundaryError(err); ok {
-			return bounded
-		}
-		return ErrChainBroadcastFailed
+		return broadcastBoundaryError(err)
 	}
 
 	// An RPC phrase alone is not proof. Only advance when a bounded
@@ -575,10 +577,7 @@ func (e *ChainExecutor) broadcast(ctx context.Context, op ChainOperation) error 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if bounded, ok := contextBoundaryError(lookupErr); ok {
-			return bounded
-		}
-		return ErrChainBroadcastUnconfirmed
+		return transactionLookupBoundaryError(lookupErr)
 	}
 	if !known {
 		return ErrChainBroadcastUnconfirmed
@@ -601,16 +600,7 @@ func (e *ChainExecutor) fetchReceipt(ctx context.Context, hash common.Hash) (Rec
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ReceiptState{}, ctxErr
 	}
-	if bounded, ok := contextBoundaryError(err); ok {
-		return ReceiptState{}, bounded
-	}
-	if errors.Is(err, chainpkg.ErrReceiptTimeout) {
-		return ReceiptState{}, ErrChainTransactionPending
-	}
-	if canonical, ok := recognizedBoundaryError(err); ok {
-		return ReceiptState{}, canonical
-	}
-	return ReceiptState{}, ErrChainReceiptFailed
+	return ReceiptState{}, receiptLookupBoundaryError(err)
 }
 
 func contextBoundaryError(err error) (error, bool) {
@@ -623,56 +613,66 @@ func contextBoundaryError(err error) (error, bool) {
 	return nil, false
 }
 
-func boundedBoundaryError(err, fallback error) error {
+func signerBoundaryError(err error) error {
 	if bounded, ok := contextBoundaryError(err); ok {
 		return bounded
 	}
-	if canonical, ok := recognizedBoundaryError(err); ok {
-		return canonical
+	if errors.Is(err, ErrChainTransactionInvalid) {
+		return ErrChainTransactionInvalid
 	}
-	return fallback
+	return ErrChainSignerFailed
 }
 
-func recognizedBoundaryError(err error) (error, bool) {
+func lookupBoundaryError(err error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	return ErrChainLookupFailed
+}
+
+func broadcastBoundaryError(err error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	return ErrChainBroadcastFailed
+}
+
+func transactionLookupBoundaryError(err error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	return ErrChainBroadcastUnconfirmed
+}
+
+func receiptLookupBoundaryError(err error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
+	if errors.Is(err, chainpkg.ErrReceiptTimeout) {
+		return ErrChainTransactionPending
+	}
+	return ErrChainReceiptFailed
+}
+
+func storeBoundaryError(err, fallback error) error {
+	if bounded, ok := contextBoundaryError(err); ok {
+		return bounded
+	}
 	switch {
-	case errors.Is(err, ErrChainTransactionInvalid):
-		return ErrChainTransactionInvalid, true
-	case errors.Is(err, ErrChainSignerFailed):
-		return ErrChainSignerFailed, true
-	case errors.Is(err, ErrChainLookupFailed):
-		return ErrChainLookupFailed, true
-	case errors.Is(err, ErrChainBroadcastUnconfirmed):
-		return ErrChainBroadcastUnconfirmed, true
-	case errors.Is(err, ErrChainBroadcastFailed):
-		return ErrChainBroadcastFailed, true
-	case errors.Is(err, ErrChainReceiptFailed):
-		return ErrChainReceiptFailed, true
-	case errors.Is(err, ErrChainEventFailed):
-		return ErrChainEventFailed, true
-	case errors.Is(err, ErrChainExecutorFailed):
-		return ErrChainExecutorFailed, true
-	case errors.Is(err, ErrChainTransactionPending):
-		return ErrChainTransactionPending, true
-	case errors.Is(err, ErrChainTransactionReverted):
-		return ErrChainTransactionReverted, true
-	case errors.Is(err, ErrChainReceiptMismatch):
-		return ErrChainReceiptMismatch, true
-	case errors.Is(err, ErrChainBatchEventMismatch):
-		return ErrChainBatchEventMismatch, true
-	case errors.Is(err, ErrChainOperationActive):
-		return ErrChainOperationActive, true
 	case errors.Is(err, ErrChainOperationInvalid):
-		return ErrChainOperationInvalid, true
+		return ErrChainOperationInvalid
+	case errors.Is(err, ErrChainOperationActive):
+		return ErrChainOperationActive
 	case errors.Is(err, ErrChainOperationNotFound):
-		return ErrChainOperationNotFound, true
+		return ErrChainOperationNotFound
 	case errors.Is(err, ErrChainOperationTransition):
-		return ErrChainOperationTransition, true
+		return ErrChainOperationTransition
 	case errors.Is(err, ErrChainOperationTerminal):
-		return ErrChainOperationTerminal, true
+		return ErrChainOperationTerminal
 	case errors.Is(err, ErrChainOperationReceiptConflict):
-		return ErrChainOperationReceiptConflict, true
+		return ErrChainOperationReceiptConflict
 	default:
-		return nil, false
+		return fallback
 	}
 }
 
@@ -708,7 +708,7 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 		}
 		created, err := e.batchCreated.DecodeBatchCreated(receipt.Logs, expected)
 		if err != nil {
-			return nil, boundedDecoderError(err)
+			return nil, decoderBoundaryError(err)
 		}
 		if created.BatchID == ([32]byte{}) ||
 			created.Owner != expected.Owner ||
@@ -723,7 +723,7 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 	}
 }
 
-func boundedDecoderError(err error) error {
+func decoderBoundaryError(err error) error {
 	if bounded, ok := contextBoundaryError(err); ok {
 		return bounded
 	}
