@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,8 +15,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1735,9 +1734,56 @@ const frozenV4InvitesSQL = `CREATE TABLE registry_invites (
 	check (accepted_at is null or status = 'accepted')
 )`
 
+// frozenV4*TriggerSQL and frozenV4InviteStatusIndexSQL are the COMPLETE stored
+// SQL of every trigger/index the 8178a82 database carried on the three touched
+// tables, authored here from the historical source (SQLite normalizes only the
+// leading CREATE keyword to uppercase, so the stored text starts with
+// "CREATE TRIGGER"/"CREATE INDEX" followed by the verbatim remainder). They are
+// test-local frozen literals, never current production constants.
+const (
+	frozenV4FeedKeyInsertTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_insert before insert on registries
+			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
+
+	frozenV4FeedKeyUpdateTriggerSQL = `CREATE TRIGGER registries_feed_key_complete_update before update on registries
+			for each row when ` + frozenFeedKeyEnvelopeInvariantCond + `
+			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`
+
+	frozenV4InvitesBornPendingTriggerSQL = `CREATE TRIGGER registry_invites_born_pending before insert on registry_invites
+			for each row when NEW.status != 'pending' or NEW.legacy_unattributed != 0
+			begin select raise(abort, 'invites must be created pending and attributed'); end`
+
+	frozenV4InvitesTerminalStatusTriggerSQL = `CREATE TRIGGER registry_invites_terminal_status before update of status on registry_invites
+			for each row when OLD.status != 'pending' and NEW.status != OLD.status
+			begin select raise(abort, 'invite status is terminal and cannot be changed'); end`
+
+	frozenV4InvitesNoUnattributedAcceptanceTriggerSQL = `CREATE TRIGGER registry_invites_no_unattributed_acceptance before update of status on registry_invites
+			for each row when NEW.status = 'accepted' and NEW.accepted_by_user_id is null
+			begin select raise(abort, 'acceptance requires an attributed accepter'); end`
+
+	frozenV4InvitesLegacyFlagLockedTriggerSQL = `CREATE TRIGGER registry_invites_legacy_flag_locked before update of legacy_unattributed on registry_invites
+			for each row when NEW.legacy_unattributed != OLD.legacy_unattributed and NEW.legacy_unattributed = 1
+			begin select raise(abort, 'legacy_unattributed is migration-only state and cannot be set'); end`
+
+	frozenV4InviteStatusIndexSQL = `CREATE INDEX idx_registry_invites_registry_status on registry_invites(registry_id, status)`
+)
+
+// frozenV4DigestBytes pins each historical fixture digest against a literal
+// 32-byte value: SHA-256 over the canonical token TEXT, computed independently
+// of production code. A fixture that switched tokens (or picked up a
+// production-helper change) would move these bytes.
+var frozenV4DigestBytes = []struct {
+	email   string
+	token   string
+	wantHex string
+}{
+	{"bob@example.com", tokenTextA, "22a48051594c1949deed7040850c1f0f8764537f5191be56732d16a54c1d8153"},
+	{"carol@example.com", tokenTextB, "425ed4e4a36b30ea21b90e21c712c649e8214c29b7eaf68089d1039c6e55384c"},
+}
+
 // assertFrozenV4Fixture pins that the historical fixture reproduces, and
-// independently froze, the exact schema, trigger set, and historically
-// reachable rows shipped at 8178a82.
+// independently froze, the exact schema, complete trigger/index identity, and
+// historically reachable rows shipped at 8178a82.
 func assertFrozenV4Fixture(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
@@ -1762,22 +1808,70 @@ func assertFrozenV4Fixture(t *testing.T, db *sql.DB) {
 			t.Fatalf("frozen v4 %s schema mismatch:\n--- stored ---\n%s\n--- want ---\n%s", tc.table, got, want)
 		}
 	}
-	for _, name := range []string{
-		"registries_feed_key_complete_insert",
-		"registries_feed_key_complete_update",
-		"registry_invites_born_pending",
-		"registry_invites_terminal_status",
-		"registry_invites_no_unattributed_acceptance",
-		"registry_invites_legacy_flag_locked",
-	} {
-		var n int
-		if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = ?`, name).Scan(&n); err != nil {
-			t.Fatal(err)
+	// Complete trigger identity on the three touched tables: exact set (no
+	// missing, no extra trigger of any name) and exact normalized stored SQL
+	// compared against the test-local frozen text.
+	wantTriggers := map[string]string{
+		"registries_feed_key_complete_insert":         frozenV4FeedKeyInsertTriggerSQL,
+		"registries_feed_key_complete_update":         frozenV4FeedKeyUpdateTriggerSQL,
+		"registry_invites_born_pending":               frozenV4InvitesBornPendingTriggerSQL,
+		"registry_invites_terminal_status":            frozenV4InvitesTerminalStatusTriggerSQL,
+		"registry_invites_no_unattributed_acceptance": frozenV4InvitesNoUnattributedAcceptanceTriggerSQL,
+		"registry_invites_legacy_flag_locked":         frozenV4InvitesLegacyFlagLockedTriggerSQL,
+	}
+	gotTriggers, err := frozenTriggerSQL(ctx, db)
+	if err != nil {
+		t.Fatalf("enumerate frozen v4 triggers: %v", err)
+	}
+	for name, want := range wantTriggers {
+		got, ok := gotTriggers[name]
+		if !ok {
+			t.Fatalf("frozen v4 fixture must carry trigger %s; complete trigger set was %v", name, gotTriggers)
 		}
-		if n != 1 {
-			t.Fatalf("frozen v4 fixture must carry trigger %s, found %d", name, n)
+		wantNorm, err := normalizeSQL(want)
+		if err != nil {
+			t.Fatalf("normalize expected trigger %s: %v", name, err)
+		}
+		if got != wantNorm {
+			t.Fatalf("frozen v4 trigger %s stored SQL mismatch:\n--- stored ---\n%s\n--- want ---\n%s", name, got, wantNorm)
 		}
 	}
+	for name := range gotTriggers {
+		if _, ok := wantTriggers[name]; !ok {
+			t.Fatalf("frozen v4 fixture carries an unexpected trigger %s (complete trigger set is authoritative)", name)
+		}
+	}
+
+	// Explicit index identity: exactly the invite status index with exact
+	// stored SQL; SQLite autoindexes (sql is null) are implied by the frozen
+	// table definitions and are not explicit schema objects.
+	wantIndexes := map[string]string{
+		"idx_registry_invites_registry_status": frozenV4InviteStatusIndexSQL,
+	}
+	gotIndexes, err := frozenExplicitIndexSQL(ctx, db)
+	if err != nil {
+		t.Fatalf("enumerate frozen v4 indexes: %v", err)
+	}
+	for name, want := range wantIndexes {
+		got, ok := gotIndexes[name]
+		if !ok {
+			t.Fatalf("frozen v4 fixture must carry index %s; explicit indexes were %v", name, gotIndexes)
+		}
+		wantNorm, err := normalizeSQL(want)
+		if err != nil {
+			t.Fatalf("normalize expected index %s: %v", name, err)
+		}
+		if got != wantNorm {
+			t.Fatalf("frozen v4 index %s stored SQL mismatch:\n--- stored ---\n%s\n--- want ---\n%s", name, got, wantNorm)
+		}
+	}
+	for name := range gotIndexes {
+		if _, ok := wantIndexes[name]; !ok {
+			t.Fatalf("frozen v4 fixture carries an unexpected explicit index %s", name)
+		}
+	}
+
+	// The pre-fix fixture must NOT carry the immutability trigger.
 	var immutable int
 	if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = 'registry_invites_legacy_attribution_immutable'`).Scan(&immutable); err != nil {
 		t.Fatal(err)
@@ -1785,6 +1879,31 @@ func assertFrozenV4Fixture(t *testing.T, db *sql.DB) {
 	if immutable != 0 {
 		t.Fatal("frozen pre-fix v4 fixture must NOT carry the immutability trigger")
 	}
+
+	// Independently frozen digest bytes: literal 32-byte SHA-256 over the
+	// canonical token text, never computed through production code.
+	for _, tc := range frozenV4DigestBytes {
+		var digest []byte
+		if err := db.QueryRowContext(ctx, `select token_digest from registry_invites where email = ?`, tc.email).Scan(&digest); err != nil {
+			t.Fatalf("read frozen digest for %s: %v", tc.email, err)
+		}
+		if len(digest) != 32 {
+			t.Fatalf("frozen v4 digest for %s must be 32 bytes, got %d", tc.email, len(digest))
+		}
+		if got := hex.EncodeToString(digest); got != tc.wantHex {
+			t.Fatalf("frozen v4 digest for %s must be the literal frozen bytes for token %q (%s), got %s", tc.email, tc.token, tc.wantHex, got)
+		}
+	}
+
+	// Version-4-only history: exactly one recorded migration, version 4.
+	var migCount, maxVersion int
+	if err := db.QueryRowContext(ctx, `select count(*), max(version) from schema_migrations`).Scan(&migCount, &maxVersion); err != nil {
+		t.Fatalf("read frozen v4 migration history: %v", err)
+	}
+	if migCount != 1 || maxVersion != 4 {
+		t.Fatalf("frozen v4 fixture must record only schema version 4, got count=%d max=%d", migCount, maxVersion)
+	}
+
 	// Historically reachable: at 8178a82 an accepted invite required a
 	// membership for the normalized recipient, so Bob and Carol must be members
 	// of registry 1 (in addition to the owner, Alice).
@@ -1797,6 +1916,73 @@ func assertFrozenV4Fixture(t *testing.T, db *sql.DB) {
 			t.Fatalf("frozen v4 fixture must seed the historically required recipient membership for %s, found %d", email, n)
 		}
 	}
+
+	// Vulnerable-write assertion (retained): with no immutability trigger the
+	// attribution rewrite of a legacy_unattributed row is ACCEPTED on this
+	// pre-fix schema — that hole is exactly what forward migration 5 closes.
+	// Run inside a rolled-back transaction so the fixture stays pristine.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin frozen vulnerable-write check: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `update registry_invites set legacy_unattributed = 0, accepted_by_user_id = 2 where id = 1`); err != nil {
+		tx.Rollback()
+		t.Fatalf("frozen pre-fix v4 fixture must permit the vulnerable legacy attribution rewrite, got: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback frozen vulnerable-write check: %v", err)
+	}
+}
+
+// frozenTriggerSQL returns the normalized stored SQL of every trigger on the
+// three touched tables, keyed by trigger name.
+func frozenTriggerSQL(ctx context.Context, db *sql.DB) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, `select name, sql from sqlite_master
+		where type = 'trigger' and tbl_name in ('registries', 'registry_memberships', 'registry_invites')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name string
+		var stored sql.NullString
+		if err := rows.Scan(&name, &stored); err != nil {
+			return nil, err
+		}
+		norm, err := normalizeSQL(stored.String)
+		if err != nil {
+			return nil, fmt.Errorf("normalize stored trigger %s: %w", name, err)
+		}
+		out[name] = norm
+	}
+	return out, rows.Err()
+}
+
+// frozenExplicitIndexSQL returns the normalized stored SQL of every EXPLICIT
+// index (sql is not null) on the three touched tables, keyed by index name.
+// SQLite-managed autoindexes are excluded because they have no stored SQL.
+func frozenExplicitIndexSQL(ctx context.Context, db *sql.DB) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, `select name, sql from sqlite_master
+		where type = 'index' and sql is not null and tbl_name in ('registries', 'registry_memberships', 'registry_invites')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name string
+		var stored sql.NullString
+		if err := rows.Scan(&name, &stored); err != nil {
+			return nil, err
+		}
+		norm, err := normalizeSQL(stored.String)
+		if err != nil {
+			return nil, fmt.Errorf("normalize stored index %s: %w", name, err)
+		}
+		out[name] = norm
+	}
+	return out, rows.Err()
 }
 
 // TestSeedPrefixV4DigestDBIsIndependentlyFrozen proves the historical
@@ -1811,53 +1997,38 @@ func TestSeedPrefixV4DigestDBIsIndependentlyFrozen(t *testing.T) {
 	assertFrozenV4Fixture(t, db)
 }
 
-// TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations is a structural guard:
-// the frozen historical fixture must never call the current migration chain
-// (in particular the current migration 4), so a future edit to migrations 1-4
-// cannot silently make the historical regression absorb the fix.
-func TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations(t *testing.T) {
+// TestSeedPrefixV4DigestDBFrozenDigestBytes independently pins each historical
+// fixture digest against a literal 32-byte value: SHA-256 over the canonical
+// token text, computed without production code. A coupled fixture (production
+// helper change, swapped token) moves these bytes.
+func TestSeedPrefixV4DigestDBFrozenDigestBytes(t *testing.T) {
 	t.Parallel()
-	body := extractFuncSource(t, readTestFileSource(t), "seedPrefixV4DigestDB")
-	for _, forbidden := range []string{
-		"applyMigrationsThrough",
-		"applyMigration(",
-		"installInviteDigestSchema",
-		"installFeedKeyEnvelopeInvariant",
-		"legacyAttributionImmutableTriggerSQL",
-		"inviteDigestTableSQLFmt",
-		"feedKeyEnvelopeInvariantCond",
-	} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("frozen fixture must not use current-migration symbol %q", forbidden)
+	db := openInviteMigDB(t, "v4_frozen_digest_bytes")
+	seedPrefixV4DigestDB(t, db)
+	for _, tc := range frozenV4DigestBytes {
+		want, err := hex.DecodeString(tc.wantHex)
+		if err != nil {
+			t.Fatalf("decode literal frozen digest for %s: %v", tc.email, err)
+		}
+		if independent := frozenDigestInviteToken(tc.token); !bytes.Equal(independent, want) {
+			t.Fatalf("test-local sha256(%q) = %x, want literal %x", tc.token, independent, want)
+		}
+		var stored []byte
+		if err := db.QueryRow(`select token_digest from registry_invites where email = ?`, tc.email).Scan(&stored); err != nil {
+			t.Fatalf("read stored digest for %s: %v", tc.email, err)
+		}
+		if !bytes.Equal(stored, want) {
+			t.Fatalf("frozen v4 fixture digest for %s = %x, want literal frozen bytes %x", tc.email, stored, want)
 		}
 	}
 }
 
-func readTestFileSource(t *testing.T) string {
-	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed to locate the test source file")
-	}
-	b, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatalf("read test source %s: %v", file, err)
-	}
-	return string(b)
-}
-
-func extractFuncSource(t *testing.T, src, name string) string {
-	t.Helper()
-	marker := "\nfunc " + name + "("
-	i := strings.Index(src, marker)
-	if i < 0 {
-		t.Fatalf("function %s not found in test source", name)
-	}
-	rest := src[i+1:]
-	if j := strings.Index(rest, "\nfunc "); j >= 0 {
-		return rest[:j]
-	}
-	return rest
+// frozenDigestInviteToken is the test-local historical digest: SHA-256 over the
+// canonical token TEXT. It deliberately re-implements the 8178a82 behavior so
+// the fixture never calls, aliases, or wraps the current production helper.
+func frozenDigestInviteToken(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
 }
 
 // seedPrefixV4DigestDB builds the EXACT schema state that migration 4 shipped
@@ -1872,11 +2043,13 @@ func extractFuncSource(t *testing.T, src, name string) string {
 // The fixture is INDEPENDENTLY FROZEN from the historical source at 8178a82
 // (`git show 8178a82:internal/controlplane/migrations.go`): it authors the v1
 // tables, the v2 feed-key ALTERs, the v3 feed-key triggers, and the v4 digest
-// table and triggers directly, and never calls the current migrations 1-4 or
-// reuses any current migration-4 SQL/constant/helper. That structural
-// independence is pinned by TestSeedPrefixV4DigestDBDoesNotUseCurrentMigrations,
-// and the reproduced schema/rows are pinned by
-// TestSeedPrefixV4DigestDBIsIndependentlyFrozen.
+// table and triggers directly, computes each digest with test-local SHA-256
+// (never the production helper), and never calls the current migrations 1-4 or
+// reuses any current migration-4 SQL/constant/helper. Independence and fidelity
+// are pinned by exact frozen output assertions in assertFrozenV4Fixture (full
+// table SQL, complete trigger/index set and stored SQL, literal digest bytes)
+// via TestSeedPrefixV4DigestDBIsIndependentlyFrozen and
+// TestSeedPrefixV4DigestDBFrozenDigestBytes.
 func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
@@ -1968,16 +2141,18 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	seed(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (1, 3, 'member', 1, 1, ?)`, now)
 	// The post-conversion v4 digest rows exactly as migration 4 produced them:
 	// accepted, accepted_by_user_id NULL, legacy_unattributed=1, and the digest
-	// SHA-256 over the canonical token text. Row 1 is the pre-fix vulnerability
-	// victim; row 2 stays pristine for the post-repair immutability battery.
+	// SHA-256 over the canonical token text (computed with the test-local
+	// frozen helper, never the production digest function). Row 1 is the
+	// pre-fix vulnerability victim; row 2 stays pristine for the post-repair
+	// immutability battery.
 	seed(`insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
 		values (1, 'bob@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
-		DigestInviteToken(tokenTextA), expires, now)
+		frozenDigestInviteToken(tokenTextA), expires, now)
 	seed(`insert into registry_invites
 		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
 		values (1, 'carol@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
-		DigestInviteToken(tokenTextB), expires, now)
+		frozenDigestInviteToken(tokenTextB), expires, now)
 
 	// Frozen triggers: migration 3's two feed-key envelope triggers and
 	// migration 4's four state/attribution triggers plus the status index —
