@@ -1678,6 +1678,76 @@ func TestChainExecutorBoundaryErrorsAreBounded(t *testing.T) {
 	}
 }
 
+type substitutedFeedKeys struct {
+	inner FeedKeyProvider
+	key   []byte
+}
+
+func (s substitutedFeedKeys) WithDecryptedFeedKey(ctx context.Context, registryID int64, fn func([]byte) error) error {
+	return s.inner.WithDecryptedFeedKey(ctx, registryID, func([]byte) error {
+		return fn(append([]byte(nil), s.key...))
+	})
+}
+
+func TestChainExecutorFreshSigningRequiresRegistryOwner(t *testing.T) {
+	h := newChainExecutorHarness(t)
+	h.exec.keys = substitutedFeedKeys{inner: h.service, key: bytes.Repeat([]byte{0x42}, 32)}
+
+	_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+		Spender: testPostageContract,
+		Amount:  bigFromInt(5),
+	})
+	assertBoundedExecutorError(t, err, ErrChainSignerFailed)
+
+	op := h.activeOperation(t, h.reg.ID)
+	if op.Status != ChainOperationStatusReserved {
+		t.Fatalf("status = %s, want reserved", op.Status)
+	}
+	if op.Nonce != nil || len(op.RawTransaction) != 0 || op.TransactionHash != nil {
+		t.Fatalf("wrong key persisted signed material: %+v", op)
+	}
+	if h.txs.approveCalls != 0 {
+		t.Fatalf("wrong key was used to sign: calls=%d", h.txs.approveCalls)
+	}
+	if h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+		t.Fatalf("wrong key reached chain: broadcasts=%d receipts=%d", h.network.broadcastCalls, h.network.receiptCalls)
+	}
+}
+
+func TestChainExecutorCanonicalizesSignerSentinelWrappers(t *testing.T) {
+	h := newChainExecutorHarness(t)
+	hostile := strings.Repeat("hostile-wrapper-", 20) + "supersecret rpc.example.test BEGIN PRIVATE KEY"
+	h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
+		return SignedTransaction{}, fmt.Errorf("%s: %w", hostile, ErrChainTransactionInvalid)
+	}
+
+	_, err := h.exec.ExecuteApprove(context.Background(), h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+		Spender: testPostageContract,
+		Amount:  bigFromInt(5),
+	})
+	if err != ErrChainTransactionInvalid {
+		t.Fatalf("want exact ErrChainTransactionInvalid, got %v", err)
+	}
+	assertBoundedExecutorError(t, err, ErrChainTransactionInvalid)
+
+	op := h.activeOperation(t, h.reg.ID)
+	if op.Status != ChainOperationStatusReserved {
+		t.Fatalf("status = %s, want reserved", op.Status)
+	}
+	if op.Nonce != nil || len(op.RawTransaction) != 0 || op.TransactionHash != nil {
+		t.Fatalf("wrapped signer error persisted signed material: %+v", op)
+	}
+	durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
+	for _, forbidden := range []string{"hostile-wrapper", "supersecret", "rpc.example.test", "BEGIN PRIVATE KEY", "/Users/"} {
+		if strings.Contains(durable, forbidden) {
+			t.Fatalf("durable row leaked %q", forbidden)
+		}
+	}
+	if h.network.broadcastCalls != 0 || h.network.receiptCalls != 0 {
+		t.Fatalf("wrapped signer error reached chain: broadcasts=%d receipts=%d", h.network.broadcastCalls, h.network.receiptCalls)
+	}
+}
+
 func TestChainExecutorPreservesContextErrors(t *testing.T) {
 	t.Run("cancelled before start", func(t *testing.T) {
 		h := newChainExecutorHarness(t)

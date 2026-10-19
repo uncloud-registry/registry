@@ -333,7 +333,7 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 		}
 		data, err := encodeChainReceiptData(receipt, created)
 		if err != nil {
-			return op, nil, err
+			return op, nil, ErrChainExecutorFailed
 		}
 
 		receiptStatus := 1
@@ -408,13 +408,26 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 }
 
 func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, error) {
+	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
+	if err != nil {
+		return op, boundedBoundaryError(err, ErrChainLookupFailed)
+	}
+	if !common.IsHexAddress(registry.FeedOwnerAddress) {
+		return op, ErrChainTransactionInvalid
+	}
+	owner := common.HexToAddress(registry.FeedOwnerAddress)
+
 	var signedOp ChainOperation
 	var signerErr error
-	err := e.keys.WithDecryptedFeedKey(ctx, op.RegistryID, func(key []byte) error {
+	err = e.keys.WithDecryptedFeedKey(ctx, op.RegistryID, func(key []byte) error {
 		signer, err := signerAddress(key)
 		if err != nil {
-			signerErr = err
-			return err
+			signerErr = ErrChainSignerFailed
+			return signerErr
+		}
+		if signer != owner {
+			signerErr = ErrChainSignerFailed
+			return signerErr
 		}
 		updated, err := e.store.SignReservedChainOperation(ctx, op.ID, func(nonce uint64) ([]byte, string, error) {
 			signed, err := build(nonce, key)
@@ -422,7 +435,7 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 				signerErr = err
 				return nil, "", err
 			}
-			if err := e.verifySignedTransaction(signed, nonce, exp, signer); err != nil {
+			if err := e.verifySignedTransaction(signed, nonce, exp, owner); err != nil {
 				return nil, "", err
 			}
 			return signed.Raw, signed.Hash.Hex(), nil
@@ -435,7 +448,7 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 	})
 	if err != nil {
 		if errors.Is(err, ErrChainTransactionInvalid) {
-			return op, err
+			return op, ErrChainTransactionInvalid
 		}
 		if signerErr != nil {
 			return op, boundedBoundaryError(signerErr, ErrChainSignerFailed)
@@ -462,8 +475,8 @@ func signerAddress(key []byte) (common.Address, error) {
 	return ethcrypto.PubkeyToAddress(priv.PublicKey), nil
 }
 
-func (e *ChainExecutor) verifySignedTransaction(signed SignedTransaction, nonce uint64, exp operationExpectation, signer common.Address) error {
-	tx, err := e.parseTransaction(signed.Raw, nonce, exp, signer)
+func (e *ChainExecutor) verifySignedTransaction(signed SignedTransaction, nonce uint64, exp operationExpectation, expectedSigner common.Address) error {
+	tx, err := e.parseTransaction(signed.Raw, nonce, exp, expectedSigner)
 	if err != nil {
 		return err
 	}
@@ -594,8 +607,8 @@ func (e *ChainExecutor) fetchReceipt(ctx context.Context, hash common.Hash) (Rec
 	if errors.Is(err, chainpkg.ErrReceiptTimeout) {
 		return ReceiptState{}, ErrChainTransactionPending
 	}
-	if err == ErrChainReceiptMismatch {
-		return ReceiptState{}, err
+	if canonical, ok := recognizedBoundaryError(err); ok {
+		return ReceiptState{}, canonical
 	}
 	return ReceiptState{}, ErrChainReceiptFailed
 }
@@ -614,12 +627,53 @@ func boundedBoundaryError(err, fallback error) error {
 	if bounded, ok := contextBoundaryError(err); ok {
 		return bounded
 	}
-	if err == ErrChainTransactionInvalid || err == ErrChainOperationActive || err == ErrChainOperationInvalid ||
-		err == ErrChainOperationNotFound || err == ErrChainOperationTransition || err == ErrChainOperationTerminal ||
-		err == ErrChainOperationReceiptConflict {
-		return err
+	if canonical, ok := recognizedBoundaryError(err); ok {
+		return canonical
 	}
 	return fallback
+}
+
+func recognizedBoundaryError(err error) (error, bool) {
+	switch {
+	case errors.Is(err, ErrChainTransactionInvalid):
+		return ErrChainTransactionInvalid, true
+	case errors.Is(err, ErrChainSignerFailed):
+		return ErrChainSignerFailed, true
+	case errors.Is(err, ErrChainLookupFailed):
+		return ErrChainLookupFailed, true
+	case errors.Is(err, ErrChainBroadcastUnconfirmed):
+		return ErrChainBroadcastUnconfirmed, true
+	case errors.Is(err, ErrChainBroadcastFailed):
+		return ErrChainBroadcastFailed, true
+	case errors.Is(err, ErrChainReceiptFailed):
+		return ErrChainReceiptFailed, true
+	case errors.Is(err, ErrChainEventFailed):
+		return ErrChainEventFailed, true
+	case errors.Is(err, ErrChainExecutorFailed):
+		return ErrChainExecutorFailed, true
+	case errors.Is(err, ErrChainTransactionPending):
+		return ErrChainTransactionPending, true
+	case errors.Is(err, ErrChainTransactionReverted):
+		return ErrChainTransactionReverted, true
+	case errors.Is(err, ErrChainReceiptMismatch):
+		return ErrChainReceiptMismatch, true
+	case errors.Is(err, ErrChainBatchEventMismatch):
+		return ErrChainBatchEventMismatch, true
+	case errors.Is(err, ErrChainOperationActive):
+		return ErrChainOperationActive, true
+	case errors.Is(err, ErrChainOperationInvalid):
+		return ErrChainOperationInvalid, true
+	case errors.Is(err, ErrChainOperationNotFound):
+		return ErrChainOperationNotFound, true
+	case errors.Is(err, ErrChainOperationTransition):
+		return ErrChainOperationTransition, true
+	case errors.Is(err, ErrChainOperationTerminal):
+		return ErrChainOperationTerminal, true
+	case errors.Is(err, ErrChainOperationReceiptConflict):
+		return ErrChainOperationReceiptConflict, true
+	default:
+		return nil, false
+	}
 }
 
 func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, expect *batchExpectation) (*chainpkg.BatchCreated, error) {
@@ -641,7 +695,7 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 			return nil, nil
 		}
 		if e.batchCreated == nil {
-			return nil, errors.New("chain executor: BatchCreated decoder is not configured")
+			return nil, ErrChainEventFailed
 		}
 		if err := e.verifyBatchLogBinding(receipt); err != nil {
 			return nil, err
@@ -673,9 +727,13 @@ func boundedDecoderError(err error) error {
 	if bounded, ok := contextBoundaryError(err); ok {
 		return bounded
 	}
-	switch err {
-	case chainpkg.ErrBatchCreatedMismatch, chainpkg.ErrBatchCreatedNotFound, chainpkg.ErrBatchCreatedDecode:
-		return err
+	switch {
+	case errors.Is(err, chainpkg.ErrBatchCreatedMismatch):
+		return chainpkg.ErrBatchCreatedMismatch
+	case errors.Is(err, chainpkg.ErrBatchCreatedNotFound):
+		return chainpkg.ErrBatchCreatedNotFound
+	case errors.Is(err, chainpkg.ErrBatchCreatedDecode):
+		return chainpkg.ErrBatchCreatedDecode
 	default:
 		return ErrChainEventFailed
 	}
