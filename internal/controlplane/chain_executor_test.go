@@ -1993,7 +1993,7 @@ func TestChainExecutorKeyBoundarySentinelAllowlist(t *testing.T) {
 func TestChainExecutorLookupBoundarySentinelAllowlist(t *testing.T) {
 	for _, tc := range executorBoundarySentinels() {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := lookupBoundaryError(wrapBoundarySentinel(tc.err)); got != ErrChainLookupFailed {
+			if got := lookupBoundaryError(context.Background(), wrapBoundarySentinel(tc.err)); got != ErrChainLookupFailed {
 				t.Fatalf("want exact ErrChainLookupFailed, got %v", got)
 			}
 		})
@@ -2015,7 +2015,7 @@ func TestChainExecutorStoreBoundarySentinelAllowlist(t *testing.T) {
 			if owned[tc.err] {
 				want = tc.err
 			}
-			if got := storeBoundaryError(wrapBoundarySentinel(tc.err), ErrChainExecutorFailed); got != want {
+			if got := storeBoundaryError(context.Background(), wrapBoundarySentinel(tc.err), ErrChainExecutorFailed); got != want {
 				t.Fatalf("want exact %v, got %v", want, got)
 			}
 		})

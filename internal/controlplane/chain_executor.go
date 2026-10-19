@@ -265,10 +265,13 @@ func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req 
 func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
 	op, err := e.acquire(ctx, registryID, exp.kind, exp.step)
 	if err != nil {
-		return ChainOperation{}, nil, storeBoundaryError(err, ErrChainExecutorFailed)
+		return ChainOperation{}, nil, storeBoundaryError(ctx, err, ErrChainExecutorFailed)
 	}
 	const maxConvergenceSteps = 8
 	for stride := 0; stride < maxConvergenceSteps; stride++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return op, nil, ctxErr
+		}
 		switch op.Status {
 		case ChainOperationStatusConfirmed:
 			if err := e.verifyPersistedTransaction(ctx, op, exp); err != nil {
@@ -308,14 +311,20 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 		}
 		marked, err := e.store.MarkChainOperationBroadcast(ctx, op.ID)
 		if err != nil {
+			if bounded, ok := contextBoundaryError(ctx, err); ok {
+				return op, nil, bounded
+			}
 			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
 			if reloadErr != nil {
-				return op, nil, storeBoundaryError(reloadErr, ErrChainExecutorFailed)
+				return op, nil, storeBoundaryError(ctx, reloadErr, ErrChainExecutorFailed)
 			}
 			op = next
 			continue
 		}
 		op = marked
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return op, nil, ctxErr
+		}
 		if op.Status != ChainOperationStatusBroadcast || op.TransactionHash == nil {
 			return op, nil, ErrChainOperationTransition
 		}
@@ -327,7 +336,7 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 			// attempt.
 			return op, nil, err
 		}
-		created, err := e.verifyReceipt(op, receipt, exp.batch)
+		created, err := e.verifyReceipt(ctx, op, receipt, exp.batch)
 		if err != nil {
 			return op, nil, err
 		}
@@ -344,12 +353,18 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 		}
 		completed, err := e.store.CompleteChainOperation(ctx, op.ID, receiptStatus, int64(receipt.BlockNumber), data, reason)
 		if err != nil {
+			if bounded, ok := contextBoundaryError(ctx, err); ok {
+				return op, nil, bounded
+			}
 			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
 			if reloadErr != nil {
-				return op, nil, storeBoundaryError(reloadErr, ErrChainExecutorFailed)
+				return op, nil, storeBoundaryError(ctx, reloadErr, ErrChainExecutorFailed)
 			}
 			op = next
 			continue
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return completed, nil, ctxErr
 		}
 		if receipt.Status == ReceiptReverted {
 			return completed, nil, ErrChainTransactionReverted
@@ -364,9 +379,15 @@ func (e *ChainExecutor) reloadChainOperation(ctx context.Context, id int64) (Cha
 }
 
 func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, step string) (ChainOperation, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ChainOperation{}, ctxErr
+	}
 	op, found, err := e.store.ActiveChainOperation(ctx, registryID)
 	if err != nil {
 		return ChainOperation{}, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ChainOperation{}, ctxErr
 	}
 	if found {
 		if op.Kind != kind || op.Step != step {
@@ -383,6 +404,9 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 	if err != nil {
 		return ChainOperation{}, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ChainOperation{}, ctxErr
+	}
 	if ok && latest.Kind == kind && latest.Step == step &&
 		(latest.Status == ChainOperationStatusConfirmed || latest.Status == ChainOperationStatusFailed) {
 		return latest, nil
@@ -390,7 +414,13 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 
 	op, err = e.store.ReserveChainOperation(ctx, registryID, kind, step)
 	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return op, ctxErr
+		}
 		return op, nil
+	}
+	if bounded, contextErr := contextBoundaryError(ctx, err); contextErr {
+		return ChainOperation{}, bounded
 	}
 	if !errors.Is(err, ErrChainOperationActive) {
 		return ChainOperation{}, err
@@ -401,6 +431,9 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 	if rerr != nil {
 		return ChainOperation{}, rerr
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ChainOperation{}, ctxErr
+	}
 	if found && op.Kind == kind && op.Step == step {
 		return op, nil
 	}
@@ -410,7 +443,10 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, error) {
 	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
 	if err != nil {
-		return op, lookupBoundaryError(err)
+		return op, lookupBoundaryError(ctx, err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return op, ctxErr
 	}
 	if !common.IsHexAddress(registry.FeedOwnerAddress) {
 		return op, ErrChainTransactionInvalid
@@ -452,8 +488,11 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 		return nil
 	})
 	if err != nil {
+		if bounded, ok := contextBoundaryError(ctx, err); ok {
+			return op, bounded
+		}
 		if signerErr != nil {
-			return op, signerBoundaryError(signerErr)
+			return op, signerBoundaryError(ctx, signerErr)
 		}
 		if storeErr != nil {
 			if errors.Is(storeErr, ErrChainOperationTransition) || errors.Is(storeErr, ErrChainOperationTerminal) {
@@ -461,13 +500,23 @@ func (e *ChainExecutor) sign(ctx context.Context, op ChainOperation, exp operati
 				// reserved row while this one was waiting on the writer lock.
 				// Continue from the durable state rather than attempting a second
 				// signature or surfacing a false transition.
-				if reloaded, rerr := e.store.GetChainOperation(ctx, op.ID); rerr == nil && reloaded.Status != ChainOperationStatusReserved {
+				reloaded, rerr := e.store.GetChainOperation(ctx, op.ID)
+				if rerr != nil {
+					return op, storeBoundaryError(ctx, rerr, ErrChainExecutorFailed)
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return op, ctxErr
+				}
+				if reloaded.Status != ChainOperationStatusReserved {
 					return reloaded, nil
 				}
 			}
-			return op, storeBoundaryError(storeErr, ErrChainExecutorFailed)
+			return op, storeBoundaryError(ctx, storeErr, ErrChainExecutorFailed)
 		}
-		return op, signerBoundaryError(err)
+		return op, signerBoundaryError(ctx, err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return signedOp, ctxErr
 	}
 	return signedOp, nil
 }
@@ -540,7 +589,10 @@ func (e *ChainExecutor) verifyPersistedTransaction(ctx context.Context, op Chain
 	}
 	registry, err := e.store.FindRegistryByID(ctx, op.RegistryID)
 	if err != nil {
-		return lookupBoundaryError(err)
+		return lookupBoundaryError(ctx, err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	if !common.IsHexAddress(registry.FeedOwnerAddress) {
 		return ErrChainTransactionInvalid
@@ -556,28 +608,34 @@ func (e *ChainExecutor) verifyPersistedTransaction(ctx context.Context, op Chain
 }
 
 func (e *ChainExecutor) broadcast(ctx context.Context, op ChainOperation) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if len(op.RawTransaction) == 0 || op.TransactionHash == nil || !common.IsHexHash(*op.TransactionHash) {
 		return ErrChainTransactionInvalid
 	}
 	err := e.network.Broadcast(ctx, op.RawTransaction)
 	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
+		return bounded
 	}
 	if !isIdempotentBroadcast(err) {
-		return broadcastBoundaryError(err)
+		return broadcastBoundaryError(ctx, err)
 	}
 
 	// An RPC phrase alone is not proof. Only advance when a bounded
 	// transaction-by-hash lookup returns the exact locally computed hash.
 	known, lookupErr := e.network.TransactionByHash(ctx, common.HexToHash(*op.TransactionHash))
 	if lookupErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return transactionLookupBoundaryError(lookupErr)
+		return transactionLookupBoundaryError(ctx, lookupErr)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	if !known {
 		return ErrChainBroadcastUnconfirmed
@@ -593,17 +651,25 @@ func isIdempotentBroadcast(err error) bool {
 }
 
 func (e *ChainExecutor) fetchReceipt(ctx context.Context, hash common.Hash) (ReceiptState, error) {
-	receipt, err := e.network.Receipt(ctx, hash)
-	if err == nil {
-		return receipt, nil
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ReceiptState{}, ctxErr
 	}
-	return ReceiptState{}, receiptLookupBoundaryError(err)
+	receipt, err := e.network.Receipt(ctx, hash)
+	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ReceiptState{}, ctxErr
+		}
+		return receipt, nil
+	}
+	return ReceiptState{}, receiptLookupBoundaryError(ctx, err)
 }
 
-func contextBoundaryError(err error) (error, bool) {
+func contextBoundaryError(ctx context.Context, err error) (error, bool) {
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr, true
+		}
+	}
 	if errors.Is(err, context.Canceled) {
 		return context.Canceled, true
 	}
@@ -613,8 +679,8 @@ func contextBoundaryError(err error) (error, bool) {
 	return nil, false
 }
 
-func signerBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func signerBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	if errors.Is(err, ErrChainTransactionInvalid) {
@@ -623,29 +689,29 @@ func signerBoundaryError(err error) error {
 	return ErrChainSignerFailed
 }
 
-func lookupBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func lookupBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	return ErrChainLookupFailed
 }
 
-func broadcastBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func broadcastBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	return ErrChainBroadcastFailed
 }
 
-func transactionLookupBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func transactionLookupBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	return ErrChainBroadcastUnconfirmed
 }
 
-func receiptLookupBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func receiptLookupBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	if errors.Is(err, chainpkg.ErrReceiptTimeout) {
@@ -654,8 +720,8 @@ func receiptLookupBoundaryError(err error) error {
 	return ErrChainReceiptFailed
 }
 
-func storeBoundaryError(err, fallback error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func storeBoundaryError(ctx context.Context, err, fallback error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	switch {
@@ -676,7 +742,10 @@ func storeBoundaryError(err, fallback error) error {
 	}
 }
 
-func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, expect *batchExpectation) (*chainpkg.BatchCreated, error) {
+func (e *ChainExecutor) verifyReceipt(ctx context.Context, op ChainOperation, receipt ReceiptState, expect *batchExpectation) (*chainpkg.BatchCreated, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if op.TransactionHash == nil {
 		return nil, ErrChainOperationInvalid
 	}
@@ -708,7 +777,10 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 		}
 		created, err := e.batchCreated.DecodeBatchCreated(receipt.Logs, expected)
 		if err != nil {
-			return nil, decoderBoundaryError(err)
+			return nil, decoderBoundaryError(ctx, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 		if created.BatchID == ([32]byte{}) ||
 			created.Owner != expected.Owner ||
@@ -723,8 +795,8 @@ func (e *ChainExecutor) verifyReceipt(op ChainOperation, receipt ReceiptState, e
 	}
 }
 
-func decoderBoundaryError(err error) error {
-	if bounded, ok := contextBoundaryError(err); ok {
+func decoderBoundaryError(ctx context.Context, err error) error {
+	if bounded, ok := contextBoundaryError(ctx, err); ok {
 		return bounded
 	}
 	switch {
