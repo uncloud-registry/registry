@@ -1679,78 +1679,23 @@ func TestInviteLegacyUnattributedRowsImmutable(t *testing.T) {
 // the pre-fix v4 records schema_migrations.version = 4 and skips the corrected
 // code forever — that is the delivery flaw this round fixes.
 //
-// The fixture is reproduced by hand and deliberately NEVER calls the current
-// migration 4: a call to the current (corrected) migration would silently
-// absorb the fix and prove nothing. Ordering mirrors the real migration —
-// tables, then the legacy backfill rows, then triggers, then the recorded
-// version — because the born-pending trigger rejects non-pending inserts and
-// must not be live during the backfill.
+// A hand-written lookalike can no longer stand in for this state: migration 22
+// requires the complete project-produced CREATE TABLE text for every touched
+// table, so the fixture is built through the GENUINE migrations 1-4 (v1-v3
+// schema, seeded legacy rows, then migration 4's digest rebuild + backfill).
+// To reproduce the pre-fix v4 exactly, the immutability trigger migration 4 now
+// installs is DROPPED and the migration history is collapsed to version 4: the
+// tables are byte-identical to 8178a82's output and the trigger is genuinely
+// absent, so the historical vulnerability is real rather than simulated.
 func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
 
-	// v1-constrained parents exactly as migrations 1-3 produced them. The
-	// registries table carries migration 2's feed-key envelope columns so the
-	// fixture is a genuine pre-fix v4 state (a malformed lookalike would be
-	// rejected by migration 22's shape prerequisite, which is the point).
-	for _, stmt := range []string{
-		`create table users (
-			id integer primary key autoincrement,
-			email text not null unique,
-			password_hash text not null,
-			created_at text not null
-		)`,
-		`create table registries (
-			id integer primary key autoincrement,
-			slug text not null unique,
-			host text not null unique,
-			ens_name text not null,
-			owner_user_id integer not null references users(id),
-			feed_owner_address text not null,
-			encrypted_feed_private_key text not null,
-			default_stamp_batch_id text not null,
-			anonymous_pull integer not null,
-			created_at text not null,
-			feed_key_ciphertext blob,
-			feed_key_nonce blob,
-			feed_key_version integer
-		)`,
-		`create table registry_memberships (
-			id integer primary key autoincrement,
-			registry_id integer not null references registries(id) on delete cascade,
-			user_id integer not null references users(id) on delete cascade,
-			role text not null,
-			can_pull integer not null,
-			can_push integer not null,
-			created_at text not null,
-			unique(registry_id, user_id)
-		)`,
-		// The digest-schema registry_invites exactly as the pre-fix migration
-		// 4 rebuilt it (identical at 8178a82 and ef48240).
-		`create table registry_invites (
-			id integer primary key autoincrement,
-			registry_id integer not null references registries(id) on delete cascade,
-			email text not null,
-			role text not null,
-			can_pull integer not null,
-			can_push integer not null,
-			token_digest blob not null unique check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
-			status text not null check (status in ('pending','accepted','revoked')),
-			accepted_by_user_id integer references users(id),
-			legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
-			expires_at text not null,
-			accepted_at text,
-			revoked_at text,
-			created_at text not null,
-			check (can_pull = 1 or can_push = 1),
-			check ((status = 'revoked') = (revoked_at is not null)),
-			check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
-			check (accepted_at is null or status = 'accepted')
-		)`,
-	} {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("build pre-fix v4 schema: %v", err)
-		}
+	// Genuine v1-v3 schema (users/registries/registry_memberships plus the
+	// pre-digest registry_invites with its token_hash column and the feed-key
+	// envelope triggers).
+	if err := applyMigrationsThrough(ctx, db, 3); err != nil {
+		t.Fatalf("apply migrations through 3: %v", err)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -1768,61 +1713,46 @@ func seedPrefixV4DigestDB(t *testing.T, db *sql.DB) {
 		(slug, host, ens_name, owner_user_id, feed_owner_address, encrypted_feed_private_key, default_stamp_batch_id, anonymous_pull, created_at)
 		values ('alice', 'alice.example.test', 'alice.eth', 1, '0xfeed', '', 'batch-1', 1, ?)`, now)
 	seed(`insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (1, 1, 'owner', 1, 1, ?)`, now)
-	// Two valid legacy_unattributed accepted rows (migration-4 backfill shape:
-	// status accepted, accepted_by NULL, legacy flag 1, no accepted_at). Row 1
-	// is the pre-fix vulnerability victim; row 2 stays pristine for the
-	// post-repair immutability battery.
+	// Two valid legacy accepted rows in the pre-digest v3 shape: token_hash is
+	// the historical hex(raw token TEXT) encoding migration 4 converts to the
+	// SHA-256 token_digest, and accepted rows are backfilled as
+	// legacy_unattributed=1 with accepted_by_user_id NULL. Row 1 is the
+	// pre-fix vulnerability victim; row 2 stays pristine for the post-repair
+	// immutability battery.
 	seed(`insert into registry_invites
-		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
-		values (1, 'bob@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
-		DigestInviteToken(tokenTextA), expires, now)
+		(registry_id, email, role, can_pull, can_push, token_hash, status, expires_at, created_at)
+		values (1, 'bob@example.com', 'member', 1, 1, ?, 'accepted', ?, ?)`,
+		hex.EncodeToString([]byte(tokenTextA)), expires, now)
 	seed(`insert into registry_invites
-		(registry_id, email, role, can_pull, can_push, token_digest, status, accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at)
-		values (1, 'carol@example.com', 'member', 1, 1, ?, 'accepted', NULL, 1, ?, NULL, NULL, ?)`,
-		DigestInviteToken(tokenTextB), expires, now)
+		(registry_id, email, role, can_pull, can_push, token_hash, status, expires_at, created_at)
+		values (1, 'carol@example.com', 'member', 1, 1, ?, 'accepted', ?, ?)`,
+		hex.EncodeToString([]byte(tokenTextB)), expires, now)
 
-	// The pre-fix (8178a82) trigger set — NO immutability trigger. The fixture
-	// also self-verifies that the shipped state it reproduces really is the
-	// vulnerable one: if a future edit sneaks the immutability trigger in
-	// here, the regression silently stops regressing.
-	for _, stmt := range []string{
-		`create trigger registries_feed_key_complete_insert before insert on registries
-			for each row when ` + feedKeyEnvelopeInvariantCond + `
-			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
-		`create trigger registries_feed_key_complete_update before update on registries
-			for each row when ` + feedKeyEnvelopeInvariantCond + `
-			begin select raise(abort, 'feed key envelope must be all null or complete (12-byte nonce, at least 16-byte ciphertext, positive version)'); end`,
-		`create trigger registry_invites_born_pending before insert on registry_invites
-			for each row when NEW.status != 'pending' or NEW.legacy_unattributed != 0
-			begin select raise(abort, 'invites must be created pending and attributed'); end`,
-		`create trigger registry_invites_terminal_status before update of status on registry_invites
-			for each row when OLD.status != 'pending' and NEW.status != OLD.status
-			begin select raise(abort, 'invite status is terminal and cannot be changed'); end`,
-		`create trigger registry_invites_no_unattributed_acceptance before update of status on registry_invites
-			for each row when NEW.status = 'accepted' and NEW.accepted_by_user_id is null
-			begin select raise(abort, 'acceptance requires an attributed accepter'); end`,
-		`create trigger registry_invites_legacy_flag_locked before update of legacy_unattributed on registry_invites
-			for each row when NEW.legacy_unattributed != OLD.legacy_unattributed and NEW.legacy_unattributed = 1
-			begin select raise(abort, 'legacy_unattributed is migration-only state and cannot be set'); end`,
-		`create index idx_registry_invites_registry_status on registry_invites(registry_id, status)`,
-	} {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("install pre-fix v4 triggers: %v", err)
-		}
+	// Genuine migration 4: rebuilds registry_invites into the digest schema,
+	// backfills the legacy rows, and (in the corrected code) installs the
+	// immutability trigger. The pre-fix migration produced identical tables
+	// without that trigger, so drop it to reach the exact pre-fix v4 state.
+	if err := applyMigrationsThrough(ctx, db, 4); err != nil {
+		t.Fatalf("apply migration 4: %v", err)
 	}
+	if _, err := db.ExecContext(ctx, `drop trigger registry_invites_legacy_attribution_immutable`); err != nil {
+		t.Fatalf("drop immutability trigger to reproduce pre-fix v4: %v", err)
+	}
+	// Collapse the recorded history to version 4, matching the fixture's
+	// original single-row contract (the fixture's v4 + forward 5..22).
+	if _, err := db.ExecContext(ctx, `delete from schema_migrations where version < 4`); err != nil {
+		t.Fatalf("collapse migration history to v4: %v", err)
+	}
+
+	// Self-verify that the reproduced state really is the vulnerable one: if a
+	// future edit leaves the immutability trigger in place, the regression
+	// silently stops regressing.
 	var n int
 	if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'trigger' and name = 'registry_invites_legacy_attribution_immutable'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
 		t.Fatal("fixture defect: the pre-fix v4 fixture must NOT carry the immutability trigger")
-	}
-	// Record the applied version exactly like the pre-fix migration did.
-	if _, err := db.ExecContext(ctx, `create table schema_migrations (version integer primary key, applied_at text not null)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `insert into schema_migrations (version, applied_at) values (4, ?)`, now); err != nil {
-		t.Fatal(err)
 	}
 }
 

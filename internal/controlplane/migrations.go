@@ -2490,6 +2490,26 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 // removed is rejected before any DDL or data mutation, so a malformed v21
 // database fails atomically with version 21 still recorded.
 func validateV21LifecyclePrerequisites(ctx context.Context, tx *sql.Tx) error {
+	// AUTHORITATIVE: the complete normalized stored CREATE TABLE text of each
+	// touched table must equal the exact project-produced v21 definition. This
+	// is the only check that rejects lookalikes whose pragma-visible shape and
+	// selected CHECK fragments match but whose stored SQL does not (for example
+	// a removed AUTOINCREMENT, or an immediate foreign key rewritten to
+	// DEFERRABLE INITIALLY DEFERRED, neither of which pragma_foreign_key_list
+	// or pragma_table_info exposes).
+	for _, tc := range []struct{ name, want string }{
+		{"registries", v21RegistriesTableSQL},
+		{"registry_memberships", v21MembershipsTableSQL},
+		{"registry_invites", v21InvitesTableSQL},
+	} {
+		if err := validateV21ObjectSQL(ctx, tx, "table", tc.name, tc.want, "table"); err != nil {
+			return err
+		}
+	}
+
+	// The structural checks below are redundant with the exact fingerprints
+	// above and exist only to produce a precise diagnostic (naming the exact
+	// column/constraint that diverged) when the fingerprint comparison fails.
 	for _, table := range []string{"registries", "registry_memberships", "registry_invites"} {
 		if err := validateV21TableColumns(ctx, tx, table, v21PrerequisiteColumns[table]); err != nil {
 			return err
@@ -2554,6 +2574,59 @@ const v21FeedKeyCompleteUpdateTriggerSQL = `CREATE TRIGGER registries_feed_key_c
 const v21InviteLegacyAttributionImmutableTriggerSQL = `CREATE TRIGGER registry_invites_legacy_attribution_immutable before update on registry_invites
 	for each row when OLD.legacy_unattributed = 1
 	begin select raise(abort, 'legacy_unattributed invites are immutable historical records'); end`
+
+// v21RegistriesTableSQL is the exact registries table SQL produced by migrations
+// 1, 2, and 6 (base columns + feed-key envelope + provisioning_state), as
+// preserved in the generated v21 schema dump. It is the authoritative table
+// identity migration 22 requires.
+const v21RegistriesTableSQL = `CREATE TABLE "registries" (
+			id integer primary key autoincrement,
+			slug text not null unique,
+			host text not null unique,
+			ens_name text not null,
+			owner_user_id integer not null references "users"(id),
+			feed_owner_address text not null,
+			encrypted_feed_private_key text not null,
+			default_stamp_batch_id text not null,
+			anonymous_pull integer not null,
+			created_at text not null
+		, feed_key_ciphertext blob, feed_key_nonce blob, feed_key_version integer, provisioning_state text not null default 'ready')`
+
+// v21MembershipsTableSQL is the exact registry_memberships table SQL produced by
+// migration 1, as preserved in the generated v21 schema dump.
+const v21MembershipsTableSQL = `CREATE TABLE "registry_memberships" (
+			id integer primary key autoincrement,
+			registry_id integer not null references "registries"(id) on delete cascade,
+			user_id integer not null references "users"(id) on delete cascade,
+			role text not null,
+			can_pull integer not null,
+			can_push integer not null,
+			created_at text not null,
+			unique(registry_id, user_id)
+		)`
+
+// v21InvitesTableSQL is the exact registry_invites table SQL produced by
+// migrations 1 (rebuilt by 4), as preserved in the generated v21 schema dump.
+const v21InvitesTableSQL = `CREATE TABLE "registry_invites" (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade,
+	email text not null,
+	role text not null,
+	can_pull integer not null,
+	can_push integer not null,
+	token_digest blob not null unique check (typeof(token_digest) = 'blob' and length(token_digest) = 32),
+	status text not null check (status in ('pending','accepted','revoked')),
+	accepted_by_user_id integer references users(id),
+	legacy_unattributed integer not null default 0 check (legacy_unattributed in (0,1)),
+	expires_at text not null,
+	accepted_at text,
+	revoked_at text,
+	created_at text not null,
+	check (can_pull = 1 or can_push = 1),
+	check ((status = 'revoked') = (revoked_at is not null)),
+	check (status <> 'accepted' or accepted_by_user_id is not null or legacy_unattributed = 1),
+	check (accepted_at is null or status = 'accepted')
+)`
 
 // v21PrerequisiteColumn is the required physical shape of one v21 prerequisite
 // column, as reported by SQLite's table_info introspection: declared type,

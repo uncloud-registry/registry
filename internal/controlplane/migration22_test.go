@@ -193,6 +193,28 @@ func TestMigration22RejectsMalformedV21Lookalikes(t *testing.T) {
 			},
 		},
 		{
+			// Dropping AUTOINCREMENT leaves the pragma column shape (integer,
+			// pk=1, not-null) identical, so only the complete table SQL
+			// fingerprint can reject it.
+			name: "removed registries autoincrement",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registries",
+					`id integer primary key autoincrement`,
+					`id integer primary key`)
+			},
+		},
+		{
+			// A DEFERRABLE INITIALLY DEFERRED foreign key keeps the same
+			// pragma_foreign_key_list row (deferral is not exposed there), so
+			// only the complete table SQL fingerprint can reject it.
+			name: "deferred membership registry foreign key",
+			corrupt: func(t *testing.T, db *sql.DB) {
+				rewriteSchemaSQLForTest(t, db, "table", "registry_memberships",
+					`references "registries"(id) on delete cascade`,
+					`references "registries"(id) on delete cascade deferrable initially deferred`)
+			},
+		},
+		{
 			name: "missing membership unique constraint",
 			corrupt: func(t *testing.T, db *sql.DB) {
 				rebuildTableForTest(t, db, "registry_memberships", `CREATE TABLE "registry_memberships" (
