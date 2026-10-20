@@ -253,7 +253,11 @@ func TestStampManyPaging(t *testing.T) {
 	var reqs int64
 	ts := httptest.NewServer(countMiddleware(&reqs, h.srv))
 	defer ts.Close()
-	c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2048})
+	// This test exercises paging, not the production 30-second retry policy.
+	// Signing 5,000 real stamps under the race detector can exceed that timeout
+	// when the full repository suite contends for CPU, causing valid retries and
+	// making the exact request-count assertion environment-dependent.
+	c := h.newClient(t, ts.URL, batchID, Config{PageSize: 2048, Timeout: 10 * time.Minute})
 
 	const n = 5000
 	items := make([]Item, n)
