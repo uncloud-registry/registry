@@ -10,6 +10,8 @@ import (
 	"math"
 	"reflect"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/spec"
 )
 
 // ObjectStore is the writable/readable content-address store a publication
@@ -39,11 +41,11 @@ type FeedResolver interface {
 
 // Registry lifecycle vocabulary (migration 22). The legacy bootstrap path
 // creates a registry in 'publishing' because it still enqueues bootstrap
-// publication jobs; it reaches 'ready' only after BOTH jobs complete verified
-// read-back, and 'failed' only under the explicit bounded-attempts rule.
-// Partial success (one job done, the other still retrying) remains
-// 'publishing'. The name ProvisioningStateProvisioning is retained for source
-// compatibility; its value is the canonical 'publishing' lifecycle state.
+// publication jobs; it reaches 'ready' only after ALL THREE canonical jobs
+// complete verified read-back, and 'failed' only under the explicit
+// bounded-attempts rule. Partial success remains 'publishing'. The name
+// ProvisioningStateProvisioning is retained for source compatibility; its
+// value is the canonical 'publishing' lifecycle state.
 const (
 	ProvisioningStateProvisioning = "publishing"
 	ProvisioningStateReady        = "ready"
@@ -55,12 +57,13 @@ const (
 // carries no payload, secret, or external response body.
 const publicationFailureReason = "bootstrap publication failed"
 
-// Publication kinds: the two deterministic logical bootstrap jobs created
+// Publication kinds: the three deterministic logical bootstrap jobs created
 // transactionally with every registry. There is exactly one row per
 // (registry, kind), enforced by the schema's unique(registry_id, kind).
 const (
-	PublicationKindAuth  = "auth"
-	PublicationKindStamp = "stamp"
+	PublicationKindAuth      = "auth"
+	PublicationKindStamp     = "stamp"
+	PublicationKindRepoIndex = "repo-index"
 )
 
 // Publication states: pending (eligible for a worker), claimed (held by one
@@ -241,8 +244,8 @@ func randomWorkerToken() (string, error) {
 }
 
 // CreateProvisionedRegistry atomically creates a registry, its owner
-// membership, and its two durable bootstrap jobs (auth, stamp) in ONE write
-// transaction. The feed-owner signing key is encrypted inside the transaction
+// membership, and its three durable bootstrap jobs (auth, stamp, repo-index) in
+// ONE write transaction. The feed-owner signing key is encrypted inside the transaction
 // with the row's own ID and owner as AES-GCM AAD (the same custody contract as
 // CreateRegistry; the plaintext is owned by the caller and wiped after the
 // call). Any failure — including a second job insert failing — rolls the whole
@@ -259,10 +262,16 @@ func (s *Store) CreateProvisionedRegistry(ctx context.Context, registry Registry
 	if len(authPayload) == 0 || len(stampPayload) == 0 {
 		return Registry{}, errors.New("create registry: both bootstrap policy payloads are required")
 	}
+	repoIndexPayload, err := spec.RepoIndexDocument{
+		Version: 1, Registry: registry.Host, Repos: map[string]spec.RepoIndexEntry{},
+	}.Encode()
+	if err != nil {
+		return Registry{}, err
+	}
 	registry.ProvisioningState = ProvisioningStateProvisioning
 
 	var created Registry
-	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+	err = s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		now := time.Now().UTC()
 		// registries/memberships created_at stay canonical RFC3339 TEXT (read
 		// back via time.Parse); only the jobs table's journal timestamps are
@@ -299,6 +308,7 @@ func (s *Store) CreateProvisionedRegistry(ctx context.Context, registry Registry
 		}{
 			{PublicationKindAuth, authPayload},
 			{PublicationKindStamp, stampPayload},
+			{PublicationKindRepoIndex, repoIndexPayload},
 		} {
 			if _, err := c.ExecContext(ctx, `insert into registry_publication_jobs
 				(registry_id, kind, state, payload_json, attempts, next_attempt_at, created_at)
@@ -565,15 +575,21 @@ func (s *Store) updateProvisioningState(ctx context.Context, registryID int64, s
 	return err
 }
 
-// RegistryProvisioningJobsComplete reports whether both bootstrap jobs for a
-// registry are in the terminal succeeded state — the only condition under which
-// the reconciler marks the registry 'ready'.
+// RegistryProvisioningJobsComplete reports whether all three canonical
+// bootstrap jobs for a registry are in the terminal succeeded state — the only
+// condition under which the reconciler marks the registry 'ready'. A missing,
+// pending, claimed, or failed canonical job is incomplete even if a count of
+// succeeded rows happens to equal three.
 func (s *Store) RegistryProvisioningJobsComplete(ctx context.Context, registryID int64) (bool, error) {
-	var n int
-	if err := s.DB.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and state = 'succeeded'`, registryID).Scan(&n); err != nil {
+	var total, succeeded int
+	if err := s.DB.QueryRowContext(ctx, `select count(*),
+			coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
+		from registry_publication_jobs
+		where registry_id = ? and kind in (?, ?, ?)`,
+		registryID, PublicationKindAuth, PublicationKindStamp, PublicationKindRepoIndex).Scan(&total, &succeeded); err != nil {
 		return false, err
 	}
-	return n == 2, nil
+	return total == 3 && succeeded == 3, nil
 }
 
 // GetPublicationJob returns one job row by id (test/diagnostic helper; not used

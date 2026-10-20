@@ -1683,6 +1683,24 @@ const hardenedV8PublicationJobsTableSQL = `CREATE TABLE %s (
 	check (feed_ref = '' or object_ref <> '')
 )`
 
+// hardenedV22PublicationJobsTableSQL is the frozen migration-22 evolution of
+// the v8 publication outbox. It accepts exactly the three canonical bootstrap
+// kinds and validates the canonical repo-index document shape while preserving
+// every v8 column, constraint, and coherence rule.
+func hardenedV22PublicationJobsTableSQL(name string) string {
+	sql := fmt.Sprintf(hardenedV8PublicationJobsTableSQL, name)
+	sql = strings.Replace(sql, "kind in ('auth','stamp')", "kind in ('auth','stamp','repo-index')", 1)
+	repoArm := `(kind = 'repo-index'
+					and json_type(payload_json, '$.version') IS 'integer'
+					and json_extract(payload_json, '$.version') = 1
+					and json_type(payload_json, '$.registry') IS 'text'
+					and length(json_extract(payload_json, '$.registry')) between 1 and 255
+					and json_type(payload_json, '$.repos') IS 'object')
+				or
+				(kind = 'stamp'`
+	return strings.Replace(sql, "(kind = 'stamp'", repoArm, 1)
+}
+
 // installProvisioningOutboxJobInvariantsV8 is migration 8's body. It
 // atomically rebuilds registry_publication_jobs around the hardened v8 schema,
 // validating and converting every existing v7 row in Go: each RFC3339/RFC3339Nano
@@ -2467,7 +2485,30 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
-	// 8. Chain operations ledger.
+	// 8. Rebuild the publication outbox around the frozen v22 schema. The v21
+	// table fingerprint was validated above, so every existing row is a valid
+	// auth/stamp job and is copied by explicit column name with its ID,
+	// timestamps, leases, refs, and results unchanged.
+	const jobsClone = "registry_publication_jobs_new"
+	if _, err := tx.ExecContext(ctx, hardenedV22PublicationJobsTableSQL(jobsClone)); err != nil {
+		return fmt.Errorf("migration 22: create v22 jobs clone: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `insert into registry_publication_jobs_new
+		(id, registry_id, kind, state, payload_json, object_ref, feed_ref,
+		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at)
+		select id, registry_id, kind, state, payload_json, object_ref, feed_ref,
+		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at
+		from registry_publication_jobs order by id asc`); err != nil {
+		return fmt.Errorf("migration 22: copy v21 jobs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `drop table registry_publication_jobs`); err != nil {
+		return fmt.Errorf("migration 22: drop v21 jobs table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `alter table registry_publication_jobs_new rename to registry_publication_jobs`); err != nil {
+		return fmt.Errorf("migration 22: rename v22 jobs table: %w", err)
+	}
+
+	// 9. Chain operations ledger.
 	if _, err := tx.ExecContext(ctx, chainOperationsTableSQL); err != nil {
 		return fmt.Errorf("migration 22: create chain_operations: %w", err)
 	}
@@ -2505,6 +2546,10 @@ func validateV21LifecyclePrerequisites(ctx context.Context, tx *sql.Tx) error {
 		if err := validateV21ObjectSQL(ctx, tx, "table", tc.name, tc.want, "table"); err != nil {
 			return err
 		}
+	}
+	if err := validateV21ObjectSQLAllowingLineComments(ctx, tx, "table", "registry_publication_jobs",
+		fmt.Sprintf(hardenedV8PublicationJobsTableSQL, "registry_publication_jobs"), "table"); err != nil {
+		return err
 	}
 
 	// The structural checks below are redundant with the exact fingerprints
@@ -2809,6 +2854,116 @@ func validateV21UniqueIndexes(ctx context.Context, tx *sql.Tx, table string, wan
 // v21InviteStatusIndexSQL is the explicit invite status index created by
 // migration 4.
 const v21InviteStatusIndexSQL = `CREATE INDEX idx_registry_invites_registry_status on registry_invites(registry_id, status)`
+
+// normalizeSQLAllowingLineComments canonicalizes the v8 publication-jobs DDL,
+// whose shared source constant intentionally carries inline semantic comments.
+// Comments are removed with a quote-aware scan first; normalizeSQL then applies
+// the same fail-closed literal/identifier/whitespace rules as every other
+// fingerprint.
+func normalizeSQLAllowingLineComments(s string) (string, error) {
+	stripped, err := stripSQLLineComments(s)
+	if err != nil {
+		return "", err
+	}
+	return normalizeSQL(stripped)
+}
+
+func stripSQLLineComments(s string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\'':
+			start := i
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", errSQLFingerprintLexical
+			}
+			b.WriteString(s[start:i])
+		case '"', '`':
+			quote := s[i]
+			start := i
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == quote {
+					if i+1 < len(s) && s[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", errSQLFingerprintLexical
+			}
+			b.WriteString(s[start:i])
+		case '[':
+			start := i
+			i++
+			for i < len(s) && s[i] != ']' {
+				i++
+			}
+			if i >= len(s) {
+				return "", errSQLFingerprintLexical
+			}
+			i++
+			b.WriteString(s[start:i])
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+			} else {
+				b.WriteByte(s[i])
+				i++
+			}
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String(), nil
+}
+
+func validateV21ObjectSQLAllowingLineComments(ctx context.Context, tx *sql.Tx, typ, name, want, label string) error {
+	stored, ok, err := storedObjectSQL(ctx, tx, typ, name)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: read %s %s: %w", label, name, err)
+	}
+	if !ok {
+		return fmt.Errorf("migration 22 prerequisite: %s %s is missing", label, name)
+	}
+	gotNorm, err := normalizeSQLAllowingLineComments(stored)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: %s %s is malformed", label, name)
+	}
+	wantNorm, err := normalizeSQLAllowingLineComments(want)
+	if err != nil {
+		return fmt.Errorf("migration 22 prerequisite: canonical %s %s is malformed", label, name)
+	}
+	if gotNorm != wantNorm {
+		return fmt.Errorf("migration 22 prerequisite: %s %s does not match the project-produced v21 shape", label, name)
+	}
+	return nil
+}
 
 // validateV21ObjectSQL compares the normalized stored SQL of one named schema
 // object against the exact expected project-produced text.

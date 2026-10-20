@@ -118,7 +118,7 @@ func TestBootstrapPublishesRoleBasedAuthPolicy(t *testing.T) {
 	}
 
 	// Publication is transactional outbox, so nothing is published until the
-	// reconciler runs. Drive RunOnce to publish both bootstrap jobs.
+	// reconciler runs. Drive RunOnce to publish all bootstrap jobs.
 	reconciler, err := service.NewReconciler()
 	if err != nil {
 		t.Fatalf("expected a reconciler from a publisher-backed service: %v", err)
@@ -152,13 +152,13 @@ func TestBootstrapPublishesRoleBasedAuthPolicy(t *testing.T) {
 		t.Fatalf("expected anonymous + read/write pull policy, got %+v", doc.DefaultRepo.Pull)
 	}
 
-	// Both jobs complete verified read-back → the registry is 'ready'.
+	// All jobs complete verified read-back → the registry is 'ready'.
 	registry, err := store.FindRegistryByID(context.Background(), created.Registry.ID)
 	if err != nil {
 		t.Fatalf("find registry: %v", err)
 	}
 	if registry.ProvisioningState != ProvisioningStateReady {
-		t.Fatalf("expected registry ready after both jobs complete, got %q", registry.ProvisioningState)
+		t.Fatalf("expected registry ready after all jobs complete, got %q", registry.ProvisioningState)
 	}
 }
 

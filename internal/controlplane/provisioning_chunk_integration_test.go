@@ -141,8 +141,8 @@ func TestProvisioningChunkFeedMappingCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list jobs: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected two jobs, got %d", len(jobs))
+	if len(jobs) != 3 {
+		t.Fatalf("expected three jobs, got %d", len(jobs))
 	}
 	for _, j := range jobs {
 		if j.State != PublicationStateSucceeded {

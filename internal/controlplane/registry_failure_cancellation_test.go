@@ -501,11 +501,11 @@ func TestReconcilerSkipsNonProvisioningRegistryWithoutNetworkWrites(t *testing.T
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected 2 claimed jobs, got %d", len(jobs))
+	if len(jobs) != 3 {
+		t.Fatalf("expected 3 claimed jobs, got %d", len(jobs))
 	}
 
-	// The registry fails out-of-band while both jobs are still claimed (this is
+	// The registry fails out-of-band while all jobs are still claimed (this is
 	// the defensive path: the atomic sibling-cancellation did not run).
 	if err := h.store.MarkRegistryFailed(ctx, reg.ID); err != nil {
 		t.Fatalf("mark registry failed: %v", err)

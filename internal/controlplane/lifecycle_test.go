@@ -139,7 +139,7 @@ func newLifecycleHarness(t *testing.T) *lifecycleHarness {
 	if err != nil {
 		t.Fatalf("chain executor: %v", err)
 	}
-	funding := &lifecycleFunding{bzz: big.NewInt(1000), native: big.NewInt(1000)}
+	funding := &lifecycleFunding{bzz: big.NewInt(1000), native: big.NewInt(1_000_000)}
 	quotes := &lifecycleQuotes{quote: quote.Quote{
 		Depth: 20, UsableBytes: 1 << 20,
 		InitialBalancePerChunk: big.NewInt(10), TotalBZZ: big.NewInt(100),
@@ -328,8 +328,8 @@ func TestLifecyclePurchasesExactlyOnceAndLeavesPublicationToReconciler(t *testin
 	if err := h.store.DB.QueryRow(`select count(*) from registry_publication_jobs where registry_id = ?`, reg.ID).Scan(&jobs); err != nil {
 		t.Fatalf("count jobs: %v", err)
 	}
-	if batchRows != 1 || jobs != 2 {
-		t.Fatalf("batch rows=%d jobs=%d, want 1/2", batchRows, jobs)
+	if batchRows != 1 || jobs != 3 {
+		t.Fatalf("batch rows=%d jobs=%d, want 1/3", batchRows, jobs)
 	}
 	// A duplicate worker pass over publishing must not buy again or mark ready.
 	if err := h.worker.RunOnce(context.Background()); err != nil {
@@ -341,7 +341,7 @@ func TestLifecyclePurchasesExactlyOnceAndLeavesPublicationToReconciler(t *testin
 	if got := h.registry(t, reg.ID); got.ProvisioningState != LifecycleStatePublishing {
 		t.Fatalf("duplicate run changed state to %q", got.ProvisioningState)
 	}
-	// Only the reconciler may cross to ready after verifying both jobs.
+	// Only the reconciler may cross to ready after verifying all three jobs.
 	rec, err := h.service.NewReconciler()
 	if err != nil {
 		t.Fatalf("reconciler: %v", err)

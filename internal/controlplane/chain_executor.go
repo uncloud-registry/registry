@@ -194,7 +194,17 @@ type operationExpectation struct {
 }
 
 // ExecuteApprove durably executes an approve step for kind buy or topup.
+type ChainFence func(context.Context) error
+
 func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, kind string, req ApproveRequest) (ChainOperation, error) {
+	return e.executeApprove(ctx, registryID, kind, req, nil)
+}
+
+func (e *ChainExecutor) ExecuteApproveFenced(ctx context.Context, registryID int64, kind string, req ApproveRequest, fence ChainFence) (ChainOperation, error) {
+	return e.executeApprove(ctx, registryID, kind, req, fence)
+}
+
+func (e *ChainExecutor) executeApprove(ctx context.Context, registryID int64, kind string, req ApproveRequest, fence ChainFence) (ChainOperation, error) {
 	if kind != ChainOperationKindBuy && kind != ChainOperationKindTopUp {
 		return ChainOperation{}, ErrChainOperationInvalid
 	}
@@ -208,7 +218,7 @@ func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, ki
 		to:       e.bzzToken,
 		calldata: data,
 	}
-	op, _, err := e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	op, _, err := e.execute(ctx, registryID, exp, fence, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.Approve(req)
@@ -219,6 +229,14 @@ func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, ki
 // ExecuteCreateBatch durably executes the createBatch step. A successful
 // receipt is returned only after the exact BatchCreated event is verified.
 func (e *ChainExecutor) ExecuteCreateBatch(ctx context.Context, registryID int64, req CreateBatchRequest) (ChainOperation, *chainpkg.BatchCreated, error) {
+	return e.executeCreateBatch(ctx, registryID, req, nil)
+}
+
+func (e *ChainExecutor) ExecuteCreateBatchFenced(ctx context.Context, registryID int64, req CreateBatchRequest, fence ChainFence) (ChainOperation, *chainpkg.BatchCreated, error) {
+	return e.executeCreateBatch(ctx, registryID, req, fence)
+}
+
+func (e *ChainExecutor) executeCreateBatch(ctx context.Context, registryID int64, req CreateBatchRequest, fence ChainFence) (ChainOperation, *chainpkg.BatchCreated, error) {
 	data, err := chainpkg.EncodeCreateBatch(req.Owner, req.InitialBalance, req.Depth, req.BucketDepth, req.BatchNonce, req.Immutable)
 	if err != nil {
 		return ChainOperation{}, nil, ErrChainOperationInvalid
@@ -235,7 +253,7 @@ func (e *ChainExecutor) ExecuteCreateBatch(ctx context.Context, registryID int64
 			immutable:   req.Immutable,
 		},
 	}
-	return e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	return e.execute(ctx, registryID, exp, fence, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.CreateBatch(req)
@@ -254,7 +272,7 @@ func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req 
 		to:       e.postageContract,
 		calldata: data,
 	}
-	op, _, err := e.execute(ctx, registryID, exp, func(nonce uint64, key []byte) (SignedTransaction, error) {
+	op, _, err := e.execute(ctx, registryID, exp, nil, func(nonce uint64, key []byte) (SignedTransaction, error) {
 		req.Nonce = nonce
 		req.PrivateKey = key
 		return e.transactions.TopUp(req)
@@ -262,7 +280,7 @@ func (e *ChainExecutor) ExecuteTopUp(ctx context.Context, registryID int64, req 
 	return op, err
 }
 
-func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp operationExpectation, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
+func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp operationExpectation, fence ChainFence, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
 	op, err := e.acquire(ctx, registryID, exp.kind, exp.step)
 	if err != nil {
 		return ChainOperation{}, nil, storeBoundaryError(ctx, err, ErrChainExecutorFailed)
@@ -271,6 +289,11 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 	for stride := 0; stride < maxConvergenceSteps; stride++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return op, nil, ctxErr
+		}
+		if fence != nil {
+			if err := fence(ctx); err != nil {
+				return op, nil, err
+			}
 		}
 		switch op.Status {
 		case ChainOperationStatusConfirmed:
@@ -306,6 +329,11 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 			return op, nil, ErrChainOperationTransition
 		}
 
+		if fence != nil {
+			if err := fence(ctx); err != nil {
+				return op, nil, err
+			}
+		}
 		if err := e.broadcast(ctx, op); err != nil {
 			return op, nil, err
 		}

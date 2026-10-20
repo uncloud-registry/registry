@@ -68,7 +68,7 @@ func TestCreateProvisionedRegistryIsAtomic(t *testing.T) {
 
 	// A duplicate-slug attempt fails on the persistent unique constraint AFTER
 	// the registry INSERT, proving a mid-transaction failure rolls back the
-	// registry, membership, AND both jobs atomically.
+	// registry, membership, AND all three jobs atomically.
 	if _, err := store.CreateProvisionedRegistry(ctx, Registry{
 		Slug: "atomic", Host: "atomic.registry.test", ENSName: "atomic2.eth",
 		OwnerUserID: owner.ID, FeedOwnerAddress: "0xpair2", DefaultStampBatchID: "batch-b",
@@ -77,14 +77,14 @@ func TestCreateProvisionedRegistryIsAtomic(t *testing.T) {
 		t.Fatal("expected duplicate-slug creation to fail")
 	}
 
-	// Exactly two jobs (auth, stamp) for the single surviving registry, one
-	// owner membership, and no orphaned second registry.
+	// Exactly three jobs (auth, stamp, repo-index) for the single surviving
+	// registry, one owner membership, and no orphaned second registry.
 	jobs, err := store.listJobsForRegistry(ctx, created.ID)
 	if err != nil {
 		t.Fatalf("list jobs: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected exactly 2 jobs, got %d", len(jobs))
+	if len(jobs) != 3 {
+		t.Fatalf("expected exactly 3 jobs, got %d", len(jobs))
 	}
 	kinds := map[string]bool{}
 	for _, j := range jobs {
@@ -93,8 +93,8 @@ func TestCreateProvisionedRegistryIsAtomic(t *testing.T) {
 			t.Fatalf("expected job pending at creation, got %q", j.State)
 		}
 	}
-	if !kinds[PublicationKindAuth] || !kinds[PublicationKindStamp] {
-		t.Fatalf("expected auth and stamp jobs, got %v", kinds)
+	if !kinds[PublicationKindAuth] || !kinds[PublicationKindStamp] || !kinds[PublicationKindRepoIndex] {
+		t.Fatalf("expected auth, stamp, and repo-index jobs, got %v", kinds)
 	}
 	memberships, err := store.ListMembershipsForRegistry(ctx, created.ID)
 	if err != nil {
@@ -148,12 +148,12 @@ func TestProvisioningStaleClaimOwnerShipAndGuards(t *testing.T) {
 	now := time.Now().UTC()
 	lease := 10 * time.Second
 
-	jobs, token, err := store.ClaimStalePublicationJobs(ctx, now, lease, 2)
+	jobs, token, err := store.ClaimStalePublicationJobs(ctx, now, lease, 3)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected to claim 2 jobs, got %d", len(jobs))
+	if len(jobs) != 3 {
+		t.Fatalf("expected to claim 3 jobs, got %d", len(jobs))
 	}
 	job := jobs[0]
 
@@ -171,7 +171,7 @@ func TestProvisioningStaleClaimOwnerShipAndGuards(t *testing.T) {
 
 	// The job stays claimed by the real token (live lease): a second claim pass
 	// before the lease expires sees nothing.
-	again, _, err := store.ClaimStalePublicationJobs(ctx, now.Add(5*time.Second), lease, 2)
+	again, _, err := store.ClaimStalePublicationJobs(ctx, now.Add(5*time.Second), lease, 3)
 	if err != nil {
 		t.Fatalf("second claim: %v", err)
 	}
@@ -179,8 +179,8 @@ func TestProvisioningStaleClaimOwnerShipAndGuards(t *testing.T) {
 		t.Fatalf("live lease must not be reclaimable, got %d jobs", len(again))
 	}
 
-	// The real token CAN complete it (and it then becomes ready since both jobs
-	// must complete — complete only the first; the registry stays provisioning).
+	// The real token CAN complete it (readiness requires all three canonical
+	// jobs; complete only the first, so the registry stays provisioning).
 	// The completed job must satisfy the hardened succeeded coherence (verified
 	// object + feed refs and a completion stamp), so persist the refs first.
 	if err := store.SetPublicationObjectRef(ctx, job.ID, token, "0xobj"); err != nil {
@@ -202,12 +202,12 @@ func TestProvisioningStaleClaimOwnerShipAndGuards(t *testing.T) {
 
 	// After the lease expires, the completed job is terminal and not eligible
 	// for reclaim; the still-claimed second job IS reclaimed by a new worker.
-	reclaimed, newToken, err := store.ClaimStalePublicationJobs(ctx, now.Add(lease+time.Second), lease, 2)
+	reclaimed, newToken, err := store.ClaimStalePublicationJobs(ctx, now.Add(lease+time.Second), lease, 3)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
-	if len(reclaimed) != 1 {
-		t.Fatalf("expected exactly one stale job to be reclaimed, got %d", len(reclaimed))
+	if len(reclaimed) != 2 {
+		t.Fatalf("expected exactly two stale jobs to be reclaimed, got %d", len(reclaimed))
 	}
 	if reclaimed[0].ID == job.ID {
 		t.Fatal("completed (terminal) job must not be reclaimed")

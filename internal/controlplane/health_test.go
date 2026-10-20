@@ -72,8 +72,8 @@ func TestControlplaneOutboxStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("outbox stats with pending jobs: %v", err)
 	}
-	if depth != 2 {
-		t.Fatalf("outbox depth after create = %d, want 2 (auth + stamp)", depth)
+	if depth != 3 {
+		t.Fatalf("outbox depth after create = %d, want 3 (auth + stamp + repo-index)", depth)
 	}
 	if age <= 0 {
 		t.Fatalf("oldest pending job age = %v, want positive", age)

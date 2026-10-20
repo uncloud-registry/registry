@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bytes"
 	"math/big"
 	"strings"
 
@@ -61,10 +62,12 @@ func EncodeTopUp(batchID [32]byte, amountPerChunk *big.Int) ([]byte, error) {
 // DecodeApprove returns the spender and amount of an approve call, rejecting
 // calldata that is not exactly one canonical approve invocation.
 func DecodeApprove(data []byte) (common.Address, *big.Int, error) {
-	if len(data) < 4 {
+	const approveCalldataLen = 4 + 32*2
+	method := erc20ABI.Methods["approve"]
+	if len(data) != approveCalldataLen || !bytes.Equal(data[:4], method.ID) {
 		return common.Address{}, nil, errInvalidAmount
 	}
-	values, err := erc20ABI.Methods["approve"].Inputs.Unpack(data[4:])
+	values, err := method.Inputs.Unpack(data[4:])
 	if err != nil || len(values) != 2 {
 		return common.Address{}, nil, errInvalidAmount
 	}
@@ -82,10 +85,12 @@ func DecodeApprove(data []byte) (common.Address, *big.Int, error) {
 // DecodeCreateBatch returns the createBatch parameters of persisted calldata.
 func DecodeCreateBatch(data []byte) (common.Address, *big.Int, uint8, uint8, [32]byte, bool, error) {
 	var nonce [32]byte
-	if len(data) < 4 {
+	const createBatchCalldataLen = 4 + 32*6
+	method := postageABI.Methods["createBatch"]
+	if len(data) != createBatchCalldataLen || !bytes.Equal(data[:4], method.ID) {
 		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
 	}
-	values, err := postageABI.Methods["createBatch"].Inputs.Unpack(data[4:])
+	values, err := method.Inputs.Unpack(data[4:])
 	if err != nil || len(values) != 6 {
 		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
 	}

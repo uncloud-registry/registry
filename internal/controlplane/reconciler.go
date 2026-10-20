@@ -14,7 +14,7 @@ import (
 // bootstrap jobs, performs each logical publication stage (upload → feed update
 // → verified read-back), persists progress between stages so retries resume
 // without duplicating completed work, and transitions a registry to 'ready'
-// only once BOTH jobs complete verified read-back. Terminal policy failure is
+// only once all three canonical jobs complete verified read-back. Terminal policy failure is
 // reached only through the explicit bounded-attempts rule.
 //
 // Claiming is concurrency-safe (guarded conditional UPDATE), bounded, and
@@ -205,7 +205,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 
 	// Stages 1 and 2 are the control plane's OWN bootstrap publication. The
 	// registry is still 'provisioning' by construction here (it is marked ready
-	// only after BOTH jobs complete verified read-back, further below), so the
+	// only after all three jobs complete verified read-back, further below), so the
 	// stamping key source would otherwise refuse it with the ready gate and
 	// deadlock bootstrap: signing is refused until ready, and the registry
 	// cannot become ready without signing. Grant exactly that narrow capability
@@ -248,7 +248,10 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// the feed ref is already persisted. The registry's default stamp batch is
 	// the exact postage batch that also stamped the uploaded object.
 	if job.FeedRef == "" {
-		feed := r.feedRefForJob(reg, job.Kind)
+		feed, err := r.feedRefForJob(reg, job.Kind)
+		if err != nil {
+			return fmt.Errorf("reconcile: resolve feed for job kind: %w", err)
+		}
 		if err := r.Feeds.UpdateRegistryFeed(bootstrapCtx, reg, feed, job.ObjectRef, reg.DefaultStampBatchID, false); err != nil {
 			return r.failRetryable(ctx, job, worker, now, "feed update failed")
 		}
@@ -279,7 +282,10 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// normalization the production resolver uses, so case differences on
 	// genuine 64-hex refs are not a false mismatch while symbolic test refs
 	// still compare exactly.
-	feed := r.feedRefForJob(reg, job.Kind)
+	feed, err := r.feedRefForJob(reg, job.Kind)
+	if err != nil {
+		return fmt.Errorf("reconcile: resolve feed for job kind: %w", err)
+	}
 	resolved, err := r.ResolveFeeds.ResolveFeed(ctx, feed)
 	if err != nil || spec.CanonicalObjectRef(resolved) != spec.CanonicalObjectRef(job.ObjectRef) {
 		return r.failRetryable(ctx, job, worker, now, "feed resolution mismatch")
@@ -304,6 +310,17 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return nil
 	}
 
+	// The bootstrap repo-index publication is the confirmed index head. Record
+	// it before completing the job so the first repository addition can prove
+	// its read-modify-write base instead of treating the bootstrap index as a
+	// foreign/stale head. A crash after this durable record is harmless: the
+	// job retry re-verifies and re-records the same head.
+	if job.Kind == PublicationKindRepoIndex {
+		if err := r.Store.ConfirmRepoIndexHead(ctx, job.RegistryID, feed, job.ObjectRef); err != nil {
+			return fmt.Errorf("reconcile: record repo-index head: %w", err)
+		}
+	}
+
 	if err := r.Store.CompletePublicationJob(ctx, job.ID, worker, now); err != nil {
 		if errors.Is(err, errLostClaim) {
 			// The claim was legitimately lost: the job was terminally cancelled
@@ -314,7 +331,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return fmt.Errorf("reconcile: complete job: %w", err)
 	}
 
-	// A registry is 'ready' only when BOTH bootstrap jobs are succeeded.
+	// A registry is 'ready' only when all three canonical bootstrap jobs are succeeded.
 	done, err := r.Store.RegistryProvisioningJobsComplete(ctx, job.RegistryID)
 	if err != nil {
 		return fmt.Errorf("reconcile: check provisioning complete: %w", err)
@@ -369,10 +386,18 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
-// feedRefForJob returns the deterministic feed reference for a job kind.
-func (r *Reconciler) feedRefForJob(reg Registry, kind string) string {
-	if kind == PublicationKindAuth {
-		return authPolicyFeedRef(reg)
+// feedRefForJob returns the exact deterministic feed reference for a canonical
+// bootstrap job kind. Unknown kinds are an error rather than a silent stamp-feed
+// fallback, so a corrupt outbox row can never publish to the wrong feed.
+func (r *Reconciler) feedRefForJob(reg Registry, kind string) (string, error) {
+	switch kind {
+	case PublicationKindAuth:
+		return authPolicyFeedRef(reg), nil
+	case PublicationKindStamp:
+		return stampPolicyFeedRef(reg), nil
+	case PublicationKindRepoIndex:
+		return spec.RepoIndexFeedRef(reg.FeedOwnerAddress), nil
+	default:
+		return "", fmt.Errorf("unknown publication job kind")
 	}
-	return stampPolicyFeedRef(reg)
 }

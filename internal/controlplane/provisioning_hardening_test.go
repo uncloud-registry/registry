@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/spec"
 )
 
 // These tests cover Task 9 findings F2 (provisioning settings coherence) and
@@ -186,8 +188,11 @@ func TestProvisioningFeedResolutionWrongOrOverwrittenRefNeverCompletes(t *testin
 			t.Fatalf("expected a committed object ref after the mismatch pass (%s)", j.Kind)
 		}
 		ref := stampPolicyFeedRef(created.Registry)
-		if j.Kind == PublicationKindAuth {
+		switch j.Kind {
+		case PublicationKindAuth:
 			ref = authPolicyFeedRef(created.Registry)
+		case PublicationKindRepoIndex:
+			ref = spec.RepoIndexFeedRef(created.Registry.FeedOwnerAddress)
 		}
 		h.feedStore.Feeds[ref] = j.ObjectRef
 	}
@@ -311,8 +316,8 @@ func TestProvisioningTwoIndependentStoresOneFileNoDuplicatePublication(t *testin
 
 	// Each logical job published exactly once TOTAL across both workers.
 	total := upA.putCalls() + upB.putCalls()
-	if total != 2 {
-		t.Fatalf("expected exactly two uploads total across two workers, got %d", total)
+	if total != 3 {
+		t.Fatalf("expected exactly three uploads total across two workers, got %d", total)
 	}
 	var registryID int64
 	if err := storeA.DB.QueryRow(`select id from registries limit 1`).Scan(&registryID); err != nil {
@@ -329,8 +334,8 @@ func TestProvisioningTwoIndependentStoresOneFileNoDuplicatePublication(t *testin
 	if err != nil {
 		t.Fatalf("list jobs: %v", err)
 	}
-	if len(jobs) != 2 {
-		t.Fatalf("expected two jobs, got %d", len(jobs))
+	if len(jobs) != 3 {
+		t.Fatalf("expected three jobs, got %d", len(jobs))
 	}
 	for _, j := range jobs {
 		if j.State != PublicationStateSucceeded {
@@ -512,9 +517,9 @@ func TestProvisioningCrashAfterFeedUpdateBeforeFeedRefPersistNoReupload(t *testi
 	if err := h.reconciler.RunOnce(context.Background()); err != nil {
 		t.Fatalf("replay run once: %v", err)
 	}
-	// No re-upload on replay: object_ref was already committed. Two logical
-	// jobs == two total physical uploads.
-	if h.uploader.putCalls() != 2 {
+	// No re-upload on replay: object_ref was already committed. Three logical
+	// jobs == three total physical uploads.
+	if h.uploader.putCalls() != 3 {
 		t.Fatalf("replay must not re-upload a committed object, got %d uploads", h.uploader.putCalls())
 	}
 	reg, err := h.store.FindRegistryByID(context.Background(), created.Registry.ID)
@@ -559,7 +564,7 @@ func TestProvisioningCrashAtCompletionPersistNeverFalselyReady(t *testing.T) {
 	if reg.ProvisioningState != ProvisioningStateReady {
 		t.Fatalf("expected ready after replay, got %q", reg.ProvisioningState)
 	}
-	if h.uploader.putCalls() != 2 {
+	if h.uploader.putCalls() != 3 {
 		t.Fatalf("replay after completion-crash must not re-upload, got %d", h.uploader.putCalls())
 	}
 }

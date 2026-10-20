@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/uncloud-registry/registry/internal/spec"
 )
 
 var reconcilerSeq uint64
@@ -152,7 +154,7 @@ func (h *provisioningHarness) runOnce(t *testing.T) {
 
 // TestProvisioningAuthSuccessThenStampFailureIsResumable pins the core
 // partial-publication contract: auth succeeds, stamp fails; the registry stays
-// 'provisioning', both jobs are durable, a retry does NOT re-upload the finished
+// 'provisioning', all jobs are durable, a retry does NOT re-upload the finished
 // auth work, and the registry becomes 'ready' only after stamp completes verified
 // read-back.
 func TestProvisioningAuthSuccessThenStampFailureIsResumable(t *testing.T) {
@@ -190,12 +192,12 @@ func TestProvisioningAuthSuccessThenStampFailureIsResumable(t *testing.T) {
 		t.Fatalf("expected auth succeeded and stamp pending-after-1 with sanitized error, got jobs: %+v", jobs)
 	}
 
-	// Both jobs upload their object in stage 1 before stamp's feed stage fails,
-	// so exactly 2 object uploads happen on the first pass (one per logical
-	// job) — never duplicate uploads of the same job.
+	// All three jobs upload their object in stage 1 before stamp's feed stage
+	// fails, so exactly 3 object uploads happen on the first pass (one per
+	// logical job) — never duplicate uploads of the same job.
 	uploadsAfterFirst := h.uploader.putCalls()
-	if uploadsAfterFirst != 2 {
-		t.Fatalf("expected exactly two object uploads (auth, stamp) on first pass, got %d", uploadsAfterFirst)
+	if uploadsAfterFirst != 3 {
+		t.Fatalf("expected exactly three object uploads (auth, stamp, repo-index) on first pass, got %d", uploadsAfterFirst)
 	}
 	if h.feeds.inner.Feeds[stampFeed] != "" {
 		t.Fatalf("stamp feed must not be published while it is failing")
@@ -213,15 +215,15 @@ func TestProvisioningAuthSuccessThenStampFailureIsResumable(t *testing.T) {
 	if registry.ProvisioningState != ProvisioningStateReady {
 		t.Fatalf("expected registry ready after stamp recovers, got %q", registry.ProvisioningState)
 	}
-	// One upload per job, never more: auth once + stamp once.
-	if got := h.uploader.putCalls(); got != 2 {
-		t.Fatalf("expected exactly two uploads total (auth, stamp), got %d", got)
+	// One upload per job, never more: auth, stamp, and repo-index once each.
+	if got := h.uploader.putCalls(); got != 3 {
+		t.Fatalf("expected exactly three uploads total (auth, stamp, repo-index), got %d", got)
 	}
 	if h.feeds.inner.Feeds[stampFeed] == "" {
 		t.Fatal("expected stamp feed to be published after recovery")
 	}
 	// Task 11: the reconciler must propagate the registry's EXACT postage
-	// batch into the updater for BOTH policy feeds — never a substitution.
+	// batch into the updater for every policy feed — never a substitution.
 	authFeed := authPolicyFeedRef(reg)
 	if got := h.feedStore.Batches[authFeed]; got != reg.DefaultStampBatchID {
 		t.Fatalf("auth feed must be stamped with the registry batch: got %q want %q", got, reg.DefaultStampBatchID)
@@ -242,13 +244,13 @@ func TestProvisioningCrashBetweenUploadAndFeedUpdateResumesWithoutReupload(t *te
 
 	// First pass: auth feed update fails AFTER the auth object uploaded and its
 	// object_ref was persisted (crash between upload and feed update). Both
-	// jobs upload their object in stage 1, so exactly 2 uploads occur; the
+	// jobs upload their object in stage 1, so exactly 3 uploads occur; the
 	// auth job is left with a committed object_ref but no feed_ref.
 	h.feeds.fail(authFeed)
 	h.runOnce(t)
 	crashBaseline := h.uploader.putCalls()
-	if crashBaseline != 2 {
-		t.Fatalf("expected two object uploads before the feed crash, got %d", crashBaseline)
+	if crashBaseline != 3 {
+		t.Fatalf("expected three object uploads before the feed crash, got %d", crashBaseline)
 	}
 
 	// Auth job must have persisted object_ref (upload committed) but no feed_ref.
@@ -350,8 +352,8 @@ func TestProvisioningDuplicateRunOnceConcurrentClaim(t *testing.T) {
 		}
 	}
 
-	// Exactly one upload per logical job (auth, stamp), never more.
-	if got := h.uploader.putCalls(); got != 2 {
+	// Exactly one upload per logical job (auth, stamp, repo-index), never more.
+	if got := h.uploader.putCalls(); got != 3 {
 		t.Fatalf("concurrent claim must publish each job exactly once, got %d uploads", got)
 	}
 	registry, err := h.store.FindRegistryByID(context.Background(), created.Registry.ID)
@@ -371,10 +373,11 @@ func TestProvisioningTerminalFailureMarksFailed(t *testing.T) {
 	created := h.createRegistry(t)
 	h.reconciler.MaxAttempts = 2
 
-	// Make BOTH feed updates fail so the registry can only reach the terminal
-	// state, not be partially completed.
+	// Make ALL three feed updates fail so the registry can only reach the
+	// terminal state, not be partially completed.
 	h.feeds.fail(authPolicyFeedRef(created.Registry))
 	h.feeds.fail(stampPolicyFeedRef(created.Registry))
+	h.feeds.fail(spec.RepoIndexFeedRef(created.Registry.FeedOwnerAddress))
 
 	h.runOnce(t) // attempt 1 on each job
 	h.advance(time.Nanosecond)
@@ -390,7 +393,7 @@ func TestProvisioningTerminalFailureMarksFailed(t *testing.T) {
 	jobs, _ := h.store.listJobsForRegistry(context.Background(), created.Registry.ID)
 	for _, j := range jobs {
 		if j.State != PublicationStateFailed {
-			t.Fatalf("expected both jobs terminal failed, got %+v", j)
+			t.Fatalf("expected all jobs terminal failed, got %+v", j)
 		}
 		if j.LastError == "" {
 			t.Fatal("expected a sanitized LastError on failure")
