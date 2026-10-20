@@ -96,6 +96,7 @@ func TestMigration22FreshSchema(t *testing.T) {
 		"registry_invites_delivery_guard",
 		"registry_publication_jobs_repo_index_insert",
 		"registry_publication_jobs_repo_index_update",
+		"registries_repo_index_host_update",
 	} {
 		if sqliteObjectCount(t, db, "trigger", trig) != 1 {
 			t.Fatalf("expected trigger %s to be installed by migration 22", trig)
@@ -127,6 +128,15 @@ func TestMigration22UpgradesFromEverySupportedVersion(t *testing.T) {
 			}
 			if sqliteObjectCount(t, db, "table", "chain_operations") != 1 {
 				t.Fatalf("chain_operations missing after upgrade from %d", v)
+			}
+			for _, trig := range []string{
+				"registry_publication_jobs_repo_index_insert",
+				"registry_publication_jobs_repo_index_update",
+				"registries_repo_index_host_update",
+			} {
+				if sqliteObjectCount(t, db, "trigger", trig) != 1 {
+					t.Fatalf("trigger %s missing after upgrade from %d", trig, v)
+				}
 			}
 			assertNoForeignKeyViolationsDB(t, db)
 		})

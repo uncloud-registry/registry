@@ -20,6 +20,7 @@ func TestMigration22Fix2FreezesRepoIndexJobTriggerIdentity(t *testing.T) {
 	}{
 		{"registry_publication_jobs_repo_index_insert", v22RepoIndexJobInsertTriggerSQL},
 		{"registry_publication_jobs_repo_index_update", v22RepoIndexJobUpdateTriggerSQL},
+		{"registries_repo_index_host_update", v22RegistriesRepoIndexHostUpdateTriggerSQL},
 	} {
 		var got string
 		if err := db.QueryRow(`select sql from sqlite_master where type = 'trigger' and name = ?`, tc.name).Scan(&got); err != nil {

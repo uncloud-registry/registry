@@ -1734,6 +1734,21 @@ var v22RepoIndexJobUpdateTriggerSQL = `CREATE TRIGGER registry_publication_jobs_
 		where new.kind = 'repo-index' and (` + v22RepoIndexJobPayloadInvalidCond("new") + `);
 	end`
 
+// v22RegistriesRepoIndexHostUpdateTriggerSQL is the reverse half of the
+// cross-table invariant: changing a registry host must not invalidate an
+// existing repo-index job that embeds the old host. It fires only on a real
+// host change and only when a canonical repo-index job exists, so pre-bootstrap
+// host updates and same-value updates remain legal.
+var v22RegistriesRepoIndexHostUpdateTriggerSQL = `CREATE TRIGGER registries_repo_index_host_update before update of host on registries
+	for each row
+	begin
+		select raise(abort, 'registry host must match the existing repo-index payload')
+		where new.host is not old.host
+		  and exists (select 1 from registry_publication_jobs
+			where registry_id = new.id and kind = 'repo-index'
+			  and json_extract(payload_json, '$.registry') is not new.host);
+	end`
+
 // installProvisioningOutboxJobInvariantsV8 is migration 8's body. It
 // atomically rebuilds registry_publication_jobs around the hardened v8 schema,
 // validating and converting every existing v7 row in Go: each RFC3339/RFC3339Nano
@@ -2543,6 +2558,7 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	for _, triggerSQL := range []string{
 		v22RepoIndexJobInsertTriggerSQL,
 		v22RepoIndexJobUpdateTriggerSQL,
+		v22RegistriesRepoIndexHostUpdateTriggerSQL,
 	} {
 		if _, err := tx.ExecContext(ctx, triggerSQL); err != nil {
 			return fmt.Errorf("migration 22: install repo-index job guard trigger: %w", err)
