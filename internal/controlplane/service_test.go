@@ -112,12 +112,9 @@ func TestBootstrapPublishesRoleBasedAuthPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(context.Background(), alice.ID, "alice", "alice.eth", true, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
+	created := seedPublishingRegistry(t, store, service, alice.ID, "alice", "alice.eth", true, "batch-1")
 	if created.State != ProvisioningStateProvisioning {
-		t.Fatalf("expected provisioning state at creation, got %q", created.State)
+		t.Fatalf("expected publishing state at fixture creation, got %q", created.State)
 	}
 
 	// Publication is transactional outbox, so nothing is published until the
@@ -430,10 +427,7 @@ func TestAnonymousPullNeverBroadensMemberPush(t *testing.T) {
 		t.Fatalf("register alice: %v", err)
 	}
 	// anonymousPull=false initially.
-	created, err := service.CreateRegistry(context.Background(), alice.ID, "alice", "alice.eth", false, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
+	created := seedPublishingRegistry(t, store, service, alice.ID, "alice", "alice.eth", false, "batch-1")
 	host := created.Registry.Host
 
 	// The provisioning gate requires settings changes to wait until bootstrap

@@ -63,6 +63,15 @@ func main() {
 				}
 			}()
 		}
+		if comps.lifecycle != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := comps.lifecycle.Run(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("control plane registry lifecycle: %v", err)
+				}
+			}()
+		}
 		if comps.stamperRuntime != nil {
 			wg.Add(1)
 			go func() {
@@ -343,6 +352,8 @@ type controlPlaneComponents struct {
 	// configured. Nil means no external publication is wired and no reconciler
 	// runs.
 	reconciler *controlplane.Reconciler
+	// lifecycle, when non-nil, owns the user-funded purchase worker loop.
+	lifecycle *controlplane.LifecycleWorker
 	// internalHandler, when non-nil, is the constrained internal feed-signing
 	// server served on its own dedicated listener (internalAddr), so it can
 	// never inherit the public router's browser CSRF/session assumptions.
@@ -372,17 +383,17 @@ type controlPlaneComponents struct {
 // buildChainExecutor constructs the persisted chain executor for a configured
 // postage chain. It performs no network access, signing, broadcast, or spend:
 // chain.NewClient dials lazily and the signer only constructs when called.
-func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Store, service *controlplane.Service) (*controlplane.ChainExecutor, error) {
+func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Store, service *controlplane.Service) (*controlplane.ChainExecutor, *chainpkg.Client, error) {
 	if cfg.ChainRPCURL == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	rpcURL, err := url.Parse(cfg.ChainRPCURL)
 	if err != nil {
-		return nil, errors.New("chain configuration: invalid rpc url")
+		return nil, nil, errors.New("chain configuration: invalid rpc url")
 	}
 	explorerURL, err := url.Parse(cfg.ChainExplorerURL)
 	if err != nil {
-		return nil, errors.New("chain configuration: invalid explorer url")
+		return nil, nil, errors.New("chain configuration: invalid explorer url")
 	}
 	client, err := chainpkg.NewClient(chainpkg.Config{
 		ChainID:         cfg.ChainID,
@@ -398,7 +409,7 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 		ReceiptTimeout:  cfg.ChainReceiptTimeout,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	transactions, err := controlplane.NewPostageTransactions(controlplane.ChainTransactionConfig{
 		ChainID:         new(big.Int).SetUint64(cfg.ChainID),
@@ -406,14 +417,18 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 		PostageContract: cfg.ChainPostageContract,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return controlplane.NewChainExecutor(store, service, transactions, client, controlplane.ChainExecutorConfig{
+	exec, err := controlplane.NewChainExecutor(store, service, transactions, client, controlplane.ChainExecutorConfig{
 		ChainID:         cfg.ChainID,
 		BZZToken:        cfg.ChainBZZToken,
 		PostageContract: cfg.ChainPostageContract,
 		BatchCreated:    client,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return exec, client, nil
 }
 
 // prepareControlPlane assembles every component strictly in dependency order:
@@ -519,7 +534,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// configured, assemble the durable executor over the existing bounded
 	// JSON-RPC client and pinned ABI signer. No worker starts and no endpoint
 	// is exposed; lifecycle tasks call the executor explicitly.
-	chainExecutor, err := buildChainExecutor(cfg, store, service)
+	chainExecutor, chainClient, err := buildChainExecutor(cfg, store, service)
 	if err != nil {
 		return nil, err
 	}
@@ -599,6 +614,19 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 			return nil, err
 		}
 		comps.reconciler = r
+	}
+	// The lifecycle worker purchases the one batch a registry identity may
+	// ever own, then leaves publication to the reconciler. It is wired only
+	// when the chain executor, the chunk publisher/read-back path, and the
+	// quote/funding readers exist; otherwise creation would strand in
+	// awaiting_funds or publishing.
+	if chainExecutor != nil && chainClient != nil && comps.reconciler != nil {
+		quotes := controlplane.NewChainQuoteSource(chainClient, cfg.ChainBZZToken, cfg.ChainPostageContract, cfg.ChainBlockTime, cfg.ChainQuoteTTL, cfg.ChainGasMarginBPS)
+		worker, err := controlplane.NewLifecycleWorker(store, chainExecutor, quotes, chainClient, controlplane.LifecycleWorkerConfig{})
+		if err != nil {
+			return nil, err
+		}
+		comps.lifecycle = worker
 	}
 
 	// The internal feed signer signs repository-state feed commits for the

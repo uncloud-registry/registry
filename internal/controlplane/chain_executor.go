@@ -897,6 +897,112 @@ func replayBatchCreated(op ChainOperation, expect *batchExpectation) (*chainpkg.
 	return created, nil
 }
 
+// ConfirmedPurchase returns the already-verified batch produced by the
+// registry's latest confirmed buy/create step. It performs no network access:
+// the batch identity comes from the receipt record persisted atomically with
+// the create completion, so a lifecycle worker that crashed before committing
+// the local batch can resume without signing or broadcasting again.
+func (e *ChainExecutor) ConfirmedPurchase(ctx context.Context, registryID int64) (*chainpkg.BatchCreated, bool, error) {
+	op, found, err := e.store.LatestChainOperation(ctx, registryID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found || op.Kind != ChainOperationKindBuy || op.Step != ChainOperationStepCreate ||
+		op.Status != ChainOperationStatusConfirmed || len(op.ReceiptData) == 0 {
+		return nil, false, nil
+	}
+	var record chainReceiptRecord
+	if err := json.Unmarshal(op.ReceiptData, &record); err != nil || record.Batch == nil {
+		return nil, false, ErrChainReceiptMismatch
+	}
+	registry, err := e.store.FindRegistryByID(ctx, registryID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !common.IsHexAddress(registry.FeedOwnerAddress) {
+		return nil, false, ErrChainReceiptMismatch
+	}
+	expect := &batchExpectation{
+		owner:       common.HexToAddress(registry.FeedOwnerAddress),
+		depth:       record.Batch.Depth,
+		bucketDepth: record.Batch.BucketDepth,
+		immutable:   record.Batch.Immutable,
+	}
+	created, err := replayBatchCreated(op, expect)
+	if err != nil {
+		return nil, false, err
+	}
+	return created, true, nil
+}
+
+// PersistedApproveRequest is the exact signed approve parameters recovered
+// from the chain ledger so a retry after a crash cannot re-quote the amount.
+type PersistedApproveRequest struct {
+	Spender   common.Address
+	Amount    *big.Int
+	GasLimit  uint64
+	GasFeeCap *big.Int
+	GasTipCap *big.Int
+	Status    string
+}
+
+func (e *ChainExecutor) PersistedApprove(ctx context.Context, registryID int64) (*PersistedApproveRequest, bool, error) {
+	op, found, err := e.store.LatestChainOperation(ctx, registryID)
+	if err != nil || !found || op.Kind != ChainOperationKindBuy || op.Step != ChainOperationStepApprove || len(op.RawTransaction) == 0 {
+		return nil, false, err
+	}
+	tx := new(types.Transaction)
+	if err := tx.UnmarshalBinary(op.RawTransaction); err != nil {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	spender, amount, err := chainpkg.DecodeApprove(tx.Data())
+	if err != nil {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	feeCap, tipCap := tx.GasFeeCap(), tx.GasTipCap()
+	if feeCap == nil || tipCap == nil || feeCap.Sign() <= 0 || tipCap.Sign() <= 0 || tx.Gas() == 0 {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	return &PersistedApproveRequest{
+		Spender: spender, Amount: amount, GasLimit: tx.Gas(),
+		GasFeeCap: feeCap, GasTipCap: tipCap, Status: op.Status,
+	}, true, nil
+}
+
+// PersistedCreateRequest is the exact signed createBatch parameters recovered
+// from the chain ledger.
+type PersistedCreateRequest struct {
+	Request CreateBatchRequest
+	Status  string
+}
+
+func (e *ChainExecutor) PersistedCreate(ctx context.Context, registryID int64) (*PersistedCreateRequest, bool, error) {
+	op, found, err := e.store.LatestChainOperation(ctx, registryID)
+	if err != nil || !found || op.Kind != ChainOperationKindBuy || op.Step != ChainOperationStepCreate || len(op.RawTransaction) == 0 {
+		return nil, false, err
+	}
+	tx := new(types.Transaction)
+	if err := tx.UnmarshalBinary(op.RawTransaction); err != nil {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	owner, initial, depth, bucket, nonce, immutable, err := chainpkg.DecodeCreateBatch(tx.Data())
+	if err != nil {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	feeCap, tipCap := tx.GasFeeCap(), tx.GasTipCap()
+	if feeCap == nil || tipCap == nil || feeCap.Sign() <= 0 || tipCap.Sign() <= 0 || tx.Gas() == 0 {
+		return nil, false, ErrChainTransactionInvalid
+	}
+	return &PersistedCreateRequest{
+		Request: CreateBatchRequest{
+			Owner: owner, InitialBalance: initial, Depth: depth, BucketDepth: bucket,
+			BatchNonce: nonce, Immutable: immutable, GasLimit: tx.Gas(),
+			GasFeeCap: feeCap, GasTipCap: tipCap,
+		},
+		Status: op.Status,
+	}, true, nil
+}
+
 // ---------------------------------------------------------------------------
 // Production transaction constructor/signer
 // ---------------------------------------------------------------------------

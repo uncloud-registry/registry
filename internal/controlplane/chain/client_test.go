@@ -344,6 +344,49 @@ func TestEncodeVectors(t *testing.T) {
 	if got, want := hexutil.Encode(topUp), "0x"+selTopUp+hexutil.Encode(topUpID[:])[2:]+wordBig(big.NewInt(42)); got != want {
 		t.Errorf("topUp = %s, want %s", got, want)
 	}
+
+	gotSpender, gotAmount, err := DecodeApprove(app)
+	if err != nil {
+		t.Fatalf("DecodeApprove: %v", err)
+	}
+	if gotSpender != spender || gotAmount.Cmp(big.NewInt(7)) != 0 {
+		t.Errorf("DecodeApprove = %s/%s, want %s/7", gotSpender, gotAmount, spender)
+	}
+
+	gotOwner, gotInitial, gotDepth, gotBucket, gotNonce, gotImmutable, err := DecodeCreateBatch(created)
+	if err != nil {
+		t.Fatalf("DecodeCreateBatch: %v", err)
+	}
+	if gotOwner != owner || gotInitial.Cmp(big.NewInt(1000)) != 0 || gotDepth != 20 ||
+		gotBucket != BucketDepth || gotNonce != nonce || !gotImmutable {
+		t.Errorf("DecodeCreateBatch = %s/%s/%d/%d/%x/%v", gotOwner, gotInitial, gotDepth, gotBucket, gotNonce, gotImmutable)
+	}
+}
+
+func TestGasPrice(t *testing.T) {
+	c, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_gasPrice" {
+			return "0x3b9aca00", false
+		}
+		return nil, true
+	})
+	got, err := c.GasPrice(context.Background())
+	if err != nil {
+		t.Fatalf("GasPrice: %v", err)
+	}
+	if got.Cmp(big.NewInt(1_000_000_000)) != 0 {
+		t.Fatalf("gas price = %s", got)
+	}
+
+	zero, _ := newScriptedClient(t, func(method string, _ []json.RawMessage) (any, bool) {
+		if method == "eth_gasPrice" {
+			return "0x0", false
+		}
+		return nil, true
+	})
+	if _, err := zero.GasPrice(context.Background()); !errors.Is(err, ErrRPCBadResponse) {
+		t.Fatalf("zero gas price error = %v, want ErrRPCBadResponse", err)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +619,10 @@ func TestPublicOpsVerifyChainID(t *testing.T) {
 		}},
 		{"Economics", func(c *Client) error {
 			_, err := c.Economics(context.Background())
+			return err
+		}},
+		{"GasPrice", func(c *Client) error {
+			_, err := c.GasPrice(context.Background())
 			return err
 		}},
 		{"Batch", func(c *Client) error {

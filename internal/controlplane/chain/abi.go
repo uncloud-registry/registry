@@ -57,3 +57,61 @@ func EncodeTopUp(batchID [32]byte, amountPerChunk *big.Int) ([]byte, error) {
 	}
 	return postageABI.Pack("topUp", common.BytesToHash(batchID[:]), amountPerChunk)
 }
+
+// DecodeApprove returns the spender and amount of an approve call, rejecting
+// calldata that is not exactly one canonical approve invocation.
+func DecodeApprove(data []byte) (common.Address, *big.Int, error) {
+	if len(data) < 4 {
+		return common.Address{}, nil, errInvalidAmount
+	}
+	values, err := erc20ABI.Methods["approve"].Inputs.Unpack(data[4:])
+	if err != nil || len(values) != 2 {
+		return common.Address{}, nil, errInvalidAmount
+	}
+	spender, ok := values[0].(common.Address)
+	if !ok {
+		return common.Address{}, nil, errInvalidAmount
+	}
+	amount, ok := values[1].(*big.Int)
+	if !ok || amount.Sign() < 0 {
+		return common.Address{}, nil, errInvalidAmount
+	}
+	return spender, amount, nil
+}
+
+// DecodeCreateBatch returns the createBatch parameters of persisted calldata.
+func DecodeCreateBatch(data []byte) (common.Address, *big.Int, uint8, uint8, [32]byte, bool, error) {
+	var nonce [32]byte
+	if len(data) < 4 {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	values, err := postageABI.Methods["createBatch"].Inputs.Unpack(data[4:])
+	if err != nil || len(values) != 6 {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	owner, ok := values[0].(common.Address)
+	if !ok {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	initial, ok := values[1].(*big.Int)
+	if !ok || initial.Sign() <= 0 {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	depth, ok := values[2].(uint8)
+	if !ok {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	bucket, ok := values[3].(uint8)
+	if !ok {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	n, ok := values[4].([32]byte)
+	if !ok {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	immutable, ok := values[5].(bool)
+	if !ok {
+		return common.Address{}, nil, 0, 0, nonce, false, errInvalidAmount
+	}
+	return owner, initial, depth, bucket, n, immutable, nil
+}

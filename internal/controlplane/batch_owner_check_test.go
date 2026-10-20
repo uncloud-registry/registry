@@ -132,10 +132,11 @@ func TestUpdateRegistrySettingsHookNilUnchanged(t *testing.T) {
 	}
 }
 
-// TestCreateRegistryRefusesBatchWhenHookConfigured proves a batch owned by the
-// registry's own key cannot exist before the registry does: with the hook
-// configured any non-empty batch creation is refused before any DB write.
-func TestCreateRegistryRefusesBatchWhenHookConfigured(t *testing.T) {
+// TestCreateRegistryIgnoresCreationBatchWhenHookConfigured proves the
+// creation-time batch argument is no longer part of the lifecycle: with the
+// ownership hook configured, creation still succeeds but persists no batch and
+// no bootstrap work, so a pre-purchase batch can never be smuggled in.
+func TestCreateRegistryIgnoresCreationBatchWhenHookConfigured(t *testing.T) {
 	w := newStampWorld(t)
 	w.service.Publisher = fakesPublisher()
 	w.service.BatchOwnerCheck = func(context.Context, int64, string) error { return nil }
@@ -145,19 +146,29 @@ func TestCreateRegistryRefusesBatchWhenHookConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list registries: %v", err)
 	}
-	_, err = w.service.CreateRegistry(ctx, w.registry.OwnerUserID, "hookslug", "hook.eth", false, "batch-x")
-	if err == nil {
-		t.Fatal("creating a registry with a batch while the hook is configured must be refused")
+	created, err := w.service.CreateRegistry(ctx, w.registry.OwnerUserID, "hookslug", "hook.eth", false, "batch-x")
+	if err != nil {
+		t.Fatalf("creation must succeed; the batch argument is ignored: %v", err)
 	}
-	if !errors.Is(err, errBatchNotOwned) {
-		t.Fatalf("error = %v, want the data-free errBatchNotOwned", err)
+	if created.Registry.DefaultStampBatchID != "" {
+		t.Fatalf("creation must not persist a batch, got %q", created.Registry.DefaultStampBatchID)
+	}
+	if created.Registry.ProvisioningState != LifecycleStateCreated {
+		t.Fatalf("creation state = %q, want created", created.Registry.ProvisioningState)
 	}
 	after, err := w.store.ListRegistries(ctx)
 	if err != nil {
 		t.Fatalf("list registries: %v", err)
 	}
-	if len(after) != len(before) {
-		t.Fatalf("no registry may be created, before=%d after=%d", len(before), len(after))
+	if len(after) != len(before)+1 {
+		t.Fatalf("exactly one registry must be created, before=%d after=%d", len(before), len(after))
+	}
+	var jobs int
+	if err := w.store.DB.QueryRow(`select count(*) from registry_publication_jobs where registry_id = ?`, created.Registry.ID).Scan(&jobs); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("creation must not enqueue publication jobs, got %d", jobs)
 	}
 }
 
@@ -172,5 +183,8 @@ func TestCreateRegistryHookNilStillCreates(t *testing.T) {
 	}
 	if created.Registry.ID == 0 {
 		t.Fatal("a registry must be created when the hook is nil")
+	}
+	if created.Registry.DefaultStampBatchID != "" || created.Registry.ProvisioningState != LifecycleStateCreated {
+		t.Fatalf("hook-nil creation must persist no batch and start created, got %+v", created.Registry)
 	}
 }

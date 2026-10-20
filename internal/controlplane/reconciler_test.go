@@ -140,11 +140,7 @@ func (h *provisioningHarness) advance(d time.Duration) { h.now = h.now.Add(d) }
 func (h *provisioningHarness) createRegistry(t *testing.T) CreatedRegistry {
 	t.Helper()
 	slug := fmt.Sprintf("reg%d", atomic.AddUint64(&reconcilerSeq, 1000))
-	created, err := h.service.CreateRegistry(context.Background(), h.ownerID, slug, slug+".eth", true, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
-	return created
+	return seedPublishingRegistry(t, h.store, h.service, h.ownerID, slug, slug+".eth", true, "batch-1")
 }
 
 func (h *provisioningHarness) runOnce(t *testing.T) {

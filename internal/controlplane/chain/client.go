@@ -469,6 +469,26 @@ func (c *Client) boolProperty(ctx context.Context, name string) (bool, error) {
 	return v, nil
 }
 
+// GasPrice reads the node's current gas price after verifying the endpoint
+// serves the configured chain.
+func (c *Client) GasPrice(ctx context.Context) (*big.Int, error) {
+	if err := c.verifyChain(ctx); err != nil {
+		return nil, err
+	}
+	raw, err := c.call(ctx, "eth_gasPrice", nil)
+	if err != nil {
+		return nil, err
+	}
+	v, err := parseQuantity(raw)
+	if err != nil {
+		return nil, err
+	}
+	if v.Sign() <= 0 {
+		return nil, ErrRPCBadResponse
+	}
+	return v, nil
+}
+
 func (c *Client) currentBlock(ctx context.Context) (uint64, error) {
 	raw, err := c.call(ctx, "eth_blockNumber", nil)
 	if err != nil {

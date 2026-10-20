@@ -67,11 +67,7 @@ func TestControlplaneOutboxStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	created, err := svc.CreateRegistry(ctx, owner.ID, "alice", "alice.registry.eth", true, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
-	_ = created
+	_ = seedPublishingRegistry(t, svc.Store, svc, owner.ID, "alice", "alice.registry.eth", true, "batch-1")
 	depth, age, err = svc.OutboxStats(ctx)
 	if err != nil {
 		t.Fatalf("outbox stats with pending jobs: %v", err)
@@ -228,10 +224,7 @@ func TestControlplaneReadyzFailsOnRequiredBeePublication(t *testing.T) {
 	}
 	failing := &Publisher{Documents: failingUploader{err: errors.New("bee unreachable")}, Feeds: svc.Publisher.Feeds, FeedsReader: svc.Publisher.FeedsReader}
 	svc.Publisher = failing
-	created, err := svc.CreateRegistry(context.Background(), owner.ID, "alice", "alice.registry.eth", true, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
+	created := seedPublishingRegistry(t, svc.Store, svc, owner.ID, "alice", "alice.registry.eth", true, "batch-1")
 	// Force the registry's existing required stamp publication to be
 	// immediately claimable (stale next-attempt) so the bee-publication
 	// component must really publish; CreateRegistry seeds one per kind.

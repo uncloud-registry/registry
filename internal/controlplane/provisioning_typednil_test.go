@@ -105,8 +105,8 @@ func TestTypedNilRunOnceFailsClosedNoPanicNoDbEffects(t *testing.T) {
 }
 
 // TestTypedNilCreateRegistryFailsClosedNoPanicNoDbEffects proves typed-nil
-// dependencies in EACH publisher slot (and the Store) make CreateRegistry fail
-// closed before key randomness or any DB write, with zero rows, no panic.
+// creation dependencies (Store and FeedKeys) fail closed before key randomness
+// or any DB write, with zero rows and no panic.
 func TestTypedNilCreateRegistryFailsClosedNoPanicNoDbEffects(t *testing.T) {
 	ctx := context.Background()
 	st := mustOpenFileStore(t, filepath.Join(t.TempDir(), "tn_create.db"))
@@ -115,26 +115,18 @@ func TestTypedNilCreateRegistryFailsClosedNoPanicNoDbEffects(t *testing.T) {
 		t.Fatalf("seed owner: %v", err)
 	}
 
-	validDoc := &memoryUploader{refs: map[string][]byte{}}
-	validFeed := &MemoryRegistryFeedStore{Feeds: map[string]string{}}
 	cases := []struct {
 		name string
 		svc  *Service
+		want error
 	}{
-		{"typed-nil Store", &Service{Store: typedNilStore(), Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com"}},
-		{"typed-nil publisher pointer", &Service{Store: st, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com",
-			FeedKeys: newTestFeedKeyCipher(t), Publisher: (*Publisher)(nil)}},
-		{"typed-nil documents", &Service{Store: st, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com",
-			FeedKeys: newTestFeedKeyCipher(t), Publisher: &Publisher{Documents: typedNilObjectStore(), Feeds: validFeed, FeedsReader: validFeed}}},
-		{"typed-nil feeds", &Service{Store: st, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com",
-			FeedKeys: newTestFeedKeyCipher(t), Publisher: &Publisher{Documents: validDoc, Feeds: typedNilFeedUpdater(), FeedsReader: validFeed}}},
-		{"typed-nil feeds reader", &Service{Store: st, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com",
-			FeedKeys: newTestFeedKeyCipher(t), Publisher: &Publisher{Documents: validDoc, Feeds: validFeed, FeedsReader: typedNilFeedResolver()}}},
+		{"typed-nil Store", &Service{Store: typedNilStore(), Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t)}, errProvisioningNotConfigured},
+		{"typed-nil FeedKeys", &Service{Store: st, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com", FeedKeys: (*FeedKeyCipher)(nil)}, errFeedKeyCipherNotConfigured},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if _, err := c.svc.CreateRegistry(ctx, seed.ID, "tnreg1", "tnreg1.eth", false, "batch-1"); !errors.Is(err, errProvisioningNotConfigured) {
-				t.Fatalf("expected errProvisioningNotConfigured, got %v", err)
+			if _, err := c.svc.CreateRegistry(ctx, seed.ID, "tnreg1", "tnreg1.eth", false, "batch-1"); !errors.Is(err, c.want) {
+				t.Fatalf("error = %v, want %v", err, c.want)
 			}
 		})
 	}

@@ -113,13 +113,7 @@ func newChunkProvisioningHarness(t *testing.T, path string) *chunkProvisioningHa
 // stamped with the registry's own key.
 func (h *chunkProvisioningHarness) createRegistry(t *testing.T, slug string) CreatedRegistry {
 	t.Helper()
-	created, err := h.service.CreateRegistry(context.Background(), h.ownerID, slug, slug+".eth", true, h.batch)
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
-	exp := time.Now().Add(24 * time.Hour)
-	insertStampBatch(t, h.store.DB, h.batchID, created.Registry.ID, 20, &exp)
-	return created
+	return seedPublishingRegistry(t, h.store, h.service, h.ownerID, slug, slug+".eth", true, h.batch)
 }
 
 // TestProvisioningChunkFeedMappingCompletes proves the REAL production resolver
@@ -252,10 +246,7 @@ func TestBootstrapStampCapabilityIsScoped(t *testing.T) {
 
 	// A second still-PROVISIONING registry (no stamp batch needed: every denial
 	// below happens before any stamp reservation).
-	other, err := h.service.CreateRegistry(ctx, h.ownerID, "chunkcap2", "chunkcap2.eth", true, h.batch)
-	if err != nil {
-		t.Fatalf("create second registry: %v", err)
-	}
+	other := seedPublishingRegistry(t, h.store, h.service, h.ownerID, "chunkcap2", "chunkcap2.eth", true, "chunkcap2")
 
 	// 1. An ordinary (external-shaped) context keeps the gate closed at the key
 	//    source itself.
@@ -282,10 +273,7 @@ func TestBootstrapStampCapabilityIsScoped(t *testing.T) {
 
 	// 4. A FAILED registry is denied even with a capability bound to its own ID:
 	//    only a still-provisioning registry may bootstrap-stamp.
-	failed, err := h.service.CreateRegistry(ctx, h.ownerID, "chunkcap3", "chunkcap3.eth", true, h.batch)
-	if err != nil {
-		t.Fatalf("create failed registry: %v", err)
-	}
+	failed := seedPublishingRegistry(t, h.store, h.service, h.ownerID, "chunkcap3", "chunkcap3.eth", true, "chunkcap3")
 	if err := h.store.MarkRegistryFailed(ctx, failed.Registry.ID); err != nil {
 		t.Fatalf("mark registry failed: %v", err)
 	}

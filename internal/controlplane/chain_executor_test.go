@@ -121,13 +121,14 @@ type fakeTransactionNetwork struct {
 	transactionErr   error
 	transactionCalls int
 
-	receiptCalls  int
-	receiptHook   func(int)
-	receiptErr    error
-	receiptStatus chain.ReceiptStatus
-	receiptBlock  uint64
-	receiptLogs   []types.Log
-	receiptHash   *common.Hash
+	receiptCalls         int
+	receiptHook          func(int)
+	receiptErr           error
+	receiptStatus        chain.ReceiptStatus
+	receiptStatusForCall func(int) chain.ReceiptStatus
+	receiptBlock         uint64
+	receiptLogs          []types.Log
+	receiptHash          *common.Hash
 }
 
 func (f *fakeTransactionNetwork) Broadcast(_ context.Context, raw []byte) error {
@@ -180,8 +181,12 @@ func (f *fakeTransactionNetwork) Receipt(_ context.Context, hash common.Hash) (R
 		}
 	}
 	hook := f.receiptHook
+	status := f.receiptStatus
+	if f.receiptStatusForCall != nil {
+		status = f.receiptStatusForCall(call)
+	}
 	state := ReceiptState{
-		Status:      f.receiptStatus,
+		Status:      status,
 		TxHash:      hash,
 		BlockNumber: f.receiptBlock,
 		Logs:        logs,

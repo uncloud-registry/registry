@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
-	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/uncloud-registry/registry/internal/auth"
@@ -187,86 +185,17 @@ func (s *Service) Login(ctx context.Context, email string, password string) (Use
 }
 
 func (s *Service) CreateRegistry(ctx context.Context, ownerUserID int64, slug string, ensName string, anonymousPull bool, defaultStampBatchID string) (CreatedRegistry, error) {
-	// Fail closed on dependencies BEFORE any key generation or DB write: a
-	// registry can only be created when the control plane can actually
-	// provision it (a Store to persist the outbox, a Publisher with a
-	// Documents object store, a Feeds updater, and feed read-back
-	// resolution). Otherwise it would silently enqueue a registry that sits
-	// provisioning forever. EVERY slot is validated with isNilDependency so a
-	// nil-capable typed nil (e.g. a (*t)(nil) in an interface slot, which
-	// `== nil` misses and which would panic on first use) is rejected too.
-	// This runs before generatePrivateKeyBytes and before any store call, so
-	// misconfiguration causes zero DB effects.
-	if isNilDependency(s.Store) || isNilDependency(s.Publisher) {
-		return CreatedRegistry{}, errProvisioningNotConfigured
-	}
-	if isNilDependency(s.Publisher.Documents) || isNilDependency(s.Publisher.Feeds) || isNilDependency(s.Publisher.FeedsReader) {
-		return CreatedRegistry{}, errProvisioningNotConfigured
-	}
-	if s.FeedKeys == nil {
-		return CreatedRegistry{}, errFeedKeyCipherNotConfigured
-	}
-	// A batch owned by the registry's own key cannot exist before the registry
-	// does, so in chunk mode (hook configured) a non-empty creation batch is
-	// refused before any key generation or DB write. The error is data-free.
-	if s.BatchOwnerCheck != nil && defaultStampBatchID != "" {
-		return CreatedRegistry{}, errBatchNotOwned
-	}
-	// The signing key is born as mutable bytes owned by this frame; it is
-	// wiped (defer) after the store has sealed it. It is never stringified.
-	priv, err := generatePrivateKeyBytes()
-	if err != nil {
-		return CreatedRegistry{}, err
-	}
-	defer zeroBytes(priv)
-	key, err := ethcrypto.ToECDSA(priv)
-	if err != nil {
-		return CreatedRegistry{}, err
-	}
-	host := slug + "." + s.RegistryDomain
-	registry := Registry{
-		Slug:                slug,
-		Host:                host,
-		ENSName:             ensName,
-		OwnerUserID:         ownerUserID,
-		FeedOwnerAddress:    strings.ToLower(ethcrypto.PubkeyToAddress(key.PublicKey).Hex()),
-		DefaultStampBatchID: defaultStampBatchID,
-		AnonymousPull:       anonymousPull,
-	}
-
-	// Build the two deterministic default-deny bootstrap policy documents and
-	// canonically encode them as the durable outbox payloads. This happens
-	// BEFORE the store call so the payloads are fixed at creation time and the
-	// reconciler uploads byte-identical copies on retries. Documents never
-	// contain secret key material (owner address and role actors only).
-	authPayload, err := canonicalJSON(buildAuthPolicyDocument(registry, nil))
-	if err != nil {
-		return CreatedRegistry{}, err
-	}
-	stampPayload, err := canonicalJSON(buildStampPolicyDocument(registry, nil))
-	if err != nil {
-		return CreatedRegistry{}, err
-	}
-
-	// One local transaction inserts the registry (provisioning), the owner
-	// membership, and both durable bootstrap jobs. The feed-owner key is
-	// encrypted inside that transaction bound to the row's ID and owner.
-	// Nothing is published externally here: creation returns 'provisioning'
-	// with the deterministic feed refs, never a claim of published bootstrap
-	// references.
-	created, err := s.Store.CreateProvisionedRegistry(ctx, registry, s.FeedKeys, priv, authPayload, stampPayload)
-	if err != nil {
-		return CreatedRegistry{}, err
-	}
-	return CreatedRegistry{
-		Registry: created,
-		State:    ProvisioningStateProvisioning,
-		Bootstrap: BootstrapPublication{
-			FeedOwnerAddress: created.FeedOwnerAddress,
-			AuthPolicyFeed:   authPolicyFeedRef(created),
-			StampPolicyFeed:  stampPolicyFeedRef(created),
-		},
-	}, nil
+	// Legacy creation entry point. A creation-time batch is no longer part of
+	// the lifecycle: the batch is purchased after funds are observed and the
+	// registry reaches buying. The argument is retained for source
+	// compatibility and deliberately ignored. Callers that need an explicit
+	// quote use CreateRegistryWithQuote.
+	_ = defaultStampBatchID
+	return s.CreateRegistryWithQuote(ctx, ownerUserID, slug, ensName, anonymousPull, RegistryQuoteInputs{
+		SizeBytes:    1 << 30,
+		DurationDays: 30,
+		Redundancy:   "medium",
+	})
 }
 
 // canonicalJSON marshals a policy document to its deterministic canonical JSON.

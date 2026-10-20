@@ -84,6 +84,11 @@ func TestUIProvisioningStateAndAsyncCopyRendered(t *testing.T) {
 		t.Fatalf("expected created=1 flash on redirect, got %s", loc)
 	}
 	regID := strings.Split(strings.TrimPrefix(loc, "/ui/registries/"), "?")[0]
+	regIDNum, err := strconv.ParseInt(regID, 10, 64)
+	if err != nil {
+		t.Fatalf("parse registry id: %v", err)
+	}
+	advanceLifecycleToPublishing(t, store, regIDNum, "snapshot-A")
 
 	get := func(path string) string {
 		gr, _ := http.NewRequest(http.MethodGet, server.URL+path, nil)
@@ -142,11 +147,11 @@ func TestUIProvisioningStateAndAsyncCopyRendered(t *testing.T) {
 	if err := store.DB.QueryRow(`select id from users where email = 'alice@example.com'`).Scan(&ownerID); err != nil {
 		t.Fatalf("read owner id: %v", err)
 	}
-	created2, err := service.CreateRegistry(context.Background(), ownerID, "provui_failed", "provui_failed.eth", false, "snapshot-B")
+	created2, err := service.CreateRegistryWithQuote(context.Background(), ownerID, "provui_failed", "provui_failed.eth", false, RegistryQuoteInputs{SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "medium"})
 	if err != nil {
 		t.Fatalf("create failed-state registry: %v", err)
 	}
-	reg2 := created2.Registry
+	reg2, _ := advanceLifecycleToPublishing(t, store, created2.Registry.ID, "snapshot-B")
 	// Seed a distinctive internal last_error on a job, then mark failed.
 	if _, err := store.DB.Exec(`update registry_publication_jobs set last_error = ? where registry_id = ?`,
 		"feed resolution mismatch: sw$(0xTHE-SECRET-INTERNAL) +0012", reg2.ID); err != nil {

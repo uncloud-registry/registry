@@ -84,11 +84,7 @@ func (h *hardHarness) advance(d time.Duration) { h.now = h.now.Add(d) }
 func (h *hardHarness) createRegistry(t *testing.T) CreatedRegistry {
 	t.Helper()
 	slug := fmt.Sprintf("hardreg%d", atomic.AddUint64(&reconcilerSeq, 2000))
-	created, err := h.service.CreateRegistry(context.Background(), h.ownerID, slug, slug+".eth", true, "batch-1")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
-	return created
+	return seedPublishingRegistry(t, h.store, h.service, h.ownerID, slug, slug+".eth", true, "batch-1")
 }
 
 // installJobPersistAbort installs a BEFORE UPDATE trigger on
@@ -415,25 +411,32 @@ func TestRunOnceConfigErrorNeverPanicsAndTouchesNothing(t *testing.T) {
 	}
 }
 
-// TestCreateRegistryFailsClosedWithoutPublisherZeroDbEffects proves creation
-// rejects before key generation or any registry write when provisioning
-// dependencies are missing.
-func TestCreateRegistryFailsClosedWithoutPublisherZeroDbEffects(t *testing.T) {
+// TestCreateRegistryWithoutPublisherCreatesIdentityOnly proves creation no
+// longer requires a Publisher: it writes only the registry, owner membership,
+// and encrypted key, leaving a created registry with no batch or outbox work.
+func TestCreateRegistryWithoutPublisherCreatesIdentityOnly(t *testing.T) {
 	ctx := context.Background()
 	store := mustOpenFileStore(t, filepath.Join(t.TempDir(), "create_fail.db"))
-	svc := &Service{Store: store, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com"}
+	svc := &Service{Store: store, Tokens: newTestSessionManager(t), RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t)}
 	user, _, err := svc.RegisterUser(ctx, "owner@example.com", "password123")
 	if err != nil {
 		t.Fatalf("register owner: %v", err)
 	}
 
-	if _, err := svc.CreateRegistry(ctx, user.ID, "alice", "alice.eth", false, "batch-1"); !errors.Is(err, errProvisioningNotConfigured) {
-		t.Fatalf("expected errProvisioningNotConfigured for a Publisher-less service, got %v", err)
+	created, err := svc.CreateRegistry(ctx, user.ID, "alice", "alice.eth", false, "batch-1")
+	if err != nil {
+		t.Fatalf("publisher-less creation must succeed: %v", err)
 	}
-	// No registry, membership, job — and no feed key material — was written.
-	for _, table := range []string{"registries", "registry_memberships", "registry_publication_jobs"} {
-		if n := countRows(t, store.DB, table); n != 0 {
-			t.Fatalf("fail-closed creation must not write to %s, got %d rows", table, n)
+	if created.State != LifecycleStateCreated || created.Registry.DefaultStampBatchID != "" {
+		t.Fatalf("creation = %+v, want created with no batch", created)
+	}
+	for _, table := range []string{"registries", "registry_memberships", "registry_publication_jobs", "stamp_batches"} {
+		want := 1
+		if table == "registry_publication_jobs" || table == "stamp_batches" {
+			want = 0
+		}
+		if n := countRows(t, store.DB, table); n != want {
+			t.Fatalf("%s rows = %d, want %d", table, n, want)
 		}
 	}
 }
@@ -573,11 +576,9 @@ func TestProvisioningSettingsGateStaleBootstrapCannotReenableAnonymousOrOldStamp
 
 	// Registry born anonymous=false with stamp snapshot-A.
 	slug := fmt.Sprintf("gate%d", atomic.AddUint64(&reconcilerSeq, 3000))
-	created, err := h.service.CreateRegistry(ctx, owner, slug, slug+".eth", false, "snapshot-A")
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
+	created := seedPublishingRegistry(t, h.store, h.service, owner, slug, slug+".eth", false, "snapshot-A")
 	regID := created.Registry.ID
+	initialBatch := created.Registry.DefaultStampBatchID
 
 	// While provisioning, settings changes are REJECTED and untouched.
 	if _, err := h.service.UpdateRegistrySettings(ctx, owner, regID, true, "snapshot-B"); !errors.Is(err, errRegistryNotReady) {
@@ -587,7 +588,7 @@ func TestProvisioningSettingsGateStaleBootstrapCannotReenableAnonymousOrOldStamp
 	if err != nil {
 		t.Fatalf("find registry: %v", err)
 	}
-	if reg.AnonymousPull || reg.DefaultStampBatchID != "snapshot-A" {
+	if reg.AnonymousPull || reg.DefaultStampBatchID != initialBatch {
 		t.Fatalf("rejected settings change must leave the registry untouched, got %+v", reg)
 	}
 
@@ -612,10 +613,7 @@ func TestProvisioningSettingsGateStaleBootstrapCannotReenableAnonymousOrOldStamp
 	// (registry already ready) or is fully rejected (still provisioning) —
 	// never a partial/stale re-enable while the registry is non-ready.
 	slug2 := fmt.Sprintf("gate2%d", atomic.AddUint64(&reconcilerSeq, 3000))
-	created2, err := h.service.CreateRegistry(ctx, owner, slug2, slug2+".eth", false, "snapshot-A")
-	if err != nil {
-		t.Fatalf("create second registry: %v", err)
-	}
+	created2 := seedPublishingRegistry(t, h.store, h.service, owner, slug2, slug2+".eth", false, "snapshot-A2")
 	regID2 := created2.Registry.ID
 
 	var wg sync.WaitGroup
