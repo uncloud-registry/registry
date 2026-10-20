@@ -1701,6 +1701,39 @@ func hardenedV22PublicationJobsTableSQL(name string) string {
 	return strings.Replace(sql, "(kind = 'stamp'", repoArm, 1)
 }
 
+// v22RepoIndexJobPayloadInvalidCond is the exact-key, empty-repos, and
+// cross-table registry-host invariant for a repo-index outbox payload. It is
+// used by the v22 insert/update triggers because SQLite CHECK constraints
+// cannot use json_each or read the referenced registries row.
+func v22RepoIndexJobPayloadInvalidCond(row string) string {
+	return fmt.Sprintf(`json_valid(%[1]s.payload_json) = 0
+		or (select count(*) from json_each(%[1]s.payload_json)) <> 3
+		or exists (select 1 from json_each(%[1]s.payload_json) where key not in ('version','registry','repos'))
+		or json_type(%[1]s.payload_json, '$.version') is not 'integer'
+		or json_extract(%[1]s.payload_json, '$.version') is not 1
+		or json_type(%[1]s.payload_json, '$.registry') is not 'text'
+		or json_extract(%[1]s.payload_json, '$.registry') is not (select host from registries where id = %[1]s.registry_id)
+		or json_type(%[1]s.payload_json, '$.repos') is not 'object'
+		or exists (select 1 from json_each(%[1]s.payload_json, '$.repos'))`, row)
+}
+
+// v22RepoIndexJobInsertTriggerSQL and v22RepoIndexJobUpdateTriggerSQL freeze
+// the repo-index payload invariant at both DIRECT INSERT and UPDATE boundaries.
+// They are installed by migration 22 after the outbox rebuild.
+var v22RepoIndexJobInsertTriggerSQL = `CREATE TRIGGER registry_publication_jobs_repo_index_insert before insert on registry_publication_jobs
+	for each row
+	begin
+		select raise(abort, 'repo-index payload must be the canonical empty index for its registry')
+		where new.kind = 'repo-index' and (` + v22RepoIndexJobPayloadInvalidCond("new") + `);
+	end`
+
+var v22RepoIndexJobUpdateTriggerSQL = `CREATE TRIGGER registry_publication_jobs_repo_index_update before update on registry_publication_jobs
+	for each row
+	begin
+		select raise(abort, 'repo-index payload must be the canonical empty index for its registry')
+		where new.kind = 'repo-index' and (` + v22RepoIndexJobPayloadInvalidCond("new") + `);
+	end`
+
 // installProvisioningOutboxJobInvariantsV8 is migration 8's body. It
 // atomically rebuilds registry_publication_jobs around the hardened v8 schema,
 // validating and converting every existing v7 row in Go: each RFC3339/RFC3339Nano
@@ -2506,6 +2539,14 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	}
 	if _, err := tx.ExecContext(ctx, `alter table registry_publication_jobs_new rename to registry_publication_jobs`); err != nil {
 		return fmt.Errorf("migration 22: rename v22 jobs table: %w", err)
+	}
+	for _, triggerSQL := range []string{
+		v22RepoIndexJobInsertTriggerSQL,
+		v22RepoIndexJobUpdateTriggerSQL,
+	} {
+		if _, err := tx.ExecContext(ctx, triggerSQL); err != nil {
+			return fmt.Errorf("migration 22: install repo-index job guard trigger: %w", err)
+		}
 	}
 
 	// 9. Chain operations ledger.

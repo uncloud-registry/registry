@@ -314,7 +314,7 @@ func (s *Store) RetryRegistryLifecycle(ctx context.Context, registryID int64) er
 		nowNanos := timeToNanos(now)
 		_, err = c.ExecContext(ctx, `update registry_publication_jobs
 			set state = ?, attempts = 0, next_attempt_at = ?, claimed_until = null,
-				claimed_by = '', last_error = '', completed_at = null
+				claimed_by = '', last_error = '', feed_ref = '', completed_at = null
 			where registry_id = ? and state <> ? and kind in (?, ?, ?)`,
 			PublicationStatePending, nowNanos, registryID, PublicationStateSucceeded,
 			PublicationKindAuth, PublicationKindStamp, PublicationKindRepoIndex)

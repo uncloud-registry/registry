@@ -203,6 +203,17 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return nil
 	}
 
+	// A repo-index payload is independently validated before ANY external
+	// write. The database enforces the same invariant, but a bypassed/corrupt
+	// outbox row must never upload or publish an arbitrary index: the document
+	// must decode under the strict spec contract, name this exact registry, and
+	// contain no repositories (bootstrap publishes only the empty base index).
+	if job.Kind == PublicationKindRepoIndex {
+		if err := validateBootstrapRepoIndexPayload(reg, job.PayloadJSON); err != nil {
+			return r.failRetryable(ctx, job, worker, now, "repo-index payload invalid")
+		}
+	}
+
 	// Stages 1 and 2 are the control plane's OWN bootstrap publication. The
 	// registry is still 'provisioning' by construction here (it is marked ready
 	// only after all three jobs complete verified read-back, further below), so the
@@ -310,25 +321,24 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return nil
 	}
 
-	// The bootstrap repo-index publication is the confirmed index head. Record
-	// it before completing the job so the first repository addition can prove
-	// its read-modify-write base instead of treating the bootstrap index as a
-	// foreign/stale head. A crash after this durable record is harmless: the
-	// job retry re-verifies and re-records the same head.
+	// Completing a repo-index job confirms its head and marks the job
+	// succeeded in ONE ownership-fenced transaction. A separate confirm would
+	// let a reclaimed/cancelled worker overwrite durable head state before the
+	// completion guard noticed it had lost the claim.
+	var completeErr error
 	if job.Kind == PublicationKindRepoIndex {
-		if err := r.Store.ConfirmRepoIndexHead(ctx, job.RegistryID, feed, job.ObjectRef); err != nil {
-			return fmt.Errorf("reconcile: record repo-index head: %w", err)
-		}
+		completeErr = r.Store.CompleteRepoIndexPublicationJob(ctx, job.ID, worker, job.RegistryID, feed, job.ObjectRef, now)
+	} else {
+		completeErr = r.Store.CompletePublicationJob(ctx, job.ID, worker, now)
 	}
-
-	if err := r.Store.CompletePublicationJob(ctx, job.ID, worker, now); err != nil {
-		if errors.Is(err, errLostClaim) {
+	if completeErr != nil {
+		if errors.Is(completeErr, errLostClaim) {
 			// The claim was legitimately lost: the job was terminally cancelled
 			// by its registry's failure, or reclaimed by a newer worker. Stop
 			// without reporting completion; this is not a fatal condition.
 			return nil
 		}
-		return fmt.Errorf("reconcile: complete job: %w", err)
+		return fmt.Errorf("reconcile: complete job: %w", completeErr)
 	}
 
 	// A registry is 'ready' only when all three canonical bootstrap jobs are succeeded.
@@ -372,7 +382,7 @@ func (r *Reconciler) failRetryable(ctx context.Context, job PublicationJob, work
 // persist. It never propagates raw external error text.
 func sanitizeFailureClass(class string) string {
 	switch class {
-	case "upload failed", "feed update failed", "feed resolution mismatch", "read-back mismatch":
+	case "upload failed", "feed update failed", "feed resolution mismatch", "read-back mismatch", "repo-index payload invalid":
 		return class
 	default:
 		return fmt.Sprintf("publication failed (%s)", truncate(class, 40))
@@ -384,6 +394,23 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// validateBootstrapRepoIndexPayload applies the same strict decoder contract as
+// the read path, plus the bootstrap-only constraints: the document names the
+// exact registry being provisioned and its repository map is empty.
+func validateBootstrapRepoIndexPayload(reg Registry, payload []byte) error {
+	doc, err := spec.DecodeRepoIndexDocument(payload)
+	if err != nil {
+		return err
+	}
+	if doc.Registry != reg.Host {
+		return errors.New("repo-index document registry mismatch")
+	}
+	if len(doc.Repos) != 0 {
+		return errors.New("repo-index bootstrap document must have no repositories")
+	}
+	return nil
 }
 
 // feedRefForJob returns the exact deterministic feed reference for a canonical

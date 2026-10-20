@@ -435,6 +435,69 @@ func (s *Store) CompletePublicationJob(ctx context.Context, jobID int64, worker 
 		 where id = ? and state = 'claimed' and claimed_by = ?`, timeToNanos(now))
 }
 
+// CompleteRepoIndexPublicationJob atomically confirms the bootstrap
+// repo-index head and completes that exact claimed job in one write
+// transaction. Every identity is checked inside the transaction: job id,
+// worker claim, repo-index kind, registry/feed/object refs, and the registry
+// still being in the publishing state. Any mismatch, reclaim, cancellation, or
+// registry failure returns errLostClaim with neither the head nor the job
+// changed. The reconciler uses this operation instead of separate confirm +
+// complete calls so a stale worker can never overwrite durable head state.
+func (s *Store) CompleteRepoIndexPublicationJob(ctx context.Context, jobID int64, worker string, registryID int64, feed, objectRef string, now time.Time) error {
+	if jobID <= 0 || worker == "" || registryID <= 0 || feed == "" || objectRef == "" {
+		return errLostClaim
+	}
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var gotRegistry int64
+		var kind, state, claimedBy, feedRef, storedObject string
+		err := c.QueryRowContext(ctx, `select registry_id, kind, state, claimed_by, feed_ref, object_ref
+			from registry_publication_jobs where id = ?`, jobID).
+			Scan(&gotRegistry, &kind, &state, &claimedBy, &feedRef, &storedObject)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errLostClaim
+		}
+		if err != nil {
+			return err
+		}
+		if gotRegistry != registryID || kind != PublicationKindRepoIndex ||
+			state != PublicationStateClaimed || claimedBy != worker ||
+			feedRef != feed || storedObject != objectRef {
+			return errLostClaim
+		}
+		var provisioningState string
+		err = c.QueryRowContext(ctx, `select provisioning_state from registries where id = ?`, registryID).Scan(&provisioningState)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errLostClaim
+		}
+		if err != nil {
+			return err
+		}
+		if provisioningState != ProvisioningStateProvisioning {
+			return errLostClaim
+		}
+		res, err := c.ExecContext(ctx, `update registry_publication_jobs
+			set state = 'succeeded', completed_at = ?, claimed_by = '', claimed_until = null
+			where id = ? and state = 'claimed' and claimed_by = ?
+			  and kind = ? and registry_id = ? and feed_ref = ? and object_ref = ?`,
+			timeToNanos(now), jobID, worker, PublicationKindRepoIndex, registryID, feed, objectRef)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errLostClaim
+		}
+		_, err = c.ExecContext(ctx, `insert into feed_created (registry_id, topic, state, reference, created_at)
+			values (?, ?, 'done', ?, ?)
+			on conflict(registry_id, topic) do update set reference = excluded.reference`,
+			registryID, feed+repoIndexHeadSuffix, objectRef, now.UTC().Format(time.RFC3339))
+		return err
+	})
+}
+
 // FailPublicationJob registers a retryable failure for a claimed job: it
 // increments the attempt count, schedules the next attempt with bounded
 // exponential backoff, and applies the terminal rule (state becomes 'failed'

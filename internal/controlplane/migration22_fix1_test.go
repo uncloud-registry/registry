@@ -12,7 +12,7 @@ import (
 const (
 	fix1AuthPayload  = `{"version":1,"defaultAccess":"deny","defaultRepo":{"pull":[],"push":[]},"repos":{}}`
 	fix1StampPayload = `{"version":1,"defaultPolicy":{"batchID":"batch-1","allowPushFor":[]},"repos":{}}`
-	fix1RepoPayload  = `{"version":1,"registry":"repo.example.test","repos":{}}`
+	fix1RepoPayload  = `{"version":1,"registry":"repo-index-schema.example.test","repos":{}}`
 )
 
 func TestMigration22Fix1AcceptsCanonicalRepoIndexJob(t *testing.T) {

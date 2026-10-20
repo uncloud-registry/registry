@@ -94,6 +94,8 @@ func TestMigration22FreshSchema(t *testing.T) {
 		"registry_memberships_role_projection_guard",
 		"registry_invites_role_projection_guard",
 		"registry_invites_delivery_guard",
+		"registry_publication_jobs_repo_index_insert",
+		"registry_publication_jobs_repo_index_update",
 	} {
 		if sqliteObjectCount(t, db, "trigger", trig) != 1 {
 			t.Fatalf("expected trigger %s to be installed by migration 22", trig)
