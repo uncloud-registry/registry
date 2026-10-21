@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -318,6 +319,9 @@ func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address,
 	if total.BitLen() > 256 {
 		return TopUpPricing{}, ErrStorageInvalid
 	}
+	if approveGas > math.MaxUint64-topUpGas {
+		return TopUpPricing{}, ErrStorageInvalid
+	}
 	gas := new(big.Int).SetUint64(approveGas + topUpGas)
 	gas.Mul(gas, new(big.Int).Set(gasPrice))
 	gas.Mul(gas, big.NewInt(int64(10000+s.GasMarginBPS)))
@@ -410,7 +414,8 @@ func (s *Service) topUpPrice(ctx context.Context, reg Registry, batch RegistrySt
 		pricing.LastPrice == nil || pricing.LastPrice.Sign() <= 0 ||
 		pricing.ApproveGas == 0 || pricing.TopUpGas == 0 ||
 		pricing.GasFeeCap == nil || pricing.GasFeeCap.Sign() <= 0 ||
-		pricing.GasTipCap == nil || pricing.GasTipCap.Sign() <= 0 {
+		pricing.GasTipCap == nil || pricing.GasTipCap.Sign() <= 0 ||
+		pricing.ApproveGas > math.MaxUint64-pricing.TopUpGas {
 		return TopUpPricing{}, ErrStorageUnavailable
 	}
 	if pricing.ValidUntil.IsZero() || !pricing.ValidUntil.After(s.storageNow()) {
@@ -507,45 +512,37 @@ func operationDTO(op ChainOperation) Operation {
 }
 
 type storageTopUpCall struct {
-	done    chan struct{}
-	op      Operation
-	err     error
-	expires time.Time
+	done chan struct{}
+	op   Operation
+	err  error
 }
 
-// topUpCall coalesces requests while one is in flight and replays a successful
-// result until its quote window ends. There is no client idempotency key in the
-// frozen start body, so the quote lifetime is the defensible duplicate window.
+// topUpCall coalesces only concurrent in-flight starts. It never replays a
+// completed top-up: the durable row is the authority, and once finish removes
+// the call a later request becomes a new logical top-up.
 func (s *Service) topUpCall(key string) (*storageTopUpCall, bool) {
-	for {
-		call := &storageTopUpCall{done: make(chan struct{})}
-		actual, loaded := s.topUpCalls.LoadOrStore(key, call)
-		if !loaded {
-			return call, true
-		}
-		existing := actual.(*storageTopUpCall)
-		<-existing.done
-		if existing.err == nil && s.storageNow().Before(existing.expires) {
-			return existing, false
-		}
-		s.topUpCalls.CompareAndDelete(key, existing)
+	call := &storageTopUpCall{done: make(chan struct{})}
+	actual, loaded := s.topUpCalls.LoadOrStore(key, call)
+	if !loaded {
+		return call, true
 	}
+	existing := actual.(*storageTopUpCall)
+	<-existing.done
+	return existing, false
 }
 
-func (s *Service) finishTopUpCall(key string, call *storageTopUpCall, op Operation, err error, expires time.Time) {
-	call.op, call.err, call.expires = op, err, expires
-	if err != nil {
-		s.topUpCalls.CompareAndDelete(key, call)
-	}
+func (s *Service) finishTopUpCall(key string, call *storageTopUpCall, op Operation, err error) {
+	call.op, call.err = op, err
+	s.topUpCalls.CompareAndDelete(key, call)
 	close(call.done)
 }
 
-// StartTopUp re-quotes at the head, checks the owner's balances, then executes
-// approve followed by topUp through the ONE durable executor. Concurrent
-// identical starts coalesce onto the same call instead of reserving a second
-// operation. The duration is extended forward-only only after a confirmed
-// receipt.
-func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batchID string, req TopUpStartRequest) (Operation, error) {
+// StartTopUp resumes or creates ONE durable logical top-up. The quote accepted
+// on the first call is persisted with the intent; a crash/retry reuses that
+// exact request instead of re-pricing into different calldata. The duration is
+// applied as max(existing expiry, now) + duration only after a confirmed topUp,
+// and the resulting expiry is persisted before the intent is completed.
+func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batchID string, req TopUpStartRequest) (result Operation, err error) {
 	reg, err := s.requireAdmin(ctx, userID, registryID)
 	if err != nil {
 		return Operation{}, err
@@ -564,7 +561,7 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 	if batch.ExpiresAt != nil && !batch.ExpiresAt.After(s.storageNow()) {
 		return Operation{}, ErrStorageBatchExpired
 	}
-	if isNilDependency(s.ChainExecutor) {
+	if isNilDependency(s.ChainExecutor) || isNilDependency(s.Store) {
 		return Operation{}, ErrStorageNotConfigured
 	}
 
@@ -573,57 +570,128 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 	if !leader {
 		return call.op, call.err
 	}
+	defer func() { s.finishTopUpCall(key, call, result, err) }()
+
 	// Serialise chain-writing storage operations in this process. The executor
 	// coalesces at step granularity, so two different top-ups must never overlap
 	// or the second could join the first's approve/topUp transaction.
 	s.storageWriteMu.Lock()
 	defer s.storageWriteMu.Unlock()
 
-	var op ChainOperation
-	var pricing TopUpPricing
-	defer func() { s.finishTopUpCall(key, call, operationDTO(op), err, pricing.ValidUntil) }()
-
-	pricing, err = s.topUpPrice(ctx, reg, batch, req.Days)
+	now := s.storageNow()
+	row, found, err := s.Store.FindActiveStorageTopUp(ctx, registryID, id, req.Days)
 	if err != nil {
-		return Operation{}, err
+		return Operation{}, ErrStorageUnavailable
 	}
-	if s.Funding != nil {
-		balances, err := s.Funding.Balances(ctx, common.HexToAddress(reg.FeedOwnerAddress))
-		if err != nil || balances.BZZ == nil || balances.Native == nil ||
-			balances.BZZ.Cmp(pricing.TotalBZZ) < 0 || balances.Native.Cmp(pricing.NativeGasCost) < 0 {
+	if !found {
+		pricing, err := s.topUpPrice(ctx, reg, batch, req.Days)
+		if err != nil {
+			return Operation{}, err
+		}
+		if s.Funding != nil {
+			balances, err := s.Funding.Balances(ctx, common.HexToAddress(reg.FeedOwnerAddress))
+			if err != nil || balances.BZZ == nil || balances.Native == nil ||
+				balances.BZZ.Cmp(pricing.TotalBZZ) < 0 || balances.Native.Cmp(pricing.NativeGasCost) < 0 {
+				return Operation{}, ErrStorageUnavailable
+			}
+		}
+		intent := StorageTopUp{
+			RegistryID: registryID,
+			BatchID:    id,
+			Days:       req.Days,
+			Stage:      storageTopUpStageQuoted,
+			Pricing:    pricing,
+		}
+		row, err = s.Store.CreateOrResumeStorageTopUp(ctx, intent, now)
+		if err != nil {
 			return Operation{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterTopUpPersist != nil {
+			if err := s.StorageAfterTopUpPersist(); err != nil {
+				return Operation{}, err
+			}
 		}
 	}
 
-	fence := s.stampBatchFence(registryID, id)
-	approved, err := s.ChainExecutor.ExecuteApproveFenced(ctx, registryID, ChainOperationKindTopUp, ApproveRequest{
-		Spender:   s.ChainExecutor.postageContract,
-		Amount:    new(big.Int).Set(pricing.TotalBZZ),
-		GasLimit:  pricing.ApproveGas,
-		GasFeeCap: new(big.Int).Set(pricing.GasFeeCap),
-		GasTipCap: new(big.Int).Set(pricing.GasTipCap),
-	}, fence)
-	if err != nil {
-		return Operation{}, err
+	if row.Stage == storageTopUpStageQuoted {
+		approved, err := s.ChainExecutor.ExecuteApproveFenced(ctx, registryID, ChainOperationKindTopUp, ApproveRequest{
+			Spender:   s.ChainExecutor.postageContract,
+			Amount:    new(big.Int).Set(row.Pricing.TotalBZZ),
+			GasLimit:  row.Pricing.ApproveGas,
+			GasFeeCap: new(big.Int).Set(row.Pricing.GasFeeCap),
+			GasTipCap: new(big.Int).Set(row.Pricing.GasTipCap),
+		}, s.stampBatchFence(registryID, id))
+		if err != nil {
+			if chainFailureTerminal(err) {
+				_ = s.Store.FailStorageTopUp(ctx, row.ID, s.storageNow())
+			}
+			return Operation{}, err
+		}
+		if approved.Status != ChainOperationStatusConfirmed {
+			return Operation{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterTopUpApprove != nil {
+			if err := s.StorageAfterTopUpApprove(); err != nil {
+				return Operation{}, err
+			}
+		}
+		if err := s.Store.MarkStorageTopUpApproved(ctx, row.ID, approved.ID, s.storageNow()); err != nil {
+			return Operation{}, ErrStorageUnavailable
+		}
+		row.Stage = storageTopUpStageApproved
 	}
-	if approved.Status != ChainOperationStatusConfirmed {
+
+	if row.Stage == storageTopUpStageApproved {
+		op, err := s.ChainExecutor.ExecuteTopUp(ctx, registryID, TopUpRequest{
+			BatchID:        id,
+			AmountPerChunk: new(big.Int).Set(row.Pricing.AmountPerChunk),
+			GasLimit:       row.Pricing.TopUpGas,
+			GasFeeCap:      new(big.Int).Set(row.Pricing.GasFeeCap),
+			GasTipCap:      new(big.Int).Set(row.Pricing.GasTipCap),
+		})
+		if err != nil {
+			if chainFailureTerminal(err) {
+				_ = s.Store.FailStorageTopUp(ctx, row.ID, s.storageNow())
+			}
+			return Operation{}, err
+		}
+		if op.Status != ChainOperationStatusConfirmed {
+			return Operation{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterTopUpConfirm != nil {
+			if err := s.StorageAfterTopUpConfirm(); err != nil {
+				return Operation{}, err
+			}
+		}
+		target, err := s.Store.ConfirmStorageTopUp(ctx, row.ID, op.ID, row.Days, s.storageNow())
+		if err != nil {
+			return Operation{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterTopUpExpiry != nil {
+			if err := s.StorageAfterTopUpExpiry(); err != nil {
+				return Operation{}, err
+			}
+		}
+		if err := s.Store.ExtendStampBatchExpiry(ctx, registryID, id, target); err != nil {
+			return Operation{}, ErrStorageUnavailable
+		}
+		if err := s.Store.CompleteStorageTopUp(ctx, row.ID, s.storageNow()); err != nil {
+			return Operation{}, ErrStorageUnavailable
+		}
+		return operationDTO(op), nil
+	}
+
+	if row.Stage != storageTopUpStageConfirmed || row.ResultingExpiryAt == nil || row.TopUpOperationID == nil {
 		return Operation{}, ErrStorageUnavailable
 	}
-	op, err = s.ChainExecutor.ExecuteTopUp(ctx, registryID, TopUpRequest{
-		BatchID:        id,
-		AmountPerChunk: new(big.Int).Set(pricing.AmountPerChunk),
-		GasLimit:       pricing.TopUpGas,
-		GasFeeCap:      new(big.Int).Set(pricing.GasFeeCap),
-		GasTipCap:      new(big.Int).Set(pricing.GasTipCap),
-	})
-	if err != nil {
-		return Operation{}, err
-	}
-	if op.Status != ChainOperationStatusConfirmed {
+	if err := s.Store.ExtendStampBatchExpiry(ctx, registryID, id, *row.ResultingExpiryAt); err != nil {
 		return Operation{}, ErrStorageUnavailable
 	}
-	target := s.storageNow().Add(time.Duration(req.Days) * 24 * time.Hour)
-	if err := s.Store.ExtendStampBatchExpiry(ctx, registryID, id, target); err != nil {
+	if err := s.Store.CompleteStorageTopUp(ctx, row.ID, s.storageNow()); err != nil {
+		return Operation{}, ErrStorageUnavailable
+	}
+	op, err := s.Store.GetChainOperation(ctx, *row.TopUpOperationID)
+	if err != nil {
 		return Operation{}, ErrStorageUnavailable
 	}
 	return operationDTO(op), nil
@@ -659,11 +727,24 @@ func validRepositoryMode(mode string) bool {
 	return mode == "management" || mode == "dedicated"
 }
 
+var storageRepositoryNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+func repositoryCreateMatchesRequest(row RepositoryCreate, req RepositoryCreateRequest) bool {
+	if row.Mode != req.Mode {
+		return false
+	}
+	if req.Mode == "management" {
+		return true
+	}
+	return row.SizeBytes == req.SizeBytes && row.DurationDays == req.DurationDays && row.Redundancy == req.Redundancy
+}
+
 // CreateRepository explicitly creates a repository index entry. Management uses
-// the registry's default batch and performs no chain write. Dedicated re-prices,
-// buys an owned immutable batch through the durable executor, persists the
-// batch, and only then writes the index entry. Admin and maintainer may create;
-// writer and reader may not.
+// the registry's default batch and performs no chain write. Dedicated reserves a
+// durable name intent, buys an owned immutable batch through the durable
+// executor, persists the batch, and only then writes the index entry. The name
+// reservation and the RepoIndexWriter lock are held across the whole decision,
+// so an existing (or concurrently-created) name never triggers a purchase.
 func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64, req RepositoryCreateRequest) (repo Repository, err error) {
 	reg, member, err := s.storageMembership(ctx, userID, registryID)
 	if err != nil {
@@ -672,7 +753,7 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 	if member.Role != RoleAdmin && member.Role != RoleMaintainer {
 		return Repository{}, ErrStorageForbidden
 	}
-	if !spec.IsValidRepoName(req.Name) || !validRepositoryMode(req.Mode) {
+	if !storageRepositoryNamePattern.MatchString(req.Name) || !validRepositoryMode(req.Mode) {
 		return Repository{}, ErrStorageInvalid
 	}
 	if s.RepoIndex == nil || isNilDependency(s.Store) {
@@ -700,122 +781,272 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 		if req.SizeBytes != 0 || req.DurationDays != 0 || req.Redundancy != "" {
 			return Repository{}, ErrStorageInvalid
 		}
-		batch := managementBatch
-		batchHex := hex.EncodeToString(batch[:])
-		exists, err := s.RepoIndex.HasRepo(ctx, reg, req.Name)
-		if err != nil {
-			return Repository{}, ErrStorageUnavailable
-		}
-		if !exists {
-			if err := s.RepoIndex.EnsureRepo(ctx, reg, req.Name, spec.RepoIndexStampManagement); err != nil {
-				return Repository{}, ErrStorageUnavailable
-			}
-		}
-		return Repository{Name: req.Name, Mode: req.Mode, BatchID: &batchHex, TagCount: 0, CreatedAt: now}, nil
 	case "dedicated":
 		if req.SizeBytes <= 0 || req.DurationDays <= 0 || (req.Redundancy != "none" && req.Redundancy != "medium") {
 			return Repository{}, ErrStorageInvalid
 		}
+		if s.Quotes == nil || isNilDependency(s.ChainExecutor) {
+			return Repository{}, ErrStorageNotConfigured
+		}
 	}
 
-	key := "repo\x00" + strconv.FormatInt(registryID, 10) + "\x00" + req.Name
-	call, leader := s.repoCall(key)
-	if !leader {
-		return call.repo, call.err
-	}
-	defer func() { s.finishRepoCall(key, call, repo, err) }()
 	s.storageWriteMu.Lock()
 	defer s.storageWriteMu.Unlock()
 
-	exists, err := s.RepoIndex.HasRepo(ctx, reg, req.Name)
-	if err != nil {
+	result := Repository{}
+	lockErr := s.RepoIndex.WithRepoWriteLock(ctx, reg, req.Name, func(entry spec.RepoIndexEntry, exists bool) error {
+		active, found, ferr := s.Store.FindActiveRepositoryCreate(ctx, registryID, req.Name)
+		if ferr != nil {
+			return ErrStorageUnavailable
+		}
+		if found && !repositoryCreateMatchesRequest(active, req) {
+			return ErrStorageConflict
+		}
+		if req.Mode == "management" {
+			result, err = s.createManagementRepository(ctx, reg, req, managementBatch, entry, exists, active, found, now)
+			return err
+		}
+		result, err = s.createDedicatedRepository(ctx, reg, req, entry, exists, active, found, now)
+		return err
+	})
+	if lockErr != nil {
+		if errors.Is(lockErr, ErrStorageConflict) || errors.Is(lockErr, ErrStorageInvalid) ||
+			errors.Is(lockErr, ErrStorageNotFound) || errors.Is(lockErr, ErrStorageForbidden) ||
+			errors.Is(lockErr, ErrStorageBatchExpired) {
+			return Repository{}, lockErr
+		}
 		return Repository{}, ErrStorageUnavailable
 	}
+	return result, nil
+}
+
+func (s *Service) createManagementRepository(ctx context.Context, reg Registry, req RepositoryCreateRequest,
+	managementBatch [32]byte, entry spec.RepoIndexEntry, exists bool, active RepositoryCreate, found bool, now time.Time) (Repository, error) {
+	batchHex := hex.EncodeToString(managementBatch[:])
 	if exists {
+		if found {
+			if active.Mode != "management" || active.Stage != repositoryCreateStagePending ||
+				active.BatchID == nil || hex.EncodeToString(active.BatchID[:]) != entry.Stamp {
+				return Repository{}, ErrStorageConflict
+			}
+		} else {
+			if entry.Stamp != spec.RepoIndexStampManagement {
+				return Repository{}, ErrStorageConflict
+			}
+			created := now
+			if parsed, err := time.Parse(time.RFC3339, entry.CreatedAt); err == nil {
+				created = parsed
+			}
+			return Repository{Name: req.Name, Mode: req.Mode, BatchID: &batchHex, TagCount: 0, CreatedAt: created.UTC()}, nil
+		}
+	} else {
+		if !found {
+			row, err := s.Store.CreateOrResumeRepositoryCreate(ctx, RepositoryCreate{
+				RegistryID: reg.ID, Name: req.Name, Mode: "management", Stage: repositoryCreateStageReserved,
+				BatchID: &managementBatch,
+			}, now)
+			if err != nil {
+				return Repository{}, ErrStorageUnavailable
+			}
+			active, found = row, true
+			if s.StorageAfterRepoReserve != nil {
+				if err := s.StorageAfterRepoReserve(); err != nil {
+					return Repository{}, err
+				}
+			}
+		}
+		if active.Mode != "management" {
+			return Repository{}, ErrStorageConflict
+		}
+		if active.Stage == repositoryCreateStageReserved {
+			if err := s.Store.MarkRepositoryPendingIndex(ctx, active.ID, s.storageNow()); err != nil {
+				return Repository{}, ErrStorageUnavailable
+			}
+			active.Stage = repositoryCreateStagePending
+		}
+		if active.Stage != repositoryCreateStagePending {
+			return Repository{}, ErrStorageConflict
+		}
+	}
+
+	if err := s.RepoIndex.EnsureRepoLocked(ctx, reg, req.Name, spec.RepoIndexStampManagement); err != nil {
+		return Repository{}, ErrStorageUnavailable
+	}
+	if s.StorageAfterRepoIndex != nil {
+		if err := s.StorageAfterRepoIndex(); err != nil {
+			return Repository{}, err
+		}
+	}
+	if err := s.Store.CompleteRepositoryCreate(ctx, active.ID, s.storageNow()); err != nil {
+		return Repository{}, ErrStorageUnavailable
+	}
+	return Repository{Name: req.Name, Mode: req.Mode, BatchID: &batchHex, TagCount: 0, CreatedAt: active.CreatedAt.UTC()}, nil
+}
+
+func (s *Service) createDedicatedRepository(ctx context.Context, reg Registry, req RepositoryCreateRequest,
+	entry spec.RepoIndexEntry, exists bool, active RepositoryCreate, found bool, now time.Time) (Repository, error) {
+	if exists {
+		if !found || active.Mode != "dedicated" || active.BatchID == nil ||
+			hex.EncodeToString(active.BatchID[:]) != entry.Stamp ||
+			(active.Stage != repositoryCreateStagePersisted && active.Stage != repositoryCreateStagePending) {
+			return Repository{}, ErrStorageConflict
+		}
+	} else if !found {
+		intent, err := s.newDedicatedRepositoryCreate(ctx, reg, req, now)
+		if err != nil {
+			return Repository{}, err
+		}
+		row, err := s.Store.CreateOrResumeRepositoryCreate(ctx, intent, now)
+		if err != nil {
+			return Repository{}, ErrStorageUnavailable
+		}
+		if !repositoryCreateMatchesRequest(row, req) {
+			return Repository{}, ErrStorageConflict
+		}
+		active, found = row, true
+		if s.StorageAfterRepoReserve != nil {
+			if err := s.StorageAfterRepoReserve(); err != nil {
+				return Repository{}, err
+			}
+		}
+	}
+	if !found || active.Mode != "dedicated" {
 		return Repository{}, ErrStorageConflict
 	}
-	batchHex, err := s.buyDedicatedRepositoryBatch(ctx, reg, req)
-	if err != nil {
-		return Repository{}, err
-	}
-	if err := s.RepoIndex.EnsureRepo(ctx, reg, req.Name, batchHex); err != nil {
-		return Repository{}, ErrStorageUnavailable
-	}
-	return Repository{Name: req.Name, Mode: "dedicated", BatchID: &batchHex, TagCount: 0, CreatedAt: now}, nil
+	return s.resumeDedicatedRepositoryCreate(ctx, reg, req, active, now)
 }
 
-type storageRepoCall struct {
-	done chan struct{}
-	repo Repository
-	err  error
-}
-
-func (s *Service) repoCall(key string) (*storageRepoCall, bool) {
-	call := &storageRepoCall{done: make(chan struct{})}
-	actual, loaded := s.repoCalls.LoadOrStore(key, call)
-	if !loaded {
-		return call, true
-	}
-	existing := actual.(*storageRepoCall)
-	<-existing.done
-	return existing, false
-}
-
-func (s *Service) finishRepoCall(key string, call *storageRepoCall, repo Repository, err error) {
-	call.repo, call.err = repo, err
-	s.repoCalls.Delete(key)
-	close(call.done)
-}
-
-func (s *Service) buyDedicatedRepositoryBatch(ctx context.Context, reg Registry, req RepositoryCreateRequest) (string, error) {
-	if s.Quotes == nil || s.ChainExecutor == nil || isNilDependency(s.Store) || !common.IsHexAddress(reg.FeedOwnerAddress) {
-		return "", ErrStorageNotConfigured
+func (s *Service) newDedicatedRepositoryCreate(ctx context.Context, reg Registry, req RepositoryCreateRequest, now time.Time) (RepositoryCreate, error) {
+	if s.Quotes == nil || isNilDependency(s.ChainExecutor) || !common.IsHexAddress(reg.FeedOwnerAddress) {
+		return RepositoryCreate{}, ErrStorageNotConfigured
 	}
 	owner := common.HexToAddress(reg.FeedOwnerAddress)
 	priced, err := s.Quotes.Quote(ctx, owner, RegistryQuoteInputs{
 		SizeBytes: uint64(req.SizeBytes), DurationDays: uint64(req.DurationDays), Redundancy: req.Redundancy,
 	})
 	if err != nil {
-		return "", ErrStorageUnavailable
+		return RepositoryCreate{}, ErrStorageUnavailable
 	}
 	q := priced.Quote
 	if q.Depth < 17 || q.Depth > 40 || q.InitialBalancePerChunk == nil || q.InitialBalancePerChunk.Sign() <= 0 ||
 		q.TotalBZZ == nil || q.TotalBZZ.Sign() <= 0 || q.NativeGasCost == nil || q.NativeGasCost.Sign() < 0 ||
 		q.ApproveGas == 0 || q.CreateGas == 0 || priced.GasFeeCap == nil || priced.GasFeeCap.Sign() <= 0 ||
-		priced.GasTipCap == nil || priced.GasTipCap.Sign() <= 0 || q.ValidUntil.IsZero() || !q.ValidUntil.After(s.storageNow()) {
-		return "", ErrStorageUnavailable
+		priced.GasTipCap == nil || priced.GasTipCap.Sign() <= 0 || q.ValidUntil.IsZero() || !q.ValidUntil.After(now) {
+		return RepositoryCreate{}, ErrStorageUnavailable
+	}
+	if q.ApproveGas > math.MaxUint64-q.CreateGas {
+		return RepositoryCreate{}, ErrStorageInvalid
 	}
 	if s.Funding != nil {
 		balances, err := s.Funding.Balances(ctx, owner)
 		if err != nil || balances.BZZ == nil || balances.Native == nil ||
 			balances.BZZ.Cmp(q.TotalBZZ) < 0 || balances.Native.Cmp(q.NativeGasCost) < 0 {
-			return "", ErrStorageUnavailable
+			return RepositoryCreate{}, ErrStorageUnavailable
 		}
-	}
-	if _, err := s.ChainExecutor.ExecuteApprove(ctx, reg.ID, ChainOperationKindBuy, ApproveRequest{
-		Spender: s.ChainExecutor.postageContract, Amount: new(big.Int).Set(q.TotalBZZ),
-		GasLimit: q.ApproveGas, GasFeeCap: new(big.Int).Set(priced.GasFeeCap), GasTipCap: new(big.Int).Set(priced.GasTipCap),
-	}); err != nil {
-		return "", err
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", ErrStorageUnavailable
+		return RepositoryCreate{}, ErrStorageUnavailable
 	}
-	_, created, err := s.ChainExecutor.ExecuteCreateBatch(ctx, reg.ID, CreateBatchRequest{
-		Owner: owner, InitialBalance: new(big.Int).Set(q.InitialBalancePerChunk),
-		Depth: q.Depth, BucketDepth: chainpkg.BucketDepth, BatchNonce: nonce, Immutable: true,
-		GasLimit: q.CreateGas, GasFeeCap: new(big.Int).Set(priced.GasFeeCap), GasTipCap: new(big.Int).Set(priced.GasTipCap),
-	})
-	if err != nil {
-		return "", err
+	validUntil := q.ValidUntil.UTC()
+	return RepositoryCreate{
+		RegistryID: reg.ID, Name: req.Name, Mode: "dedicated", SizeBytes: req.SizeBytes,
+		DurationDays: req.DurationDays, Redundancy: req.Redundancy,
+		Stage: repositoryCreateStageReserved, BatchNonce: &nonce,
+		Depth: q.Depth, InitialBalancePerChunk: new(big.Int).Set(q.InitialBalancePerChunk),
+		TotalBZZ: new(big.Int).Set(q.TotalBZZ), NativeGasCost: new(big.Int).Set(q.NativeGasCost),
+		ApproveGas: q.ApproveGas, CreateGas: q.CreateGas,
+		GasFeeCap: new(big.Int).Set(priced.GasFeeCap), GasTipCap: new(big.Int).Set(priced.GasTipCap),
+		QuoteExpiresAt: &validUntil,
+	}, nil
+}
+
+func (s *Service) resumeDedicatedRepositoryCreate(ctx context.Context, reg Registry, req RepositoryCreateRequest, row RepositoryCreate, now time.Time) (Repository, error) {
+	if row.BatchNonce == nil || row.TotalBZZ == nil || row.InitialBalancePerChunk == nil ||
+		row.NativeGasCost == nil || row.GasFeeCap == nil || row.GasTipCap == nil {
+		return Repository{}, ErrStorageUnavailable
 	}
-	if created == nil || created.Owner != owner || created.Depth != q.Depth ||
-		created.BucketDepth != chainpkg.BucketDepth || !created.Immutable || created.BatchID == ([32]byte{}) {
-		return "", ErrStorageUnavailable
+	owner := common.HexToAddress(reg.FeedOwnerAddress)
+
+	if row.Stage == repositoryCreateStageReserved {
+		approved, err := s.ChainExecutor.ExecuteApprove(ctx, reg.ID, ChainOperationKindBuy, ApproveRequest{
+			Spender: s.ChainExecutor.postageContract, Amount: new(big.Int).Set(row.TotalBZZ),
+			GasLimit: row.ApproveGas, GasFeeCap: new(big.Int).Set(row.GasFeeCap), GasTipCap: new(big.Int).Set(row.GasTipCap),
+		})
+		if err != nil {
+			if chainFailureTerminal(err) {
+				_ = s.Store.FailRepositoryCreate(ctx, row.ID, false, s.storageNow())
+			}
+			return Repository{}, err
+		}
+		if approved.Status != ChainOperationStatusConfirmed {
+			return Repository{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterRepoApprove != nil {
+			if err := s.StorageAfterRepoApprove(); err != nil {
+				return Repository{}, err
+			}
+		}
+		if err := s.Store.MarkRepositoryApproved(ctx, row.ID, approved.ID, s.storageNow()); err != nil {
+			return Repository{}, ErrStorageUnavailable
+		}
+		row.Stage = repositoryCreateStageApproved
 	}
-	if err := s.Store.InsertStampBatch(ctx, reg.ID, created, s.storageNow()); err != nil {
-		return "", ErrStorageUnavailable
+
+	if row.Stage == repositoryCreateStageApproved {
+		op, created, err := s.ChainExecutor.ExecuteCreateBatch(ctx, reg.ID, CreateBatchRequest{
+			Owner: owner, InitialBalance: new(big.Int).Set(row.InitialBalancePerChunk),
+			Depth: row.Depth, BucketDepth: chainpkg.BucketDepth, BatchNonce: *row.BatchNonce, Immutable: true,
+			GasLimit: row.CreateGas, GasFeeCap: new(big.Int).Set(row.GasFeeCap), GasTipCap: new(big.Int).Set(row.GasTipCap),
+		})
+		if err != nil {
+			if chainFailureTerminal(err) {
+				_ = s.Store.FailRepositoryCreate(ctx, row.ID, false, s.storageNow())
+			}
+			return Repository{}, err
+		}
+		if created == nil || created.Owner != owner || created.Depth != row.Depth ||
+			created.BucketDepth != chainpkg.BucketDepth || !created.Immutable || created.BatchID == ([32]byte{}) {
+			return Repository{}, ErrStorageUnavailable
+		}
+		if s.StorageAfterRepoCreate != nil {
+			if err := s.StorageAfterRepoCreate(); err != nil {
+				return Repository{}, err
+			}
+		}
+		if err := s.Store.CommitRepositoryCreateBatch(ctx, row.ID, op.ID, created, s.storageNow()); err != nil {
+			return Repository{}, ErrStorageUnavailable
+		}
+		batch := created.BatchID
+		row.BatchID = &batch
+		row.Stage = repositoryCreateStagePersisted
+		if s.StorageAfterRepoBatch != nil {
+			if err := s.StorageAfterRepoBatch(); err != nil {
+				return Repository{}, err
+			}
+		}
 	}
-	return hex.EncodeToString(created.BatchID[:]), nil
+
+	if row.Stage == repositoryCreateStagePersisted {
+		if err := s.Store.MarkRepositoryPendingIndex(ctx, row.ID, s.storageNow()); err != nil {
+			return Repository{}, ErrStorageUnavailable
+		}
+		row.Stage = repositoryCreateStagePending
+	}
+	if row.Stage != repositoryCreateStagePending || row.BatchID == nil {
+		return Repository{}, ErrStorageConflict
+	}
+	batchHex := hex.EncodeToString(row.BatchID[:])
+	if err := s.RepoIndex.EnsureRepoLocked(ctx, reg, req.Name, batchHex); err != nil {
+		return Repository{}, ErrStorageUnavailable
+	}
+	if s.StorageAfterRepoIndex != nil {
+		if err := s.StorageAfterRepoIndex(); err != nil {
+			return Repository{}, err
+		}
+	}
+	if err := s.Store.CompleteRepositoryCreate(ctx, row.ID, s.storageNow()); err != nil {
+		return Repository{}, ErrStorageUnavailable
+	}
+	return Repository{Name: req.Name, Mode: "dedicated", BatchID: &batchHex, TagCount: 0, CreatedAt: row.CreatedAt.UTC()}, nil
 }

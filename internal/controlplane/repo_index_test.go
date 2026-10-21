@@ -15,15 +15,22 @@ import (
 // repoIndexObjectStore is an in-memory ObjectStore that counts puts and gets so
 // tests can assert that a refused or idempotent EnsureRepo performs ZERO writes.
 type repoIndexObjectStore struct {
-	mu      sync.Mutex
-	refs    map[string][]byte
-	puts    int
-	gets    int
-	failPut bool
-	failGet bool
+	mu        sync.Mutex
+	refs      map[string][]byte
+	puts      int
+	gets      int
+	failPut   bool
+	failGet   bool
+	beforePut func()
 }
 
 func (s *repoIndexObjectStore) Put(_ context.Context, data []byte, _ string) (string, error) {
+	s.mu.Lock()
+	gate := s.beforePut
+	s.mu.Unlock()
+	if gate != nil {
+		gate()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.puts++
@@ -448,10 +455,18 @@ func TestRepoIndexWriterInvalidInputNoReadsWrites(t *testing.T) {
 type memRepoIndexHeads struct {
 	mu                sync.Mutex
 	confirmed, intent map[string]string
+	intendedCalls     int
+	confirmedCalls    int
 }
 
 func newMemRepoIndexHeads() *memRepoIndexHeads {
 	return &memRepoIndexHeads{confirmed: map[string]string{}, intent: map[string]string{}}
+}
+
+func (m *memRepoIndexHeads) writeCounts() (int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.intendedCalls, m.confirmedCalls
 }
 
 func (m *memRepoIndexHeads) key(id int64, feed string) string { return fmt.Sprintf("%d|%s", id, feed) }
@@ -464,12 +479,14 @@ func (m *memRepoIndexHeads) RepoIndexHeads(_ context.Context, id int64, feed str
 func (m *memRepoIndexHeads) SetRepoIndexIntended(_ context.Context, id int64, feed, ref string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.intendedCalls++
 	m.intent[m.key(id, feed)] = ref
 	return nil
 }
 func (m *memRepoIndexHeads) ConfirmRepoIndexHead(_ context.Context, id int64, feed, ref string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.confirmedCalls++
 	m.confirmed[m.key(id, feed)] = ref
 	return nil
 }

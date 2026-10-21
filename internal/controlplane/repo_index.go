@@ -97,21 +97,58 @@ func (w *RepoIndexWriter) lock(registryID int64) func() {
 	}
 }
 
+// WithRepoWriteLock runs fn while holding the registry's single-writer lock,
+// after loading/validating the current index and exposing the requested repo's
+// existing entry. Creation callers use this to decide "already exists" and to
+// reserve/purchase/publish without another writer slipping between the decision
+// and the write.
+func (w *RepoIndexWriter) WithRepoWriteLock(ctx context.Context, reg Registry, repo string, fn func(entry spec.RepoIndexEntry, exists bool) error) error {
+	if err := w.validateRepoIndex(reg, repo); err != nil {
+		return err
+	}
+	unlock := w.lock(reg.ID)
+	defer unlock()
+	doc, _, err := w.loadRepoIndexLocked(ctx, reg, true)
+	if err != nil {
+		return err
+	}
+	entry, exists := doc.Repos[repo]
+	return fn(entry, exists)
+}
+
 // EnsureRepo adds repo to the registry's index if it is not already present.
 // It is idempotent: when the repo is already recorded the stored entry is left
 // untouched and NO read of the document body beyond what is needed to decide is
 // performed. A full index (len == MaxRepos) is refused with ErrRepoLimit and
 // never truncated. A corrupt or mismatched index is refused, never overwritten.
 func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo string, stamp string) error {
-	// 1. Validate everything before any read or write.
+	if err := w.validateRepoIndex(reg, repo); err != nil {
+		return err
+	}
+	if !spec.IsValidRepoIndexStamp(stamp) {
+		return errors.New("repo index writer: invalid stamp")
+	}
+	unlock := w.lock(reg.ID)
+	defer unlock()
+	return w.ensureRepoLocked(ctx, reg, repo, stamp)
+}
+
+// EnsureRepoLocked is EnsureRepo without acquiring the writer lock. The caller
+// MUST already hold it via WithRepoWriteLock. It is still idempotent and leaves
+// an existing entry untouched.
+func (w *RepoIndexWriter) EnsureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string) error {
+	if !spec.IsValidRepoIndexStamp(stamp) {
+		return errors.New("repo index writer: invalid stamp")
+	}
+	return w.ensureRepoLocked(ctx, reg, repo, stamp)
+}
+
+func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
 	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil {
 		return dataFreeRepoIndex("ensure repo", errors.New("repo index writer is not configured"))
 	}
 	if !spec.IsValidRepoName(repo) {
 		return errors.New("repo index writer: invalid repository name")
-	}
-	if !spec.IsValidRepoIndexStamp(stamp) {
-		return errors.New("repo index writer: invalid stamp")
 	}
 	if reg.Host == "" || len(spec.NormalizeOwner(reg.FeedOwnerAddress)) != 40 || !isHexString(spec.NormalizeOwner(reg.FeedOwnerAddress)) {
 		return errors.New("repo index writer: registry has no valid feed owner or host")
@@ -119,88 +156,35 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	if len(reg.DefaultStampBatchID) != 64 || !isHexString(reg.DefaultStampBatchID) {
 		return errors.New("repo index writer: registry has no valid default stamp batch")
 	}
+	return nil
+}
+
+func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string) error {
+	doc, repairRef, err := w.loadRepoIndexLocked(ctx, reg, true)
+	if err != nil {
+		return err
+	}
+
+	// Idempotent: an existing entry is never modified. If it is present only in
+	// a previously-intended document whose feed update never landed, finish that
+	// exact publication so a resumed repository is not left absent from the feed.
+	if _, ok := doc.Repos[repo]; ok {
+		if repairRef != "" {
+			indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+			if err := w.Feeds.UpdateRegistryFeed(ctx, reg, indexFeed, repairRef, reg.DefaultStampBatchID, false); err != nil {
+				return dataFreeRepoIndex("update repo index feed", err)
+			}
+			if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, repairRef); err != nil {
+				return dataFreeRepoIndex("confirm repo index head", err)
+			}
+		}
+		return nil
+	}
 
 	maxRepos := w.MaxRepos
 	if maxRepos <= 0 {
 		maxRepos = DefaultMaxReposPerRegistry
 	}
-
-	// 2. One writer per registry for the whole read-modify-write.
-	unlock := w.lock(reg.ID)
-	defer unlock()
-
-	indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
-
-	confirmed, intended, herr := w.Heads.RepoIndexHeads(ctx, reg.ID, indexFeed)
-	if herr != nil {
-		return dataFreeRepoIndex("read repo index heads", herr)
-	}
-
-	var doc spec.RepoIndexDocument
-	ref, err := w.Resolve.ResolveFeed(ctx, indexFeed)
-	// A resolved head must be one this writer knows: the confirmed head, or
-	// the intended one (an earlier update that landed but was never confirmed).
-	// Anything else, or a hidden head after one was confirmed, is a stale,
-	// foreign or withheld answer and is refused, never extended.
-	known := func(r string) bool { return r != "" && (r == confirmed || r == intended) }
-	switch {
-	case errors.Is(err, resolve.ErrFeedNotFound) && confirmed != "":
-		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
-	case err == nil && !known(ref):
-		return dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
-	case errors.Is(err, resolve.ErrFeedNotFound) && intended != "":
-		// Nothing confirmed, the head is not visible, but an update was
-		// intended: it may have landed (outcome lost) and be hidden for now.
-		// Base on the intended document so a landed repo is never dropped and
-		// the index is never wedged; if it never landed, the document only
-		// holds a repo the signer is about to register anyway.
-		data, gerr := w.Documents.Get(ctx, intended)
-		if gerr != nil {
-			return dataFreeRepoIndex("read intended repo index document", gerr)
-		}
-		decoded, derr := spec.DecodeRepoIndexDocument(data)
-		if derr != nil {
-			return dataFreeRepoIndex("decode intended repo index document", derr)
-		}
-		if decoded.Registry != reg.Host {
-			return dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
-		}
-		doc = decoded
-	case errors.Is(err, resolve.ErrFeedNotFound):
-		// No feed yet: start a fresh index.
-		doc = spec.RepoIndexDocument{
-			Version:  1,
-			Registry: reg.Host,
-			Repos:    map[string]spec.RepoIndexEntry{},
-		}
-	case err != nil:
-		return dataFreeRepoIndex("resolve repo index feed", err)
-	default:
-		data, gerr := w.Documents.Get(ctx, ref)
-		if gerr != nil {
-			return dataFreeRepoIndex("read repo index document", gerr)
-		}
-		decoded, derr := spec.DecodeRepoIndexDocument(data)
-		if derr != nil {
-			return dataFreeRepoIndex("decode repo index document", derr)
-		}
-		if decoded.Registry != reg.Host {
-			return dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
-		}
-		doc = decoded
-		if ref != confirmed {
-			if cerr := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, ref); cerr != nil {
-				return dataFreeRepoIndex("confirm repo index head", cerr)
-			}
-		}
-	}
-
-	// 3. Idempotent: an existing entry is never modified.
-	if _, ok := doc.Repos[repo]; ok {
-		return nil
-	}
-
-	// 4. Cap: refuse rather than truncate.
 	if len(doc.Repos) >= maxRepos {
 		return ErrRepoLimit
 	}
@@ -221,6 +205,7 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	if err != nil {
 		return dataFreeRepoIndex("upload repo index document", err)
 	}
+	indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
 	// Record the intent BEFORE the update: if the update's outcome is lost, the
 	// next call still recognises the head it may have produced.
 	if err := w.Heads.SetRepoIndexIntended(ctx, reg.ID, indexFeed, ref2); err != nil {
@@ -235,52 +220,82 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	return nil
 }
 
-// HasRepo reports whether repo is already present in the registry's index. It
-// is read-only and performs the same head/stale/corruption checks as EnsureRepo,
-// so a caller can refuse to purchase a dedicated batch for an existing repo
-// before any chain write. It never creates or repairs an index.
-func (w *RepoIndexWriter) HasRepo(ctx context.Context, reg Registry, repo string) (bool, error) {
-	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil {
-		return false, dataFreeRepoIndex("has repo", errors.New("repo index writer is not configured"))
-	}
-	if !spec.IsValidRepoName(repo) {
-		return false, errors.New("repo index writer: invalid repository name")
-	}
-	if reg.Host == "" || len(spec.NormalizeOwner(reg.FeedOwnerAddress)) != 40 || !isHexString(spec.NormalizeOwner(reg.FeedOwnerAddress)) {
-		return false, errors.New("repo index writer: registry has no valid feed owner or host")
-	}
-	unlock := w.lock(reg.ID)
-	defer unlock()
-
+// loadRepoIndexLocked resolves and validates the current index document. The
+// caller MUST hold the registry writer lock. confirm is false for read-only
+// probes (HasRepo), which never advance the confirmed head.
+func (w *RepoIndexWriter) loadRepoIndexLocked(ctx context.Context, reg Registry, confirm bool) (spec.RepoIndexDocument, string, error) {
 	indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
 	confirmed, intended, herr := w.Heads.RepoIndexHeads(ctx, reg.ID, indexFeed)
 	if herr != nil {
-		return false, dataFreeRepoIndex("read repo index heads", herr)
+		return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("read repo index heads", herr)
 	}
 	ref, err := w.Resolve.ResolveFeed(ctx, indexFeed)
 	known := func(r string) bool { return r != "" && (r == confirmed || r == intended) }
 	switch {
 	case errors.Is(err, resolve.ErrFeedNotFound) && confirmed != "":
-		return false, dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+		return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+	case err == nil && !known(ref):
+		return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
 	case errors.Is(err, resolve.ErrFeedNotFound) && intended != "":
-		ref = intended
+		// Nothing confirmed, the head is not visible, but an update was
+		// intended: it may have landed (outcome lost) and be hidden for now.
+		// Base on the intended document so a landed repo is never dropped and
+		// the index is never wedged; if it never landed, the document only
+		// holds a repo the signer is about to register anyway.
+		data, gerr := w.Documents.Get(ctx, intended)
+		if gerr != nil {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("read intended repo index document", gerr)
+		}
+		decoded, derr := spec.DecodeRepoIndexDocument(data)
+		if derr != nil {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("decode intended repo index document", derr)
+		}
+		if decoded.Registry != reg.Host {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
+		}
+		return decoded, intended, nil
 	case errors.Is(err, resolve.ErrFeedNotFound):
-		return false, nil
+		return spec.RepoIndexDocument{
+			Version:  1,
+			Registry: reg.Host,
+			Repos:    map[string]spec.RepoIndexEntry{},
+		}, "", nil
 	case err != nil:
-		return false, dataFreeRepoIndex("resolve repo index feed", err)
-	case !known(ref):
-		return false, dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+		return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("resolve repo index feed", err)
+	default:
+		data, gerr := w.Documents.Get(ctx, ref)
+		if gerr != nil {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("read repo index document", gerr)
+		}
+		decoded, derr := spec.DecodeRepoIndexDocument(data)
+		if derr != nil {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("decode repo index document", derr)
+		}
+		if decoded.Registry != reg.Host {
+			return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
+		}
+		if confirm && ref != confirmed {
+			if cerr := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, ref); cerr != nil {
+				return spec.RepoIndexDocument{}, "", dataFreeRepoIndex("confirm repo index head", cerr)
+			}
+		}
+		return decoded, "", nil
 	}
-	data, gerr := w.Documents.Get(ctx, ref)
-	if gerr != nil {
-		return false, dataFreeRepoIndex("read repo index document", gerr)
+}
+
+// HasRepo reports whether repo is already present in the registry's index. It
+// is read-only and performs the same head/stale/corruption checks as EnsureRepo,
+// so a caller can refuse to purchase a dedicated batch for an existing repo
+// before any chain write. It never creates or repairs an index.
+func (w *RepoIndexWriter) HasRepo(ctx context.Context, reg Registry, repo string) (bool, error) {
+	if err := w.validateRepoIndex(reg, repo); err != nil {
+		return false, err
 	}
-	doc, derr := spec.DecodeRepoIndexDocument(data)
-	if derr != nil {
-		return false, dataFreeRepoIndex("decode repo index document", derr)
-	}
-	if doc.Registry != reg.Host {
-		return false, dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
+	unlock := w.lock(reg.ID)
+	defer unlock()
+	doc, _, err := w.loadRepoIndexLocked(ctx, reg, false)
+	if err != nil {
+		return false, err
 	}
 	_, ok := doc.Repos[repo]
 	return ok, nil

@@ -158,7 +158,7 @@ func TestListStampsCombinesChainBalanceUsageAndExpiry(t *testing.T) {
 	}
 }
 
-func TestStartTopUpDuplicateWithinQuoteWindowDoesNotWriteAgain(t *testing.T) {
+func TestStartTopUpAfterCompletionIsANewLogicalTopUp(t *testing.T) {
 	svc, h, batch, _, _ := storageTopUpHarness(t)
 	ctx := context.Background()
 	batchHex := hex.EncodeToString(batch[:])
@@ -168,14 +168,22 @@ func TestStartTopUpDuplicateWithinQuoteWindowDoesNotWriteAgain(t *testing.T) {
 	}
 	second, err := svc.StartTopUp(ctx, h.reg.OwnerUserID, h.reg.ID, batchHex, TopUpStartRequest{Days: 30})
 	if err != nil {
-		t.Fatalf("duplicate StartTopUp: %v", err)
+		t.Fatalf("second StartTopUp: %v", err)
 	}
-	if second.ID != first.ID {
-		t.Fatalf("duplicate returned operation %d, want %d", second.ID, first.ID)
+	if second.ID == first.ID {
+		t.Fatalf("second logical top-up reused operation %d", first.ID)
 	}
 	ops, _ := h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
-	if len(ops) != 2 || h.txs.approveCalls != 1 || h.txs.topUpCalls != 1 {
-		t.Fatalf("duplicate wrote again: ops=%d approve=%d topup=%d", len(ops), h.txs.approveCalls, h.txs.topUpCalls)
+	if len(ops) != 4 || h.txs.approveCalls != 2 || h.txs.topUpCalls != 2 {
+		t.Fatalf("second top-up writes = ops=%d approve=%d topup=%d", len(ops), h.txs.approveCalls, h.txs.topUpCalls)
+	}
+	var expires string
+	if err := h.store.DB.QueryRow(`select coalesce(expires_at,'') from stamp_batches where registry_id=? and batch_id=?`, h.reg.ID, batch[:]).Scan(&expires); err != nil {
+		t.Fatalf("read expiry: %v", err)
+	}
+	want := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if expires != want {
+		t.Fatalf("two same-duration top-ups expiry = %q, want cumulative %q", expires, want)
 	}
 }
 
@@ -370,7 +378,7 @@ func TestTopUpQuoteStartStatusAndForwardOnlyExpiry(t *testing.T) {
 	if err := h.store.DB.QueryRow(`select coalesce(expires_at,'') from stamp_batches where registry_id=? and batch_id=?`, h.reg.ID, batch[:]).Scan(&expires); err != nil {
 		t.Fatalf("read expiry: %v", err)
 	}
-	wantExpiry := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	wantExpiry := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	if expires != wantExpiry {
 		t.Fatalf("expiry = %q, want %q", expires, wantExpiry)
 	}
@@ -505,11 +513,11 @@ func storageRepoHarness(t *testing.T) (*Service, *chainExecutorHarness, *repoInd
 func TestCreateManagementRepositoryUsesDefaultBatchAndIsIdempotent(t *testing.T) {
 	svc, h, objs, feeds, management, _ := storageRepoHarness(t)
 	ctx := context.Background()
-	repo, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{Name: "backend/api", Mode: "management"})
+	repo, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{Name: "backend-api", Mode: "management"})
 	if err != nil {
 		t.Fatalf("CreateRepository: %v", err)
 	}
-	if repo.Name != "backend/api" || repo.Mode != "management" || repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(management[:]) {
+	if repo.Name != "backend-api" || repo.Mode != "management" || repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(management[:]) {
 		t.Fatalf("repository = %+v", repo)
 	}
 	if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
@@ -519,7 +527,7 @@ func TestCreateManagementRepositoryUsesDefaultBatchAndIsIdempotent(t *testing.T)
 	if len(ops) != 0 {
 		t.Fatalf("management creation wrote chain operations: %d", len(ops))
 	}
-	if _, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{Name: "backend/api", Mode: "management"}); err != nil {
+	if _, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{Name: "backend-api", Mode: "management"}); err != nil {
 		t.Fatalf("idempotent CreateRepository: %v", err)
 	}
 	if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
@@ -544,6 +552,7 @@ func TestCreateRepositoryAuthorizationAndValidation(t *testing.T) {
 	}
 	for _, req := range []RepositoryCreateRequest{
 		{Name: "../escape", Mode: "management"},
+		{Name: "backend/api", Mode: "management"},
 		{Name: "valid", Mode: "nonsense"},
 		{Name: "valid", Mode: "management", SizeBytes: 1},
 		{Name: "valid", Mode: "dedicated"},
@@ -564,7 +573,7 @@ func TestCreateDedicatedRepositoryBuysOwnedBatchThenWritesIndex(t *testing.T) {
 	}
 	h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
 	repo, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
-		Name: "team/private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+		Name: "team-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
 	})
 	if err != nil {
 		t.Fatalf("CreateRepository dedicated: %v", err)
@@ -605,11 +614,11 @@ func TestCreateDedicatedRepositoryBuysOwnedBatchThenWritesIndex(t *testing.T) {
 	doc := readRepoIndex(t, objs, feeds, Registry{
 		ID: h.reg.ID, Host: h.reg.Host, FeedOwnerAddress: h.reg.FeedOwnerAddress, DefaultStampBatchID: hex.EncodeToString(management[:]),
 	})
-	if entry := doc.Repos["team/private"]; entry.Stamp != hex.EncodeToString(dedicated[:]) {
+	if entry := doc.Repos["team-private"]; entry.Stamp != hex.EncodeToString(dedicated[:]) {
 		t.Fatalf("repo stamp = %q, want dedicated batch", entry.Stamp)
 	}
 	if _, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
-		Name: "team/private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+		Name: "team-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
 	}); !errors.Is(err, ErrStorageConflict) {
 		t.Fatalf("duplicate dedicated error = %v, want conflict", err)
 	}

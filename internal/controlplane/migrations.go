@@ -2382,6 +2382,94 @@ var chainOperationsIndexSQLs = []string{
 	`create unique index idx_chain_operations_transaction_hash on chain_operations(transaction_hash) where transaction_hash is not null`,
 }
 
+// storageTopUpsTableSQL is the durable logical top-up ledger added to migration
+// 22. It binds the exact quote/calldata inputs so a restart resumes the SAME
+// approve/topUp request instead of re-pricing into different calldata. Only one
+// non-terminal logical top-up may exist for a (registry,batch,duration) key.
+const storageTopUpsTableSQL = `create table storage_topups (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade
+		check (typeof(registry_id) = 'integer' and registry_id > 0),
+	batch_id blob not null check (typeof(batch_id) = 'blob' and length(batch_id) = 32),
+	days integer not null check (typeof(days) = 'integer' and days between 1 and 3650),
+	stage text not null check (stage in ('quoted','approved','confirmed','completed','failed')),
+	approve_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),
+	topup_operation_id integer check (topup_operation_id is null or (typeof(topup_operation_id) = 'integer' and topup_operation_id > 0)),
+	amount_per_chunk text not null check (typeof(amount_per_chunk) = 'text' and length(amount_per_chunk) between 1 and 78),
+	total_bzz text not null check (typeof(total_bzz) = 'text' and length(total_bzz) between 1 and 78),
+	native_gas_cost text not null check (typeof(native_gas_cost) = 'text' and length(native_gas_cost) between 1 and 78),
+	last_price text not null check (typeof(last_price) = 'text' and length(last_price) between 1 and 78),
+	approve_gas integer not null check (typeof(approve_gas) = 'integer' and approve_gas > 0),
+	topup_gas integer not null check (typeof(topup_gas) = 'integer' and topup_gas > 0),
+	gas_fee_cap text not null check (typeof(gas_fee_cap) = 'text' and length(gas_fee_cap) between 1 and 78),
+	gas_tip_cap text not null check (typeof(gas_tip_cap) = 'text' and length(gas_tip_cap) between 1 and 78),
+	quote_expires_at text not null check (typeof(quote_expires_at) = 'text' and length(quote_expires_at) between 1 and 64),
+	resulting_expiry_at text check (resulting_expiry_at is null or (typeof(resulting_expiry_at) = 'text' and length(resulting_expiry_at) between 1 and 64)),
+	failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),
+	created_at text not null check (typeof(created_at) = 'text'),
+	updated_at text not null check (typeof(updated_at) = 'text'),
+	check (stage <> 'failed' or failure_reason is not null),
+	check (stage = 'failed' or failure_reason is null),
+	check (stage not in ('approved','confirmed','completed') or approve_operation_id is not null),
+	check (stage not in ('confirmed','completed') or topup_operation_id is not null),
+	check (stage <> 'confirmed' or resulting_expiry_at is not null),
+	check (stage <> 'completed' or resulting_expiry_at is not null)
+)`
+
+var storageTopUpIndexSQLs = []string{
+	`create unique index idx_storage_topups_active on storage_topups(registry_id, batch_id, days) where stage not in ('completed','failed')`,
+}
+
+// repositoryCreatesTableSQL is the durable repository-creation intent. It binds
+// the canonical name/request, the exact purchase quote/nonce and (once bought)
+// the batch, so retries resume publication instead of buying a second batch.
+const repositoryCreatesTableSQL = `create table repository_creates (
+	id integer primary key autoincrement,
+	registry_id integer not null references registries(id) on delete cascade
+		check (typeof(registry_id) = 'integer' and registry_id > 0),
+	name text not null check (typeof(name) = 'text' and length(name) between 1 and 100),
+	mode text not null check (mode in ('management','dedicated')),
+	size_bytes integer check (size_bytes is null or (typeof(size_bytes) = 'integer' and size_bytes > 0)),
+	duration_days integer check (duration_days is null or (typeof(duration_days) = 'integer' and duration_days > 0)),
+	redundancy text check (redundancy is null or redundancy in ('none','medium')),
+	stage text not null check (stage in ('reserved','approved','created','batch_persisted','pending_index','completed','failed','conflict')),
+	batch_id blob check (batch_id is null or (typeof(batch_id) = 'blob' and length(batch_id) = 32)),
+	batch_nonce blob check (batch_nonce is null or (typeof(batch_nonce) = 'blob' and length(batch_nonce) = 32)),
+	approve_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),
+	create_operation_id integer check (create_operation_id is null or (typeof(create_operation_id) = 'integer' and create_operation_id > 0)),
+	depth integer check (depth is null or (typeof(depth) = 'integer' and depth between 17 and 40)),
+	initial_balance_per_chunk text check (initial_balance_per_chunk is null or (typeof(initial_balance_per_chunk) = 'text' and length(initial_balance_per_chunk) between 1 and 78)),
+	total_bzz text check (total_bzz is null or (typeof(total_bzz) = 'text' and length(total_bzz) between 1 and 78)),
+	native_gas_cost text check (native_gas_cost is null or (typeof(native_gas_cost) = 'text' and length(native_gas_cost) between 1 and 78)),
+	approve_gas integer check (approve_gas is null or (typeof(approve_gas) = 'integer' and approve_gas > 0)),
+	create_gas integer check (create_gas is null or (typeof(create_gas) = 'integer' and create_gas > 0)),
+	gas_fee_cap text check (gas_fee_cap is null or (typeof(gas_fee_cap) = 'text' and length(gas_fee_cap) between 1 and 78)),
+	gas_tip_cap text check (gas_tip_cap is null or (typeof(gas_tip_cap) = 'text' and length(gas_tip_cap) between 1 and 78)),
+	quote_expires_at text check (quote_expires_at is null or (typeof(quote_expires_at) = 'text' and length(quote_expires_at) between 1 and 64)),
+	failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),
+	created_at text not null check (typeof(created_at) = 'text'),
+	updated_at text not null check (typeof(updated_at) = 'text'),
+	completed_at text check (completed_at is null or (typeof(completed_at) = 'text' and length(completed_at) between 1 and 64)),
+	check ((mode = 'management' and size_bytes is null and duration_days is null and redundancy is null)
+		or (mode = 'dedicated' and size_bytes is not null and duration_days is not null and redundancy is not null)),
+	check ((mode = 'management' and batch_nonce is null) or (mode = 'dedicated' and batch_nonce is not null)),
+	check ((mode = 'management' and batch_id is not null) or mode = 'dedicated'),
+	check ((mode = 'management' and depth is null and initial_balance_per_chunk is null and total_bzz is null
+			and native_gas_cost is null and approve_gas is null and create_gas is null
+			and gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)
+		or (mode = 'dedicated' and depth is not null and initial_balance_per_chunk is not null
+			and total_bzz is not null and native_gas_cost is not null and approve_gas is not null
+			and create_gas is not null and gas_fee_cap is not null and gas_tip_cap is not null
+			and quote_expires_at is not null)),
+	check (stage <> 'completed' or batch_id is not null),
+	check (stage <> 'failed' or failure_reason is not null),
+	check (stage = 'failed' or failure_reason is null)
+)`
+
+var repositoryCreatesIndexSQLs = []string{
+	`create unique index idx_repository_creates_active on repository_creates(registry_id, name) where stage not in ('completed','failed','conflict')`,
+}
+
 // installLifecycleAndChainSchema is migration 22's body. It is atomic and
 // rerunnable: a failure anywhere rolls the whole transaction back so a v21
 // database is left byte-for-byte logically unchanged with version 21 recorded.
@@ -2572,6 +2660,19 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range chainOperationsIndexSQLs {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: create chain_operations index: %w", err)
+		}
+	}
+
+	// 10. Durable logical storage operations. These are intentionally part of
+	// migration 22 (still unreleased), not migration 23.
+	for _, stmt := range []string{storageTopUpsTableSQL, repositoryCreatesTableSQL} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: create durable storage operation table: %w", err)
+		}
+	}
+	for _, stmt := range append(append([]string{}, storageTopUpIndexSQLs...), repositoryCreatesIndexSQLs...) {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: create durable storage operation index: %w", err)
 		}
 	}
 	return nil

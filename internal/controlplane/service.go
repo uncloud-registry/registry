@@ -69,11 +69,21 @@ type Service struct {
 	// StorageNow is a TEST-ONLY injectable clock for storage reads/writes.
 	StorageNow func() time.Time
 
-	// topUpCalls coalesces concurrent identical top-up starts. It is process
-	// local only; durable chain_operations remain the authority.
+	// TEST-ONLY crash hooks for durable storage-operation recovery. Each hook
+	// runs after the named durable boundary and before the next side effect.
+	StorageAfterTopUpPersist func() error
+	StorageAfterTopUpApprove func() error
+	StorageAfterTopUpConfirm func() error
+	StorageAfterTopUpExpiry  func() error
+	StorageAfterRepoReserve  func() error
+	StorageAfterRepoApprove  func() error
+	StorageAfterRepoCreate   func() error
+	StorageAfterRepoBatch    func() error
+	StorageAfterRepoIndex    func() error
+
+	// topUpCalls coalesces concurrent identical in-flight top-up starts. The
+	// durable storage_topups/chain_operations rows remain the authority.
 	topUpCalls sync.Map
-	// repoCalls coalesces concurrent identical explicit repository creations.
-	repoCalls sync.Map
 	// storageWriteMu serialises chain-writing storage operations so distinct
 	// top-ups/purchases can never join each other's executor step.
 	storageWriteMu sync.Mutex
