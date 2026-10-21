@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -304,8 +305,8 @@ func TestCreateDedicatedRepositoryCreatorWinsBoundaryPublishesBoundBatch(t *test
 	if err := <-createDone; err != nil {
 		t.Fatalf("creator: %v", err)
 	}
-	if err := <-pushDone; err != nil {
-		t.Fatalf("concurrent push: %v", err)
+	if err := <-pushDone; !errors.Is(err, ErrRepoNameReserved) {
+		t.Fatalf("concurrent push error = %v, want ErrRepoNameReserved", err)
 	}
 	if repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(dedicated[:]) {
 		t.Fatalf("creator batch = %+v, want purchased batch", repo.BatchID)
@@ -440,13 +441,28 @@ func TestCommitRepositoryCreateBatchIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim repository: %v", err)
 	}
-	if err := h.store.MarkRepositoryApproved(ctx, row.ID, 1, now); err != nil {
+	row, approveOp, err := h.store.ReserveRepositoryApproveOperation(ctx, row.ID)
+	if err != nil {
+		t.Fatalf("reserve approve: %v", err)
+	}
+	approved, err := h.exec.ExecuteApproveExact(ctx, approveOp.ID, h.reg.ID, ChainOperationKindBuy, ApproveRequest{
+		Spender: testPostageContract, Amount: new(big.Int).Set(row.TotalBZZ),
+		GasLimit: row.ApproveGas, GasFeeCap: new(big.Int).Set(row.GasFeeCap), GasTipCap: new(big.Int).Set(row.GasTipCap),
+	}, nil)
+	if err != nil {
+		t.Fatalf("execute approve: %v", err)
+	}
+	if err := h.store.MarkRepositoryApproved(ctx, row.ID, approved.ID, now); err != nil {
 		t.Fatalf("mark approved: %v", err)
+	}
+	row, createOp, err := h.store.ReserveRepositoryCreateOperation(ctx, row.ID)
+	if err != nil {
+		t.Fatalf("reserve create: %v", err)
 	}
 	conflict := testBatchID("fix1-atomic-conflict")
 	insertStampBatch(t, h.store.DB, conflict, h.reg.ID, 19, nil)
 	created := &chainpkg.BatchCreated{BatchID: conflict, Owner: common.HexToAddress(h.reg.FeedOwnerAddress), Depth: 20, BucketDepth: 16, Immutable: true}
-	if err := h.store.CommitRepositoryCreateBatch(ctx, row.ID, 2, created, now); err == nil {
+	if err := h.store.CommitRepositoryCreateBatch(ctx, row.ID, createOp.ID, created, now); err == nil {
 		t.Fatal("conflicting batch commit succeeded")
 	}
 	var stage string
@@ -454,7 +470,7 @@ func TestCommitRepositoryCreateBatchIsAtomic(t *testing.T) {
 	if err := h.store.DB.QueryRow(`select stage, batch_id from repository_creates where id=?`, row.ID).Scan(&stage, &bound); err != nil {
 		t.Fatal(err)
 	}
-	if stage != repositoryCreateStageApproved || bound != nil {
+	if stage != repositoryCreateStageCreateReserved || bound != nil {
 		t.Fatalf("failed commit advanced intent: stage=%q batch=%x", stage, bound)
 	}
 }

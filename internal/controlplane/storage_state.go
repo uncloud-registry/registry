@@ -11,20 +11,24 @@ import (
 )
 
 const (
-	storageTopUpStageQuoted    = "quoted"
-	storageTopUpStageApproved  = "approved"
-	storageTopUpStageConfirmed = "confirmed"
-	storageTopUpStageCompleted = "completed"
-	storageTopUpStageFailed    = "failed"
+	storageTopUpStageQuoted          = "quoted"
+	storageTopUpStageApproveReserved = "approve_reserved"
+	storageTopUpStageApproved        = "approved"
+	storageTopUpStageTopUpReserved   = "topup_reserved"
+	storageTopUpStageConfirmed       = "confirmed"
+	storageTopUpStageCompleted       = "completed"
+	storageTopUpStageFailed          = "failed"
 
-	repositoryCreateStageReserved  = "reserved"
-	repositoryCreateStageApproved  = "approved"
-	repositoryCreateStageCreated   = "created"
-	repositoryCreateStagePersisted = "batch_persisted"
-	repositoryCreateStagePending   = "pending_index"
-	repositoryCreateStageCompleted = "completed"
-	repositoryCreateStageFailed    = "failed"
-	repositoryCreateStageConflict  = "conflict"
+	repositoryCreateStageReserved        = "reserved"
+	repositoryCreateStageApproveReserved = "approve_reserved"
+	repositoryCreateStageApproved        = "approved"
+	repositoryCreateStageCreateReserved  = "create_reserved"
+	repositoryCreateStageCreated         = "created"
+	repositoryCreateStagePersisted       = "batch_persisted"
+	repositoryCreateStagePending         = "pending_index"
+	repositoryCreateStageCompleted       = "completed"
+	repositoryCreateStageFailed          = "failed"
+	repositoryCreateStageConflict        = "conflict"
 )
 
 // StorageTopUp is one durable logical top-up. Pricing is the authoritative
@@ -226,31 +230,155 @@ func (s *Store) CreateOrResumeStorageTopUp(ctx context.Context, intent StorageTo
 	return out, nil
 }
 
+// FindLatestStorageTopUp returns the newest intent for the exact request key,
+// including terminal rows. Completed rows are reused only while their accepted
+// quote is still inside the duplicate/retry window.
+func (s *Store) FindLatestStorageTopUp(ctx context.Context, registryID int64, batchID [32]byte, days int) (StorageTopUp, bool, error) {
+	if s == nil || s.DB == nil || registryID <= 0 || days < 1 {
+		return StorageTopUp{}, false, ErrStorageNotFound
+	}
+	row := s.DB.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups
+		where registry_id = ? and batch_id = ? and days = ? order by id desc limit 1`,
+		registryID, batchID[:], days)
+	var out StorageTopUp
+	if err := scanStorageTopUp(row, &out); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return StorageTopUp{}, false, nil
+		}
+		return StorageTopUp{}, false, ErrStorageUnavailable
+	}
+	return out, true, nil
+}
+
+// GetStorageTopUp reads one logical intent by id.
+func (s *Store) GetStorageTopUp(ctx context.Context, id int64) (StorageTopUp, error) {
+	if s == nil || s.DB == nil || id <= 0 {
+		return StorageTopUp{}, ErrStorageNotFound
+	}
+	var out StorageTopUp
+	if err := scanStorageTopUp(s.DB.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups where id = ?`, id), &out); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return StorageTopUp{}, ErrStorageNotFound
+		}
+		return StorageTopUp{}, ErrStorageUnavailable
+	}
+	return out, nil
+}
+
+// ReserveStorageTopUpApproveOperation atomically binds one exact approve row to
+// a quoted intent before the executor runs. A retry returns the already-bound
+// row, never the registry's latest matching step.
+func (s *Store) ReserveStorageTopUpApproveOperation(ctx context.Context, id int64) (StorageTopUp, ChainOperation, error) {
+	var row StorageTopUp
+	var op ChainOperation
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if err := scanStorageTopUp(c.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups where id = ?`, id), &row); err != nil {
+			return ErrStorageNotFound
+		}
+		if row.Stage == storageTopUpStageApproveReserved && row.ApproveOperationID != nil {
+			if err := getChainOperation(ctx, c, *row.ApproveOperationID, &op); err != nil {
+				return ErrStorageUnavailable
+			}
+			return nil
+		}
+		if row.Stage != storageTopUpStageQuoted {
+			return ErrStorageConflict
+		}
+		reserved, err := reserveChainOperationTx(ctx, c, row.RegistryID, ChainOperationKindTopUp, ChainOperationStepApprove, "topup", row.ID, s.nowUTC())
+		if err != nil {
+			return err
+		}
+		res, err := c.ExecContext(ctx, `update storage_topups
+			set stage = ?, approve_operation_id = ?, updated_at = ?
+			where id = ? and stage = ? and approve_operation_id is null`,
+			storageTopUpStageApproveReserved, reserved.ID, s.nowUTC().Format(time.RFC3339Nano), row.ID, storageTopUpStageQuoted)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		op = reserved
+		return scanStorageTopUp(c.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups where id = ?`, row.ID), &row)
+	})
+	if err != nil {
+		return StorageTopUp{}, ChainOperation{}, err
+	}
+	return row, op, nil
+}
+
+// ReserveStorageTopUpTopUpOperation binds the exact topUp row after its approve
+// step is confirmed. Repeating the call returns the same bound row.
+func (s *Store) ReserveStorageTopUpTopUpOperation(ctx context.Context, id int64) (StorageTopUp, ChainOperation, error) {
+	var row StorageTopUp
+	var op ChainOperation
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if err := scanStorageTopUp(c.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups where id = ?`, id), &row); err != nil {
+			return ErrStorageNotFound
+		}
+		if row.Stage == storageTopUpStageTopUpReserved && row.TopUpOperationID != nil {
+			if err := getChainOperation(ctx, c, *row.TopUpOperationID, &op); err != nil {
+				return ErrStorageUnavailable
+			}
+			return nil
+		}
+		if row.Stage != storageTopUpStageApproved || row.ApproveOperationID == nil {
+			return ErrStorageConflict
+		}
+		reserved, err := reserveChainOperationTx(ctx, c, row.RegistryID, ChainOperationKindTopUp, ChainOperationStepTopUp, "topup", row.ID, s.nowUTC())
+		if err != nil {
+			return err
+		}
+		res, err := c.ExecContext(ctx, `update storage_topups
+			set stage = ?, topup_operation_id = ?, updated_at = ?
+			where id = ? and stage = ? and topup_operation_id is null`,
+			storageTopUpStageTopUpReserved, reserved.ID, s.nowUTC().Format(time.RFC3339Nano), row.ID, storageTopUpStageApproved)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		op = reserved
+		return scanStorageTopUp(c.QueryRowContext(ctx, `select `+storageTopUpColumns+` from storage_topups where id = ?`, row.ID), &row)
+	})
+	if err != nil {
+		return StorageTopUp{}, ChainOperation{}, err
+	}
+	return row, op, nil
+}
+
 // MarkStorageTopUpApproved records the confirmed approve operation. Repeating it
 // is idempotent; regressing a more advanced stage is refused.
 func (s *Store) MarkStorageTopUpApproved(ctx context.Context, id, operationID int64, now time.Time) error {
 	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var stage string
+		var bound sql.NullInt64
+		if err := c.QueryRowContext(ctx, `select stage, approve_operation_id from storage_topups where id = ?`, id).Scan(&stage, &bound); err != nil {
+			return ErrStorageNotFound
+		}
+		if !bound.Valid || bound.Int64 != operationID {
+			return ErrStorageConflict
+		}
+		if stage != storageTopUpStageApproveReserved {
+			switch stage {
+			case storageTopUpStageApproved, storageTopUpStageTopUpReserved, storageTopUpStageConfirmed, storageTopUpStageCompleted:
+				return nil
+			default:
+				return ErrStorageConflict
+			}
+		}
 		res, err := c.ExecContext(ctx, `update storage_topups
-			set stage = ?, approve_operation_id = ?, updated_at = ?
-			where id = ? and stage = ?`, storageTopUpStageApproved, operationID,
-			now.UTC().Format(time.RFC3339Nano), id, storageTopUpStageQuoted)
+			set stage = ?, updated_at = ?
+			where id = ? and stage = ? and approve_operation_id = ?`, storageTopUpStageApproved,
+			now.UTC().Format(time.RFC3339Nano), id, storageTopUpStageApproveReserved, operationID)
 		if err != nil {
 			return ErrStorageUnavailable
 		}
-		n, _ := res.RowsAffected()
-		if n == 1 {
-			return nil
-		}
-		var stage string
-		if err := c.QueryRowContext(ctx, `select stage from storage_topups where id = ?`, id).Scan(&stage); err != nil {
-			return ErrStorageNotFound
-		}
-		switch stage {
-		case storageTopUpStageApproved, storageTopUpStageConfirmed, storageTopUpStageCompleted:
-			return nil
-		default:
+		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrStorageConflict
 		}
+		return nil
 	})
 }
 
@@ -278,7 +406,14 @@ func (s *Store) ConfirmStorageTopUp(ctx context.Context, id, operationID int64, 
 				return nil
 			}
 		}
-		if stage != storageTopUpStageApproved {
+		if stage != storageTopUpStageTopUpReserved {
+			return ErrStorageConflict
+		}
+		var boundTopUp sql.NullInt64
+		if err := c.QueryRowContext(ctx, `select topup_operation_id from storage_topups where id = ?`, id).Scan(&boundTopUp); err != nil {
+			return ErrStorageNotFound
+		}
+		if !boundTopUp.Valid || boundTopUp.Int64 != operationID {
 			return ErrStorageConflict
 		}
 		var expires sql.NullString
@@ -304,9 +439,9 @@ func (s *Store) ConfirmStorageTopUp(ctx context.Context, id, operationID int64, 
 			return err
 		}
 		res, err := c.ExecContext(ctx, `update storage_topups
-			set stage = ?, topup_operation_id = ?, resulting_expiry_at = ?, updated_at = ?
-			where id = ? and stage = ?`, storageTopUpStageConfirmed, operationID,
-			computed.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), id, storageTopUpStageApproved)
+			set stage = ?, resulting_expiry_at = ?, updated_at = ?
+			where id = ? and stage = ? and topup_operation_id = ?`, storageTopUpStageConfirmed,
+			computed.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), id, storageTopUpStageTopUpReserved, operationID)
 		if err != nil {
 			return ErrStorageUnavailable
 		}
@@ -352,8 +487,8 @@ func (s *Store) FailStorageTopUp(ctx context.Context, id int64, now time.Time) e
 	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `update storage_topups
 			set stage = ?, failure_reason = 'chain transaction failed', updated_at = ?
-			where id = ? and stage in (?, ?)`, storageTopUpStageFailed, now.UTC().Format(time.RFC3339Nano), id,
-			storageTopUpStageQuoted, storageTopUpStageApproved)
+			where id = ? and stage in (?, ?, ?)`, storageTopUpStageFailed, now.UTC().Format(time.RFC3339Nano), id,
+			storageTopUpStageApproveReserved, storageTopUpStageApproved, storageTopUpStageTopUpReserved)
 		if err != nil {
 			return ErrStorageUnavailable
 		}
@@ -534,8 +669,11 @@ func (s *Store) CreateOrResumeRepositoryCreate(ctx context.Context, intent Repos
 		}
 		var size, duration, depth, approveGas, createGas any
 		if intent.Mode == "dedicated" {
-			size, duration, depth = intent.SizeBytes, intent.DurationDays, int(intent.Depth)
-			approveGas, createGas = int64(intent.ApproveGas), int64(intent.CreateGas)
+			size, duration = intent.SizeBytes, intent.DurationDays
+			if intent.BatchNonce != nil {
+				depth = int(intent.Depth)
+				approveGas, createGas = int64(intent.ApproveGas), int64(intent.CreateGas)
+			}
 		}
 		var initial, total, gas, feeCap, tipCap, quote any
 		if intent.InitialBalancePerChunk != nil {
@@ -589,6 +727,162 @@ func (s *Store) CreateOrResumeRepositoryCreate(ctx context.Context, intent Repos
 	return out, nil
 }
 
+// FindLatestRepositoryCreate returns the newest intent for a name, including
+// terminal rows, so a completed purchase can be replayed without re-buying.
+func (s *Store) FindLatestRepositoryCreate(ctx context.Context, registryID int64, name string) (RepositoryCreate, bool, error) {
+	if s == nil || s.DB == nil || registryID <= 0 || name == "" {
+		return RepositoryCreate{}, false, ErrStorageNotFound
+	}
+	row := s.DB.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates
+		where registry_id = ? and name = ? order by id desc limit 1`, registryID, name)
+	var out RepositoryCreate
+	if err := scanRepositoryCreate(row, &out); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RepositoryCreate{}, false, nil
+		}
+		return RepositoryCreate{}, false, ErrStorageUnavailable
+	}
+	return out, true, nil
+}
+
+// GetRepositoryCreate reads one durable repository intent by id.
+func (s *Store) GetRepositoryCreate(ctx context.Context, id int64) (RepositoryCreate, error) {
+	if s == nil || s.DB == nil || id <= 0 {
+		return RepositoryCreate{}, ErrStorageNotFound
+	}
+	var out RepositoryCreate
+	if err := scanRepositoryCreate(s.DB.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, id), &out); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RepositoryCreate{}, ErrStorageNotFound
+		}
+		return RepositoryCreate{}, ErrStorageUnavailable
+	}
+	return out, nil
+}
+
+// BindRepositoryQuote fills the exact accepted quote/nonce on a claimed
+// dedicated reservation. The first writer wins; later callers read that row.
+func (s *Store) BindRepositoryQuote(ctx context.Context, id int64, intent RepositoryCreate, now time.Time) (RepositoryCreate, error) {
+	if intent.BatchNonce == nil || intent.TotalBZZ == nil || intent.InitialBalancePerChunk == nil ||
+		intent.NativeGasCost == nil || intent.GasFeeCap == nil || intent.GasTipCap == nil || intent.QuoteExpiresAt == nil {
+		return RepositoryCreate{}, ErrStorageInvalid
+	}
+	var out RepositoryCreate
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		res, err := c.ExecContext(ctx, `update repository_creates
+			set batch_nonce = ?, depth = ?, initial_balance_per_chunk = ?, total_bzz = ?,
+				native_gas_cost = ?, approve_gas = ?, create_gas = ?, gas_fee_cap = ?,
+				gas_tip_cap = ?, quote_expires_at = ?, updated_at = ?
+			where id = ? and mode = 'dedicated' and stage = ? and quote_expires_at is null and batch_nonce is null`,
+			intent.BatchNonce[:], int(intent.Depth), intent.InitialBalancePerChunk.String(), intent.TotalBZZ.String(),
+			intent.NativeGasCost.String(), int64(intent.ApproveGas), int64(intent.CreateGas), intent.GasFeeCap.String(),
+			intent.GasTipCap.String(), intent.QuoteExpiresAt.UTC().Format(time.RFC3339Nano),
+			now.UTC().Format(time.RFC3339Nano), id, repositoryCreateStageReserved)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			var stage string
+			var quote sql.NullString
+			if err := c.QueryRowContext(ctx, `select stage, quote_expires_at from repository_creates where id = ?`, id).Scan(&stage, &quote); err != nil {
+				return ErrStorageNotFound
+			}
+			if stage == repositoryCreateStageReserved && quote.Valid {
+				// Another writer bound this exact reservation first.
+			} else if stage == repositoryCreateStageReserved {
+				return ErrStorageConflict
+			}
+		}
+		return scanRepositoryCreate(c.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, id), &out)
+	})
+	if err != nil {
+		return RepositoryCreate{}, err
+	}
+	return out, nil
+}
+
+// ReserveRepositoryApproveOperation binds the exact approve row before the
+// executor runs. A retry returns the same binding.
+func (s *Store) ReserveRepositoryApproveOperation(ctx context.Context, id int64) (RepositoryCreate, ChainOperation, error) {
+	var row RepositoryCreate
+	var op ChainOperation
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if err := scanRepositoryCreate(c.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, id), &row); err != nil {
+			return ErrStorageNotFound
+		}
+		if row.Stage == repositoryCreateStageApproveReserved && row.ApproveOperationID != nil {
+			if err := getChainOperation(ctx, c, *row.ApproveOperationID, &op); err != nil {
+				return ErrStorageUnavailable
+			}
+			return nil
+		}
+		if row.Stage != repositoryCreateStageReserved || row.Mode != "dedicated" || row.QuoteExpiresAt == nil || row.BatchNonce == nil {
+			return ErrStorageConflict
+		}
+		reserved, err := reserveChainOperationTx(ctx, c, row.RegistryID, ChainOperationKindBuy, ChainOperationStepApprove, "repository", row.ID, s.nowUTC())
+		if err != nil {
+			return err
+		}
+		res, err := c.ExecContext(ctx, `update repository_creates
+			set stage = ?, approve_operation_id = ?, updated_at = ?
+			where id = ? and mode = 'dedicated' and stage = ? and approve_operation_id is null`,
+			repositoryCreateStageApproveReserved, reserved.ID, s.nowUTC().Format(time.RFC3339Nano), row.ID, repositoryCreateStageReserved)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		op = reserved
+		return scanRepositoryCreate(c.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, row.ID), &row)
+	})
+	if err != nil {
+		return RepositoryCreate{}, ChainOperation{}, err
+	}
+	return row, op, nil
+}
+
+// ReserveRepositoryCreateOperation binds the exact createBatch row after its
+// approve step is confirmed.
+func (s *Store) ReserveRepositoryCreateOperation(ctx context.Context, id int64) (RepositoryCreate, ChainOperation, error) {
+	var row RepositoryCreate
+	var op ChainOperation
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if err := scanRepositoryCreate(c.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, id), &row); err != nil {
+			return ErrStorageNotFound
+		}
+		if row.Stage == repositoryCreateStageCreateReserved && row.CreateOperationID != nil {
+			if err := getChainOperation(ctx, c, *row.CreateOperationID, &op); err != nil {
+				return ErrStorageUnavailable
+			}
+			return nil
+		}
+		if row.Stage != repositoryCreateStageApproved || row.ApproveOperationID == nil || row.Mode != "dedicated" {
+			return ErrStorageConflict
+		}
+		reserved, err := reserveChainOperationTx(ctx, c, row.RegistryID, ChainOperationKindBuy, ChainOperationStepCreate, "repository", row.ID, s.nowUTC())
+		if err != nil {
+			return err
+		}
+		res, err := c.ExecContext(ctx, `update repository_creates
+			set stage = ?, create_operation_id = ?, updated_at = ?
+			where id = ? and mode = 'dedicated' and stage = ? and create_operation_id is null`,
+			repositoryCreateStageCreateReserved, reserved.ID, s.nowUTC().Format(time.RFC3339Nano), row.ID, repositoryCreateStageApproved)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		op = reserved
+		return scanRepositoryCreate(c.QueryRowContext(ctx, `select `+repositoryCreateColumns+` from repository_creates where id = ?`, row.ID), &row)
+	})
+	if err != nil {
+		return RepositoryCreate{}, ChainOperation{}, err
+	}
+	return row, op, nil
+}
+
 func nullString(v string) any {
 	if v == "" {
 		return nil
@@ -597,11 +891,33 @@ func nullString(v string) any {
 }
 
 func (s *Store) MarkRepositoryApproved(ctx context.Context, id, operationID int64, now time.Time) error {
-	return s.updateRepositoryStage(ctx, id, repositoryCreateStageApproved, now, []string{
-		repositoryCreateStageReserved, repositoryCreateStageApproved,
-	}, func(c *sql.Conn, ctx context.Context) error {
-		_, err := c.ExecContext(ctx, `update repository_creates set approve_operation_id = ? where id = ?`, operationID, id)
-		return err
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var stage string
+		var bound sql.NullInt64
+		if err := c.QueryRowContext(ctx, `select stage, approve_operation_id from repository_creates where id = ?`, id).Scan(&stage, &bound); err != nil {
+			return ErrStorageNotFound
+		}
+		if !bound.Valid || bound.Int64 != operationID {
+			return ErrStorageConflict
+		}
+		if stage != repositoryCreateStageApproveReserved {
+			switch stage {
+			case repositoryCreateStageApproved, repositoryCreateStageCreateReserved, repositoryCreateStagePersisted, repositoryCreateStagePending, repositoryCreateStageCompleted:
+				return nil
+			default:
+				return ErrStorageConflict
+			}
+		}
+		res, err := c.ExecContext(ctx, `update repository_creates set stage = ?, updated_at = ?
+			where id = ? and stage = ? and approve_operation_id = ?`,
+			repositoryCreateStageApproved, now.UTC().Format(time.RFC3339Nano), id, repositoryCreateStageApproveReserved, operationID)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		return nil
 	})
 }
 
@@ -625,16 +941,24 @@ func (s *Store) CommitRepositoryCreateBatch(ctx context.Context, id, operationID
 			}
 			return nil
 		}
-		if stage != repositoryCreateStageReserved && stage != repositoryCreateStageApproved && stage != repositoryCreateStageCreated {
+		if stage != repositoryCreateStageCreateReserved {
+			return ErrStorageConflict
+		}
+		var bound sql.NullInt64
+		if err := c.QueryRowContext(ctx, `select create_operation_id from repository_creates where id = ?`, id).Scan(&bound); err != nil {
+			return ErrStorageNotFound
+		}
+		if !bound.Valid || bound.Int64 != operationID {
 			return ErrStorageConflict
 		}
 		if err := ensureStampBatchRow(ctx, c, registryID, created, now); err != nil {
 			return ErrStorageUnavailable
 		}
 		res, err := c.ExecContext(ctx, `update repository_creates
-			set stage = ?, batch_id = ?, create_operation_id = ?, updated_at = ?
-			where id = ? and batch_id is null`, repositoryCreateStagePersisted, created.BatchID[:], operationID,
-			now.UTC().Format(time.RFC3339Nano), id)
+			set stage = ?, batch_id = ?, updated_at = ?
+			where id = ? and stage = ? and create_operation_id = ? and batch_id is null`,
+			repositoryCreateStagePersisted, created.BatchID[:], now.UTC().Format(time.RFC3339Nano),
+			id, repositoryCreateStageCreateReserved, operationID)
 		if err != nil {
 			return ErrStorageUnavailable
 		}
@@ -664,12 +988,17 @@ func (s *Store) CompleteRepositoryCreate(ctx context.Context, id int64, now time
 
 func (s *Store) FailRepositoryCreate(ctx context.Context, id int64, conflict bool, now time.Time) error {
 	stage := repositoryCreateStageFailed
-	allowed := []string{repositoryCreateStageReserved, repositoryCreateStageApproved, repositoryCreateStageFailed}
+	allowed := []string{
+		repositoryCreateStageReserved, repositoryCreateStageApproveReserved,
+		repositoryCreateStageApproved, repositoryCreateStageCreateReserved,
+		repositoryCreateStageFailed,
+	}
 	var callback func(*sql.Conn, context.Context) error
 	if conflict {
 		stage = repositoryCreateStageConflict
 		allowed = []string{
-			repositoryCreateStageReserved, repositoryCreateStageApproved,
+			repositoryCreateStageReserved, repositoryCreateStageApproveReserved,
+			repositoryCreateStageApproved, repositoryCreateStageCreateReserved,
 			repositoryCreateStagePersisted, repositoryCreateStagePending,
 			repositoryCreateStageConflict,
 		}

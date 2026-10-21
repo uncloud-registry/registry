@@ -399,7 +399,10 @@ func TestRepoIndexWriterRegistriesIndependent(t *testing.T) {
 	}
 
 	// Hold registry A's writer lock; registry B must not block on it.
-	unlock := w.lock(regA.ID)
+	unlock, err := w.lock(context.Background(), regA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer unlock()
 
 	done := make(chan error, 1)

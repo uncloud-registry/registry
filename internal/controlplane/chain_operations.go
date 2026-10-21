@@ -80,27 +80,56 @@ func (s *Store) ReserveChainOperation(ctx context.Context, registryID int64, kin
 	if err := validateChainOperationKindStep(kind, step); err != nil {
 		return ChainOperation{}, err
 	}
-
 	var op ChainOperation
 	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
-		now := s.nowUTC().Format(time.RFC3339)
-		res, err := c.ExecContext(ctx, `insert into chain_operations
-			(registry_id, kind, step, status, attempts, retryable, created_at, updated_at)
-			values (?, ?, ?, ?, 0, 0, ?, ?)`,
-			registryID, kind, step, ChainOperationStatusReserved, now, now)
-		if err != nil {
-			if isUniqueConstraintViolation(err) {
-				return ErrChainOperationActive
-			}
-			return err
-		}
-		id, err := res.LastInsertId()
+		row, err := reserveChainOperationTx(ctx, c, registryID, kind, step, "", 0, s.nowUTC())
 		if err != nil {
 			return err
 		}
-		return getChainOperation(ctx, c, id, &op)
+		op = row
+		return nil
 	})
 	if err != nil {
+		return ChainOperation{}, err
+	}
+	return op, nil
+}
+
+// reserveChainOperationTx inserts one reserved step. A non-empty intentKind and
+// positive intentID bind the row to the exact logical storage intent; migration
+// triggers refuse a mismatched registry/kind/step/stage.
+func reserveChainOperationTx(ctx context.Context, c *sql.Conn, registryID int64, kind, step, intentKind string, intentID int64, now time.Time) (ChainOperation, error) {
+	if err := validateChainOperationKindStep(kind, step); err != nil {
+		return ChainOperation{}, err
+	}
+	var intent any
+	if intentKind != "" {
+		if (intentKind != "topup" && intentKind != "repository") || intentID <= 0 {
+			return ChainOperation{}, ErrChainOperationInvalid
+		}
+		intent = intentKind
+	}
+	var idValue any
+	if intentID > 0 {
+		idValue = intentID
+	}
+	nowText := now.UTC().Format(time.RFC3339)
+	res, err := c.ExecContext(ctx, `insert into chain_operations
+		(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+		values (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+		registryID, kind, step, ChainOperationStatusReserved, intent, idValue, nowText, nowText)
+	if err != nil {
+		if isUniqueConstraintViolation(err) {
+			return ChainOperation{}, ErrChainOperationActive
+		}
+		return ChainOperation{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return ChainOperation{}, err
+	}
+	var op ChainOperation
+	if err := getChainOperation(ctx, c, id, &op); err != nil {
 		return ChainOperation{}, err
 	}
 	return op, nil

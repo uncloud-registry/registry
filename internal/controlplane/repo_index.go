@@ -30,6 +30,15 @@ var ErrRepoIndexStale = errors.New("repo index head does not match the recorded 
 
 var ErrRepoLimit = errors.New("registry repo index is at capacity")
 
+// ErrRepoNameReserved is returned when a durable repository-creation intent
+// owns the name but the caller is not the matching publication path.
+var ErrRepoNameReserved = errors.New("repository name is durably reserved")
+
+// RepoIndexReservations exposes the durable repository-name reservation.
+type RepoIndexReservations interface {
+	FindActiveRepositoryCreate(ctx context.Context, registryID int64, name string) (RepositoryCreate, bool, error)
+}
+
 // RepoIndexWriter maintains the per-registry RepoIndexDocument behind the
 // v1:repos feed. It is the single writer of that feed: one keyed mutex per
 // registry id serialises EnsureRepo calls so concurrent first pushes to
@@ -57,6 +66,9 @@ type RepoIndexWriter struct {
 	Heads RepoIndexHeads
 	// Now is the injectable clock for the entry createdAt.
 	Now func() time.Time
+	// Reservations is the durable repository-name reservation. When set,
+	// normal EnsureRepo paths refuse names owned by an active intent.
+	Reservations RepoIndexReservations
 
 	mu    sync.Mutex
 	locks map[string]*repoIndexLock
@@ -66,13 +78,13 @@ type RepoIndexWriter struct {
 // map entry is reclaimed once no writer holds it (the same pattern as
 // ChunkRegistryFeedUpdater.lockFeed).
 type repoIndexLock struct {
-	mu   sync.Mutex
-	refs int
+	token chan struct{}
+	refs  int
 }
 
-// lock returns the unlock for the registry's writer lock. Callers must hold it
-// for the whole EnsureRepo call.
-func (w *RepoIndexWriter) lock(registryID int64) func() {
+// lock returns a context-aware unlock for the registry's writer lock. Callers
+// must hold it for the whole EnsureRepo call.
+func (w *RepoIndexWriter) lock(ctx context.Context, registryID int64) (func(), error) {
 	key := fmt.Sprintf("%d", registryID)
 	w.mu.Lock()
 	if w.locks == nil {
@@ -80,20 +92,31 @@ func (w *RepoIndexWriter) lock(registryID int64) func() {
 	}
 	l := w.locks[key]
 	if l == nil {
-		l = &repoIndexLock{}
+		l = &repoIndexLock{token: make(chan struct{}, 1)}
+		l.token <- struct{}{}
 		w.locks[key] = l
 	}
 	l.refs++
 	w.mu.Unlock()
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
+	select {
+	case <-l.token:
+		return func() {
+			l.token <- struct{}{}
+			w.mu.Lock()
+			l.refs--
+			if l.refs == 0 {
+				delete(w.locks, key)
+			}
+			w.mu.Unlock()
+		}, nil
+	case <-ctx.Done():
 		w.mu.Lock()
 		l.refs--
 		if l.refs == 0 {
 			delete(w.locks, key)
 		}
 		w.mu.Unlock()
+		return nil, ctx.Err()
 	}
 }
 
@@ -106,7 +129,10 @@ func (w *RepoIndexWriter) WithRepoWriteLock(ctx context.Context, reg Registry, r
 	if err := w.validateRepoIndex(reg, repo); err != nil {
 		return err
 	}
-	unlock := w.lock(reg.ID)
+	unlock, err := w.lock(ctx, reg.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	doc, _, err := w.loadRepoIndexLocked(ctx, reg, true)
 	if err != nil {
@@ -128,9 +154,12 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	if !spec.IsValidRepoIndexStamp(stamp) {
 		return errors.New("repo index writer: invalid stamp")
 	}
-	unlock := w.lock(reg.ID)
+	unlock, err := w.lock(ctx, reg.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
-	return w.ensureRepoLocked(ctx, reg, repo, stamp)
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0)
 }
 
 // EnsureRepoLocked is EnsureRepo without acquiring the writer lock. The caller
@@ -140,7 +169,17 @@ func (w *RepoIndexWriter) EnsureRepoLocked(ctx context.Context, reg Registry, re
 	if !spec.IsValidRepoIndexStamp(stamp) {
 		return errors.New("repo index writer: invalid stamp")
 	}
-	return w.ensureRepoLocked(ctx, reg, repo, stamp)
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0)
+}
+
+// EnsureRepoForReservationLocked publishes a name owned by the matching durable
+// reservation. The caller MUST hold the writer lock. It never bypasses a
+// different reservation.
+func (w *RepoIndexWriter) EnsureRepoForReservationLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64) error {
+	if !spec.IsValidRepoIndexStamp(stamp) || reservationID <= 0 {
+		return errors.New("repo index writer: invalid reservation stamp")
+	}
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, reservationID)
 }
 
 func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
@@ -159,7 +198,7 @@ func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
 	return nil
 }
 
-func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string) error {
+func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64) error {
 	doc, repairRef, err := w.loadRepoIndexLocked(ctx, reg, true)
 	if err != nil {
 		return err
@@ -179,6 +218,19 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 			}
 		}
 		return nil
+	}
+
+	if w.Reservations != nil {
+		reserved, ok, err := w.Reservations.FindActiveRepositoryCreate(ctx, reg.ID, repo)
+		if err != nil {
+			return dataFreeRepoIndex("read repository reservation", err)
+		}
+		if ok && (reservationID <= 0 || reserved.ID != reservationID) {
+			return ErrRepoNameReserved
+		}
+		if !ok && reservationID > 0 {
+			return ErrRepoNameReserved
+		}
 	}
 
 	maxRepos := w.MaxRepos
@@ -291,7 +343,10 @@ func (w *RepoIndexWriter) HasRepo(ctx context.Context, reg Registry, repo string
 	if err := w.validateRepoIndex(reg, repo); err != nil {
 		return false, err
 	}
-	unlock := w.lock(reg.ID)
+	unlock, err := w.lock(ctx, reg.ID)
+	if err != nil {
+		return false, err
+	}
 	defer unlock()
 	doc, _, err := w.loadRepoIndexLocked(ctx, reg, false)
 	if err != nil {

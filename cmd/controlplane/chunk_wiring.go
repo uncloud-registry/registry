@@ -92,11 +92,12 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 	// resolves it through the signer's shared FeedReader, and guards the head
 	// against staleness in the one Store.
 	repoIndex := &controlplane.RepoIndexWriter{
-		Documents: objects,
-		Feeds:     boot,
-		Resolve:   reader,
-		Heads:     store,
-		MaxRepos:  controlplane.DefaultMaxReposPerRegistry,
+		Documents:    objects,
+		Feeds:        boot,
+		Resolve:      reader,
+		Heads:        store,
+		MaxRepos:     controlplane.DefaultMaxReposPerRegistry,
+		Reservations: store,
 	}
 
 	// The signer passes an explicit create flag, so it uses the RAW updater,

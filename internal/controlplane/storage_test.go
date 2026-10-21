@@ -158,13 +158,23 @@ func TestListStampsCombinesChainBalanceUsageAndExpiry(t *testing.T) {
 	}
 }
 
-func TestStartTopUpAfterCompletionIsANewLogicalTopUp(t *testing.T) {
-	svc, h, batch, _, _ := storageTopUpHarness(t)
+func TestStartTopUpAfterCompletionWindowIsANewLogicalTopUp(t *testing.T) {
+	svc, h, batch, quotes, _ := storageTopUpHarness(t)
 	ctx := context.Background()
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	batchHex := hex.EncodeToString(batch[:])
 	first, err := svc.StartTopUp(ctx, h.reg.OwnerUserID, h.reg.ID, batchHex, TopUpStartRequest{Days: 30})
 	if err != nil {
 		t.Fatalf("first StartTopUp: %v", err)
+	}
+	// The accepted quote defines the duplicate/retry window. Once it has
+	// elapsed, the same user request is a new logical top-up.
+	now = now.Add(3 * time.Minute)
+	svc.StorageNow = func() time.Time { return now }
+	quotes.pricing.ValidUntil = now.Add(2 * time.Minute)
+	if _, err := h.store.DB.Exec(`update storage_topups set quote_expires_at=? where registry_id=? and stage='completed'`,
+		now.Add(-time.Minute).Format(time.RFC3339Nano), h.reg.ID); err != nil {
+		t.Fatalf("expire completed quote: %v", err)
 	}
 	second, err := svc.StartTopUp(ctx, h.reg.OwnerUserID, h.reg.ID, batchHex, TopUpStartRequest{Days: 30})
 	if err != nil {
@@ -492,6 +502,7 @@ func storageRepoHarness(t *testing.T) (*Service, *chainExecutorHarness, *repoInd
 		t.Fatalf("set management batch: %v", err)
 	}
 	w, objs, feeds, _ := newRepoIndexWriter(t, 0)
+	w.Reservations = h.store
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	w.Now = func() time.Time { return now }
 	quotes := &storageLifecycleQuotes{quote: LifecycleQuote{
@@ -617,10 +628,14 @@ func TestCreateDedicatedRepositoryBuysOwnedBatchThenWritesIndex(t *testing.T) {
 	if entry := doc.Repos["team-private"]; entry.Stamp != hex.EncodeToString(dedicated[:]) {
 		t.Fatalf("repo stamp = %q, want dedicated batch", entry.Stamp)
 	}
-	if _, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
+	duplicate, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
 		Name: "team-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
-	}); !errors.Is(err, ErrStorageConflict) {
-		t.Fatalf("duplicate dedicated error = %v, want conflict", err)
+	})
+	if err != nil {
+		t.Fatalf("duplicate dedicated error = %v, want idempotent success", err)
+	}
+	if duplicate.BatchID == nil || *duplicate.BatchID != hex.EncodeToString(dedicated[:]) {
+		t.Fatalf("duplicate dedicated batch = %+v", duplicate.BatchID)
 	}
 	ops, _ = h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
 	if len(ops) != 2 || h.txs.approveCalls != 1 || h.txs.createCalls != 1 || objs.putCalls() != 1 || feeds.updateCalls() != 1 {

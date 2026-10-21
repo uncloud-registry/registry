@@ -1194,3 +1194,304 @@ func TestMigration22ChainReceiptCoherence(t *testing.T) {
 		t.Fatalf("scanner returned aliased (not cloned) receipt BLOB: %q", op.ReceiptData)
 	}
 }
+
+// TestMigration22StorageIntentGuards pins the durable storage-intent schema:
+// stage/field coherence, exact chain-operation binding, immutable intent links,
+// and rejection of forged cross-registry/wrong-kind/wrong-step/stale-stage rows.
+func TestMigration22StorageIntentGuards(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "intent-owner@example.com")
+	regID := seedV21Registry(t, db, "intent", "ready", owner)
+	otherRegID := seedV21Registry(t, db, "intent-other", "ready", owner)
+	now := "2026-01-01T00:00:00Z"
+	mustFail := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected %s to be rejected", name)
+		}
+	}
+	mustPass := func(name string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("expected %s to pass: %v", name, err)
+		}
+	}
+
+	res, err := db.Exec(`insert into storage_topups
+		(registry_id, batch_id, days, stage, amount_per_chunk, total_bzz, native_gas_cost,
+		 last_price, approve_gas, topup_gas, gas_fee_cap, gas_tip_cap, quote_expires_at, created_at, updated_at)
+		values (?, randomblob(32), 30, 'quoted', '1', '2', '0', '1', 21000, 22000, '1', '1', ?, ?, ?)`,
+		regID, now, now, now)
+	if err != nil {
+		t.Fatalf("insert quoted topup: %v", err)
+	}
+	topupID, _ := res.LastInsertId()
+
+	mustFail("partial approve binding without operation", func() error {
+		_, err := db.Exec(`update storage_topups set stage='approve_reserved' where id=?`, topupID)
+		return err
+	}())
+	mustFail("cross-registry chain binding", func() error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+			values (?, 'topup', 'approve', 'reserved', 0, 0, 'topup', ?, ?, ?)`,
+			otherRegID, topupID, now, now)
+		return err
+	}())
+	mustFail("wrong-kind chain binding", func() error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+			values (?, 'buy', 'approve', 'reserved', 0, 0, 'topup', ?, ?, ?)`,
+			regID, topupID, now, now)
+		return err
+	}())
+	mustFail("wrong-step chain binding", func() error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+			values (?, 'topup', 'topup', 'reserved', 0, 0, 'topup', ?, ?, ?)`,
+			regID, topupID, now, now)
+		return err
+	}())
+
+	res, err = db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+		values (?, 'topup', 'approve', 'reserved', 0, 0, 'topup', ?, ?, ?)`, regID, topupID, now, now)
+	if err != nil {
+		t.Fatalf("insert bound approve: %v", err)
+	}
+	approveID, _ := res.LastInsertId()
+	mustPass("bind approve stage", func() error {
+		_, err := db.Exec(`update storage_topups set stage='approve_reserved', approve_operation_id=? where id=?`, approveID, topupID)
+		return err
+	}())
+	mustFail("missing operation id", func() error {
+		_, err := db.Exec(`update storage_topups set approve_operation_id=999999 where id=?`, topupID)
+		return err
+	}())
+	confirmChain := func(id int64, nonce int64) {
+		t.Helper()
+		hash := fmt.Sprintf("0x%064x", id)
+		if _, err := db.Exec(`update chain_operations
+			set status='confirmed', nonce=?, raw_transaction=?, transaction_hash=?, receipt_status=1,
+				receipt_block_number=1, receipt_data=?, updated_at=?
+			where id=?`, nonce, []byte("raw"), hash, []byte("receipt"), now, id); err != nil {
+			t.Fatalf("confirm chain operation %d: %v", id, err)
+		}
+	}
+	confirmChain(approveID, 1)
+	mustPass("approve stage", func() error {
+		_, err := db.Exec(`update storage_topups set stage='approved' where id=?`, topupID)
+		return err
+	}())
+	mustFail("topup step before approved stage", func() error {
+		_, err := db.Exec(`update storage_topups set stage='approve_reserved' where id=?`, topupID)
+		return err
+	}())
+
+	res, err = db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+		values (?, 'topup', 'topup', 'reserved', 0, 0, 'topup', ?, ?, ?)`, regID, topupID, now, now)
+	if err != nil {
+		t.Fatalf("insert bound topup: %v", err)
+	}
+	topupOpID, _ := res.LastInsertId()
+	mustPass("topup reservation stage", func() error {
+		_, err := db.Exec(`update storage_topups set stage='topup_reserved', topup_operation_id=? where id=?`, topupOpID, topupID)
+		return err
+	}())
+	mustFail("confirmed before topup receipt", func() error {
+		_, err := db.Exec(`update storage_topups set stage='confirmed', resulting_expiry_at=? where id=?`, now, topupID)
+		return err
+	}())
+	mustFail("completed without expiry result", func() error {
+		_, err := db.Exec(`update storage_topups set stage='completed' where id=?`, topupID)
+		return err
+	}())
+	confirmChain(topupOpID, 2)
+	mustPass("confirmed stage", func() error {
+		_, err := db.Exec(`update storage_topups set stage='confirmed', resulting_expiry_at=? where id=?`, now, topupID)
+		return err
+	}())
+	mustFail("immutable intent link", func() error {
+		_, err := db.Exec(`update chain_operations set intent_id=? where id=?`, topupOpID+1, topupOpID)
+		return err
+	}())
+
+	res, err = db.Exec(`insert into repository_creates
+		(registry_id, name, mode, size_bytes, duration_days, redundancy, stage, created_at, updated_at)
+		values (?, 'guarded-repo', 'dedicated', 1024, 30, 'none', 'reserved', ?, ?)`, regID, now, now)
+	if err != nil {
+		t.Fatalf("insert dedicated reservation: %v", err)
+	}
+	repoID, _ := res.LastInsertId()
+	mustFail("repository approve without bound quote", func() error {
+		_, err := db.Exec(`update repository_creates set stage='approve_reserved' where id=?`, repoID)
+		return err
+	}())
+	mustPass("bind repository quote", func() error {
+		_, err := db.Exec(`update repository_creates
+			set batch_nonce=randomblob(32), depth=20, initial_balance_per_chunk='1', total_bzz='2',
+				native_gas_cost='0', approve_gas=21000, create_gas=50000, gas_fee_cap='1',
+				gas_tip_cap='1', quote_expires_at=?
+			where id=?`, now, repoID)
+		return err
+	}())
+	mustFail("cross-registry repository chain binding", func() error {
+		_, err := db.Exec(`insert into chain_operations
+			(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+			values (?, 'buy', 'approve', 'reserved', 0, 0, 'repository', ?, ?, ?)`,
+			otherRegID, repoID, now, now)
+		return err
+	}())
+	res, err = db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+		values (?, 'buy', 'approve', 'reserved', 0, 0, 'repository', ?, ?, ?)`, regID, repoID, now, now)
+	if err != nil {
+		t.Fatalf("insert repository approve: %v", err)
+	}
+	repoApproveID, _ := res.LastInsertId()
+	mustPass("repository approve binding", func() error {
+		_, err := db.Exec(`update repository_creates set stage='approve_reserved', approve_operation_id=? where id=?`, repoApproveID, repoID)
+		return err
+	}())
+	mustFail("repository approved before receipt", func() error {
+		_, err := db.Exec(`update repository_creates set stage='approved' where id=?`, repoID)
+		return err
+	}())
+	confirmChain(repoApproveID, 3)
+	mustPass("repository approved stage", func() error {
+		_, err := db.Exec(`update repository_creates set stage='approved' where id=?`, repoID)
+		return err
+	}())
+	res, err = db.Exec(`insert into chain_operations
+		(registry_id, kind, step, status, attempts, retryable, intent_kind, intent_id, created_at, updated_at)
+		values (?, 'buy', 'create', 'reserved', 0, 0, 'repository', ?, ?, ?)`, regID, repoID, now, now)
+	if err != nil {
+		t.Fatalf("insert repository create: %v", err)
+	}
+	repoCreateID, _ := res.LastInsertId()
+	mustPass("repository create reservation", func() error {
+		_, err := db.Exec(`update repository_creates set stage='create_reserved', create_operation_id=? where id=?`, repoCreateID, repoID)
+		return err
+	}())
+	mustFail("batch persisted before create receipt", func() error {
+		_, err := db.Exec(`update repository_creates set stage='batch_persisted', batch_id=randomblob(32) where id=?`, repoID)
+		return err
+	}())
+	confirmChain(repoCreateID, 4)
+	mustPass("repository batch persisted stage", func() error {
+		_, err := db.Exec(`update repository_creates set stage='batch_persisted', batch_id=randomblob(32) where id=?`, repoID)
+		return err
+	}())
+	mustFail("pending index without batch", func() error {
+		_, err := db.Exec(`update repository_creates set stage='pending_index', batch_id=null where id=?`, repoID)
+		return err
+	}())
+}
+
+// TestMigration22StorageSchemaIdentity freezes the exact table/index/trigger
+// SQL added by migration 22 and proves a fresh database and a genuine
+// v21->v22 upgrade produce byte-identical schema objects.
+func TestMigration22StorageSchemaIdentity(t *testing.T) {
+	expected := map[string]string{}
+	canonical := func(stmt string) string {
+		for _, prefix := range []string{"create unique index ", "create table ", "create index ", "create trigger "} {
+			if strings.HasPrefix(stmt, prefix) {
+				return strings.ToUpper(prefix[:len(prefix)-1]) + " " + stmt[len(prefix):]
+			}
+		}
+		return stmt
+	}
+	add := func(typ, name, sql string) { expected[typ+"|"+name] = canonical(sql) }
+	add("table", "chain_operations", chainOperationsTableSQL)
+	add("table", "storage_topups", storageTopUpsTableSQL)
+	add("table", "repository_creates", repositoryCreatesTableSQL)
+	add("index", "idx_chain_operations_active", chainOperationsIndexSQLs[0])
+	add("index", "idx_chain_operations_transaction_hash", chainOperationsIndexSQLs[1])
+	for _, stmt := range storageTopUpIndexSQLs {
+		add("index", "idx_storage_topups_active", stmt)
+	}
+	for _, stmt := range repositoryCreatesIndexSQLs {
+		add("index", "idx_repository_creates_active", stmt)
+	}
+	triggerNames := []string{
+		"chain_operations_intent_insert_guard",
+		"chain_operations_intent_update_guard",
+		"storage_topups_operation_insert_guard",
+		"storage_topups_operation_update_guard",
+		"repository_creates_operation_insert_guard",
+		"repository_creates_operation_update_guard",
+		"storage_topups_stage_transition_guard",
+		"repository_creates_stage_transition_guard",
+	}
+	for i, stmt := range durableStorageGuardTriggerSQLs {
+		add("trigger", triggerNames[i], stmt)
+	}
+	read := func(db *sql.DB) map[string]string {
+		t.Helper()
+		rows, err := db.Query(`select type, name, sql from sqlite_master
+			where sql is not null and (
+				name in ('chain_operations','storage_topups','repository_creates')
+				or name like 'idx_chain_operations_%'
+				or name like 'idx_storage_topups_%'
+				or name like 'idx_repository_creates_%'
+				or name like 'chain_operations_intent_%'
+				or name like 'storage_topups_%guard'
+				or name like 'repository_creates_%guard')
+			order by type, name`)
+		if err != nil {
+			t.Fatalf("read schema objects: %v", err)
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var typ, name, stmt string
+			if err := rows.Scan(&typ, &name, &stmt); err != nil {
+				t.Fatal(err)
+			}
+			out[typ+"|"+name] = stmt
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	assertExact := func(label string, got map[string]string) {
+		t.Helper()
+		if len(got) != len(expected) {
+			t.Fatalf("%s schema objects = %d, want %d: %+v", label, len(got), len(expected), got)
+		}
+		for name, want := range expected {
+			if got[name] != want {
+				t.Fatalf("%s object %s SQL mismatch:\ngot  %q\nwant %q", label, name, got[name], want)
+			}
+		}
+	}
+
+	freshDB := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, freshDB); err != nil {
+		t.Fatalf("fresh migrations: %v", err)
+	}
+	fresh := read(freshDB)
+	assertExact("fresh", fresh)
+
+	upgradedDB := openRawTestDB(t)
+	if err := applyMigrationsThrough(ctx, upgradedDB, 21); err != nil {
+		t.Fatalf("v21 fixture: %v", err)
+	}
+	if err := ApplyMigrations(ctx, upgradedDB); err != nil {
+		t.Fatalf("v21 upgrade: %v", err)
+	}
+	upgraded := read(upgradedDB)
+	assertExact("v21 upgrade", upgraded)
+	for name, freshSQL := range fresh {
+		if upgraded[name] != freshSQL {
+			t.Fatalf("fresh/upgrade object %s differs:\nfresh %q\nupgraded %q", name, freshSQL, upgraded[name])
+		}
+	}
+}

@@ -71,15 +71,22 @@ type Service struct {
 
 	// TEST-ONLY crash hooks for durable storage-operation recovery. Each hook
 	// runs after the named durable boundary and before the next side effect.
-	StorageAfterTopUpPersist func() error
-	StorageAfterTopUpApprove func() error
-	StorageAfterTopUpConfirm func() error
-	StorageAfterTopUpExpiry  func() error
-	StorageAfterRepoReserve  func() error
-	StorageAfterRepoApprove  func() error
-	StorageAfterRepoCreate   func() error
-	StorageAfterRepoBatch    func() error
-	StorageAfterRepoIndex    func() error
+	StorageAfterTopUpPersist        func() error
+	StorageAfterTopUpApproveReserve func() error
+	StorageAfterTopUpApprove        func() error
+	StorageAfterTopUpTopUpReserve   func() error
+	StorageAfterTopUpConfirm        func() error
+	StorageAfterTopUpExpiry         func() error
+	StorageAfterTopUpCompleted      func() error
+	StorageAfterRepoReserve         func() error
+	StorageAfterRepoQuote           func() error
+	StorageAfterRepoApproveReserve  func() error
+	StorageAfterRepoApprove         func() error
+	StorageAfterRepoCreateReserve   func() error
+	StorageAfterRepoCreate          func() error
+	StorageAfterRepoBatch           func() error
+	StorageAfterRepoIndex           func() error
+	StorageAfterRepoCompleted       func() error
 
 	// topUpCalls coalesces concurrent identical in-flight top-up starts. The
 	// durable storage_topups/chain_operations rows remain the authority.

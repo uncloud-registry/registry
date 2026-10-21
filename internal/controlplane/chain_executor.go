@@ -196,6 +196,57 @@ type operationExpectation struct {
 // ExecuteApprove durably executes an approve step for kind buy or topup.
 type ChainFence func(context.Context) error
 
+// ExecuteApproveExact resumes one already-reserved approve operation. It never
+// acquires or creates a different row.
+func (e *ChainExecutor) ExecuteApproveExact(ctx context.Context, operationID, registryID int64, kind string, req ApproveRequest, fence ChainFence) (ChainOperation, error) {
+	if kind != ChainOperationKindBuy && kind != ChainOperationKindTopUp {
+		return ChainOperation{}, ErrChainOperationInvalid
+	}
+	data, err := chainpkg.EncodeApprove(req.Spender, req.Amount)
+	if err != nil {
+		return ChainOperation{}, ErrChainOperationInvalid
+	}
+	exp := operationExpectation{kind: kind, step: ChainOperationStepApprove, to: e.bzzToken, calldata: data}
+	op, _, err := e.executeExact(ctx, operationID, registryID, exp, fence, func(nonce uint64, key []byte) (SignedTransaction, error) {
+		req.Nonce = nonce
+		req.PrivateKey = key
+		return e.transactions.Approve(req)
+	})
+	return op, err
+}
+
+// ExecuteCreateBatchExact resumes one already-reserved createBatch operation.
+func (e *ChainExecutor) ExecuteCreateBatchExact(ctx context.Context, operationID, registryID int64, req CreateBatchRequest) (ChainOperation, *chainpkg.BatchCreated, error) {
+	data, err := chainpkg.EncodeCreateBatch(req.Owner, req.InitialBalance, req.Depth, req.BucketDepth, req.BatchNonce, req.Immutable)
+	if err != nil {
+		return ChainOperation{}, nil, ErrChainOperationInvalid
+	}
+	exp := operationExpectation{
+		kind: ChainOperationKindBuy, step: ChainOperationStepCreate, to: e.postageContract, calldata: data,
+		batch: &batchExpectation{owner: req.Owner, depth: req.Depth, bucketDepth: req.BucketDepth, immutable: req.Immutable},
+	}
+	return e.executeExact(ctx, operationID, registryID, exp, nil, func(nonce uint64, key []byte) (SignedTransaction, error) {
+		req.Nonce = nonce
+		req.PrivateKey = key
+		return e.transactions.CreateBatch(req)
+	})
+}
+
+// ExecuteTopUpExact resumes one already-reserved topUp operation.
+func (e *ChainExecutor) ExecuteTopUpExact(ctx context.Context, operationID, registryID int64, req TopUpRequest) (ChainOperation, error) {
+	data, err := chainpkg.EncodeTopUp(req.BatchID, req.AmountPerChunk)
+	if err != nil {
+		return ChainOperation{}, ErrChainOperationInvalid
+	}
+	exp := operationExpectation{kind: ChainOperationKindTopUp, step: ChainOperationStepTopUp, to: e.postageContract, calldata: data}
+	op, _, err := e.executeExact(ctx, operationID, registryID, exp, nil, func(nonce uint64, key []byte) (SignedTransaction, error) {
+		req.Nonce = nonce
+		req.PrivateKey = key
+		return e.transactions.TopUp(req)
+	})
+	return op, err
+}
+
 func (e *ChainExecutor) ExecuteApprove(ctx context.Context, registryID int64, kind string, req ApproveRequest) (ChainOperation, error) {
 	return e.executeApprove(ctx, registryID, kind, req, nil)
 }
@@ -285,6 +336,25 @@ func (e *ChainExecutor) execute(ctx context.Context, registryID int64, exp opera
 	if err != nil {
 		return ChainOperation{}, nil, storeBoundaryError(ctx, err, ErrChainExecutorFailed)
 	}
+	return e.executeOperation(ctx, op, exp, fence, build)
+}
+
+func (e *ChainExecutor) executeExact(ctx context.Context, operationID, registryID int64, exp operationExpectation, fence ChainFence, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
+	if operationID <= 0 || registryID <= 0 {
+		return ChainOperation{}, nil, ErrChainOperationInvalid
+	}
+	op, err := e.store.GetChainOperation(ctx, operationID)
+	if err != nil {
+		return ChainOperation{}, nil, storeBoundaryError(ctx, err, ErrChainExecutorFailed)
+	}
+	if op.RegistryID != registryID || op.Kind != exp.kind || op.Step != exp.step {
+		return ChainOperation{}, nil, ErrChainOperationInvalid
+	}
+	return e.executeOperation(ctx, op, exp, fence, build)
+}
+
+func (e *ChainExecutor) executeOperation(ctx context.Context, op ChainOperation, exp operationExpectation, fence ChainFence, build func(uint64, []byte) (SignedTransaction, error)) (ChainOperation, *chainpkg.BatchCreated, error) {
+	var err error
 	const maxConvergenceSteps = 8
 	for stride := 0; stride < maxConvergenceSteps; stride++ {
 		if ctxErr := ctx.Err(); ctxErr != nil {

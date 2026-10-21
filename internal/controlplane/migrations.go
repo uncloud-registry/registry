@@ -2355,8 +2355,11 @@ const chainOperationsTableSQL = `create table chain_operations (
 	receipt_data blob check (receipt_data is null or typeof(receipt_data) = 'blob'),
 	failure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),
 	retryable integer not null default 0 check (typeof(retryable) = 'integer' and retryable in (0,1)),
+	intent_kind text check (intent_kind is null or (typeof(intent_kind) = 'text' and intent_kind in ('topup','repository'))),
+	intent_id integer check (intent_id is null or (typeof(intent_id) = 'integer' and intent_id > 0)),
 	created_at text not null check (typeof(created_at) = 'text'),
 	updated_at text not null check (typeof(updated_at) = 'text'),
+	check ((intent_kind is null) = (intent_id is null)),
 	-- step/kind agreement
 	check ((step = 'approve' and kind in ('buy','topup')) or (step = 'create' and kind = 'buy') or (step = 'topup' and kind = 'topup')),
 	-- signed material is all-null or all-present
@@ -2392,7 +2395,7 @@ const storageTopUpsTableSQL = `create table storage_topups (
 		check (typeof(registry_id) = 'integer' and registry_id > 0),
 	batch_id blob not null check (typeof(batch_id) = 'blob' and length(batch_id) = 32),
 	days integer not null check (typeof(days) = 'integer' and days between 1 and 3650),
-	stage text not null check (stage in ('quoted','approved','confirmed','completed','failed')),
+	stage text not null check (stage in ('quoted','approve_reserved','approved','topup_reserved','confirmed','completed','failed')),
 	approve_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),
 	topup_operation_id integer check (topup_operation_id is null or (typeof(topup_operation_id) = 'integer' and topup_operation_id > 0)),
 	amount_per_chunk text not null check (typeof(amount_per_chunk) = 'text' and length(amount_per_chunk) between 1 and 78),
@@ -2410,10 +2413,15 @@ const storageTopUpsTableSQL = `create table storage_topups (
 	updated_at text not null check (typeof(updated_at) = 'text'),
 	check (stage <> 'failed' or failure_reason is not null),
 	check (stage = 'failed' or failure_reason is null),
-	check (stage not in ('approved','confirmed','completed') or approve_operation_id is not null),
-	check (stage not in ('confirmed','completed') or topup_operation_id is not null),
-	check (stage <> 'confirmed' or resulting_expiry_at is not null),
-	check (stage <> 'completed' or resulting_expiry_at is not null)
+	check (
+		(stage = 'quoted' and approve_operation_id is null and topup_operation_id is null and resulting_expiry_at is null)
+		or (stage = 'approve_reserved' and approve_operation_id is not null and topup_operation_id is null and resulting_expiry_at is null)
+		or (stage = 'approved' and approve_operation_id is not null and topup_operation_id is null and resulting_expiry_at is null)
+		or (stage = 'topup_reserved' and approve_operation_id is not null and topup_operation_id is not null and resulting_expiry_at is null)
+		or (stage in ('confirmed','completed') and approve_operation_id is not null and topup_operation_id is not null and resulting_expiry_at is not null)
+		or (stage = 'failed' and resulting_expiry_at is null)
+	),
+	check (topup_operation_id is null or approve_operation_id is not null)
 )`
 
 var storageTopUpIndexSQLs = []string{
@@ -2432,7 +2440,7 @@ const repositoryCreatesTableSQL = `create table repository_creates (
 	size_bytes integer check (size_bytes is null or (typeof(size_bytes) = 'integer' and size_bytes > 0)),
 	duration_days integer check (duration_days is null or (typeof(duration_days) = 'integer' and duration_days > 0)),
 	redundancy text check (redundancy is null or redundancy in ('none','medium')),
-	stage text not null check (stage in ('reserved','approved','created','batch_persisted','pending_index','completed','failed','conflict')),
+	stage text not null check (stage in ('reserved','approve_reserved','approved','create_reserved','batch_persisted','pending_index','completed','failed','conflict')),
 	batch_id blob check (batch_id is null or (typeof(batch_id) = 'blob' and length(batch_id) = 32)),
 	batch_nonce blob check (batch_nonce is null or (typeof(batch_nonce) = 'blob' and length(batch_nonce) = 32)),
 	approve_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),
@@ -2452,15 +2460,29 @@ const repositoryCreatesTableSQL = `create table repository_creates (
 	completed_at text check (completed_at is null or (typeof(completed_at) = 'text' and length(completed_at) between 1 and 64)),
 	check ((mode = 'management' and size_bytes is null and duration_days is null and redundancy is null)
 		or (mode = 'dedicated' and size_bytes is not null and duration_days is not null and redundancy is not null)),
-	check ((mode = 'management' and batch_nonce is null) or (mode = 'dedicated' and batch_nonce is not null)),
-	check ((mode = 'management' and batch_id is not null) or mode = 'dedicated'),
+	check ((mode = 'management' and batch_nonce is null)
+		or (mode = 'dedicated' and (stage = 'reserved' or batch_nonce is not null))),
+	check ((mode = 'management' and batch_id is not null)
+		or (mode = 'dedicated' and (stage <> 'reserved' or batch_id is null))),
 	check ((mode = 'management' and depth is null and initial_balance_per_chunk is null and total_bzz is null
 			and native_gas_cost is null and approve_gas is null and create_gas is null
 			and gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)
-		or (mode = 'dedicated' and depth is not null and initial_balance_per_chunk is not null
-			and total_bzz is not null and native_gas_cost is not null and approve_gas is not null
-			and create_gas is not null and gas_fee_cap is not null and gas_tip_cap is not null
-			and quote_expires_at is not null)),
+		or (mode = 'dedicated' and (stage = 'reserved'
+			or (depth is not null and initial_balance_per_chunk is not null
+				and total_bzz is not null and native_gas_cost is not null and approve_gas is not null
+				and create_gas is not null and gas_fee_cap is not null and gas_tip_cap is not null
+				and quote_expires_at is not null)))),
+	check (
+		(mode = 'management' and stage in ('reserved','pending_index','completed','failed','conflict') and approve_operation_id is null and create_operation_id is null)
+		or (mode = 'dedicated' and stage in ('failed','conflict'))
+		or (mode = 'dedicated' and (
+			(stage = 'reserved' and approve_operation_id is null and create_operation_id is null and batch_id is null)
+			or (stage = 'approve_reserved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)
+			or (stage = 'approved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)
+			or (stage = 'create_reserved' and approve_operation_id is not null and create_operation_id is not null and batch_id is null)
+			or (stage in ('batch_persisted','pending_index','completed') and approve_operation_id is not null and create_operation_id is not null and batch_id is not null)
+		))
+	),
 	check (stage <> 'completed' or batch_id is not null),
 	check (stage <> 'failed' or failure_reason is not null),
 	check (stage = 'failed' or failure_reason is null)
@@ -2468,6 +2490,115 @@ const repositoryCreatesTableSQL = `create table repository_creates (
 
 var repositoryCreatesIndexSQLs = []string{
 	`create unique index idx_repository_creates_active on repository_creates(registry_id, name) where stage not in ('completed','failed','conflict')`,
+}
+
+// durableStorageGuardTriggerSQLs bind every storage intent operation ID to the
+// exact chain-operation row, enforce stage/status coherence, and make the
+// chain-operation intent link immutable. They are installed only after both
+// storage tables exist.
+var durableStorageGuardTriggerSQLs = []string{
+	`create trigger chain_operations_intent_insert_guard before insert on chain_operations
+	for each row when new.intent_id is not null
+	begin
+		select case when not (
+			(new.intent_kind = 'topup' and exists (
+				select 1 from storage_topups s
+				where s.id = new.intent_id and s.registry_id = new.registry_id
+				  and new.kind = 'topup'
+				  and ((new.step = 'approve' and s.stage = 'quoted')
+				    or (new.step = 'topup' and s.stage = 'approved'))))
+			or (new.intent_kind = 'repository' and exists (
+				select 1 from repository_creates s
+				where s.id = new.intent_id and s.registry_id = new.registry_id
+				  and s.mode = 'dedicated' and new.kind = 'buy'
+				  and ((new.step = 'approve' and s.stage = 'reserved')
+				    or (new.step = 'create' and s.stage = 'approved'))))
+		) then raise(abort, 'invalid chain operation intent binding') end;
+	end`,
+	`create trigger chain_operations_intent_update_guard before update of registry_id, kind, step, intent_kind, intent_id on chain_operations
+	for each row when new.registry_id is not old.registry_id or new.kind is not old.kind or new.step is not old.step
+		or new.intent_kind is not old.intent_kind or new.intent_id is not old.intent_id
+	begin select raise(abort, 'chain operation intent binding is immutable'); end`,
+	`create trigger storage_topups_operation_insert_guard before insert on storage_topups
+	for each row when (
+		(new.approve_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'approve'
+			  and c.intent_kind = 'topup' and c.intent_id = new.id))
+		or (new.topup_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.topup_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'topup'
+			  and c.intent_kind = 'topup' and c.intent_id = new.id))
+		or (new.stage in ('approved','topup_reserved','confirmed','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))
+		or (new.stage in ('confirmed','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.topup_operation_id and c.status = 'confirmed'))
+	) begin select raise(abort, 'incoherent storage topup operation binding'); end`,
+	`create trigger storage_topups_operation_update_guard before update on storage_topups
+	for each row when (
+		(new.approve_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'approve'
+			  and c.intent_kind = 'topup' and c.intent_id = new.id))
+		or (new.topup_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.topup_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'topup'
+			  and c.intent_kind = 'topup' and c.intent_id = new.id))
+		or (new.stage in ('approved','topup_reserved','confirmed','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))
+		or (new.stage in ('confirmed','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.topup_operation_id and c.status = 'confirmed'))
+	) begin select raise(abort, 'incoherent storage topup operation binding'); end`,
+	`create trigger repository_creates_operation_insert_guard before insert on repository_creates
+	for each row when (
+		(new.approve_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'approve'
+			  and c.intent_kind = 'repository' and c.intent_id = new.id))
+		or (new.create_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.create_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'create'
+			  and c.intent_kind = 'repository' and c.intent_id = new.id))
+		or (new.mode = 'dedicated' and new.stage in ('approved','create_reserved','batch_persisted','pending_index','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))
+		or (new.mode = 'dedicated' and new.stage in ('batch_persisted','pending_index','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.create_operation_id and c.status = 'confirmed'))
+	) begin select raise(abort, 'incoherent repository operation binding'); end`,
+	`create trigger repository_creates_operation_update_guard before update on repository_creates
+	for each row when (
+		(new.approve_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'approve'
+			  and c.intent_kind = 'repository' and c.intent_id = new.id))
+		or (new.create_operation_id is not null and not exists (
+			select 1 from chain_operations c where c.id = new.create_operation_id
+			  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'create'
+			  and c.intent_kind = 'repository' and c.intent_id = new.id))
+		or (new.mode = 'dedicated' and new.stage in ('approved','create_reserved','batch_persisted','pending_index','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))
+		or (new.mode = 'dedicated' and new.stage in ('batch_persisted','pending_index','completed') and not exists (
+			select 1 from chain_operations c where c.id = new.create_operation_id and c.status = 'confirmed'))
+	) begin select raise(abort, 'incoherent repository operation binding'); end`,
+	`create trigger storage_topups_stage_transition_guard before update of stage on storage_topups
+	for each row when (
+		(old.stage in ('completed','failed') and new.stage is not old.stage)
+		or (old.stage not in ('completed','failed') and new.stage <> 'failed' and
+			(case new.stage when 'quoted' then 1 when 'approve_reserved' then 2 when 'approved' then 3
+				when 'topup_reserved' then 4 when 'confirmed' then 5 when 'completed' then 6 else 99 end)
+			< (case old.stage when 'quoted' then 1 when 'approve_reserved' then 2 when 'approved' then 3
+				when 'topup_reserved' then 4 when 'confirmed' then 5 when 'completed' then 6 else 99 end))
+	) begin select raise(abort, 'storage topup stage cannot regress'); end`,
+	`create trigger repository_creates_stage_transition_guard before update of stage on repository_creates
+	for each row when (
+		(old.stage in ('completed','failed','conflict') and new.stage is not old.stage)
+		or (old.stage not in ('completed','failed','conflict') and new.stage not in ('failed','conflict') and
+			(case new.stage when 'reserved' then 1 when 'approve_reserved' then 2 when 'approved' then 3
+				when 'create_reserved' then 4 when 'batch_persisted' then 5 when 'pending_index' then 6
+				when 'completed' then 7 else 99 end)
+			< (case old.stage when 'reserved' then 1 when 'approve_reserved' then 2 when 'approved' then 3
+				when 'create_reserved' then 4 when 'batch_persisted' then 5 when 'pending_index' then 6
+				when 'completed' then 7 else 99 end))
+	) begin select raise(abort, 'repository stage cannot regress'); end`,
 }
 
 // installLifecycleAndChainSchema is migration 22's body. It is atomic and
@@ -2673,6 +2804,11 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range append(append([]string{}, storageTopUpIndexSQLs...), repositoryCreatesIndexSQLs...) {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: create durable storage operation index: %w", err)
+		}
+	}
+	for _, stmt := range durableStorageGuardTriggerSQLs {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 22: install durable storage guard: %w", err)
 		}
 	}
 	return nil
