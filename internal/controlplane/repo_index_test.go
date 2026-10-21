@@ -794,6 +794,38 @@ func TestRepoIndexWriterRepairRequiresDurableNameClaim(t *testing.T) {
 	}
 }
 
+func TestRepoIndexWriterVisibleIntentConfirmationRequiresDurableNameClaim(t *testing.T) {
+	t.Parallel()
+	w, _, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	feeds.landButFailNext()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected lost outcome")
+	}
+
+	now := w.now().UTC()
+	claim, err := w.NameClaims.AcquireRepoNameClaim(ctx, reg.ID, "a", RepoNameClaimKindCreate, 1, now, time.Minute)
+	if err != nil {
+		t.Fatalf("acquire competing claim: %v", err)
+	}
+	heads := w.Heads.(*memRepoIndexHeads)
+	_, confirmed := heads.writeCounts()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoNameReserved) {
+		t.Fatalf("confirmation with competing claim error = %v, want reserved", err)
+	}
+	if _, got := heads.writeCounts(); got != confirmed {
+		t.Fatal("visible intended head was confirmed without owning the durable name claim")
+	}
+	if err := w.WithRepoWriteLock(ctx, reg, "a", func(spec.RepoIndexEntry, bool) error {
+		return w.EnsureRepoForClaimLocked(ctx, reg, "a", spec.RepoIndexStampManagement, 1, claim)
+	}); err != nil {
+		t.Fatalf("exact owner confirmation: %v", err)
+	}
+	if _, got := heads.writeCounts(); got != confirmed+1 {
+		t.Fatalf("confirmed head writes = %d, want %d", got, confirmed+1)
+	}
+}
+
 // A hidden head with an intent whose update NEVER landed must not wedge either.
 func TestRepoIndexWriterIntentNeverLandedThenAbsentProceeds(t *testing.T) {
 	t.Parallel()
