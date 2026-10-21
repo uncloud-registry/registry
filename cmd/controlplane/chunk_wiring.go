@@ -98,6 +98,7 @@ func wireChunkBackend(cfg *config.ControlPlaneConfig, store *controlplane.Store,
 		Heads:        store,
 		MaxRepos:     controlplane.DefaultMaxReposPerRegistry,
 		Reservations: store,
+		NameClaims:   store,
 	}
 
 	// The signer passes an explicit create flag, so it uses the RAW updater,

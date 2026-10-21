@@ -55,13 +55,18 @@ func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 	errCrash := errors.New("injected crash")
 	now := func() time.Time { return time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC) }
 	cases := []struct {
-		name string
-		hook func(*Service) *func() error
+		name    string
+		hook    func(*Service) *func() error
+		blocked bool
 	}{
-		{"after intent", func(s *Service) *func() error { return &s.StorageAfterTopUpPersist }},
-		{"after approve receipt", func(s *Service) *func() error { return &s.StorageAfterTopUpApprove }},
-		{"after topup receipt", func(s *Service) *func() error { return &s.StorageAfterTopUpConfirm }},
-		{"after expiry intent", func(s *Service) *func() error { return &s.StorageAfterTopUpExpiry }},
+		{"after intent", func(s *Service) *func() error { return &s.StorageAfterTopUpPersist }, false},
+		{"after approve reservation", func(s *Service) *func() error { return &s.StorageAfterTopUpApproveReserve }, true},
+		{"after approve receipt", func(s *Service) *func() error { return &s.StorageAfterTopUpApprove }, false},
+		{"after topup reservation", func(s *Service) *func() error { return &s.StorageAfterTopUpTopUpReserve }, true},
+		{"after topup receipt", func(s *Service) *func() error { return &s.StorageAfterTopUpConfirm }, false},
+		{"after expiry intent", func(s *Service) *func() error { return &s.StorageAfterTopUpExpiry }, false},
+		{"after expiry applied", func(s *Service) *func() error { return &s.StorageAfterTopUpExpiryApplied }, false},
+		{"after completion", func(s *Service) *func() error { return &s.StorageAfterTopUpCompleted }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +79,22 @@ func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 				t.Fatalf("first StartTopUp error = %v, want injected crash", err)
 			}
 			*hook = nil
+			var beforeApprove, beforeTopUp int64
+			if err := h.store.DB.QueryRow(`select coalesce(approve_operation_id,0), coalesce(topup_operation_id,0) from storage_topups where registry_id=? and days=30`, h.reg.ID).Scan(&beforeApprove, &beforeTopUp); err != nil {
+				t.Fatalf("read pre-crash bindings: %v", err)
+			}
+			var interveningID int64
+			intervening, ierr := h.exec.ExecuteApprove(ctx, h.reg.ID, ChainOperationKindBuy, ApproveRequest{Spender: testPostageContract, Amount: bigFromInt(1)})
+			if tc.blocked {
+				if !errors.Is(ierr, ErrChainOperationActive) {
+					t.Fatalf("intervening approve error = %v, want active-operation block", ierr)
+				}
+			} else {
+				if ierr != nil {
+					t.Fatalf("intervening approve: %v", ierr)
+				}
+				interveningID = intervening.ID
+			}
 
 			fresh := fix1TopUpService(h, quotes, funding, now)
 			op, err := fresh.StartTopUp(ctx, h.reg.OwnerUserID, h.reg.ID, batchHex, TopUpStartRequest{Days: 30})
@@ -83,15 +104,39 @@ func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 			if op.State != "succeeded" {
 				t.Fatalf("resumed operation = %+v", op)
 			}
-			if quotes.calls != 1 || h.txs.approveCalls != 1 || h.txs.topUpCalls != 1 {
-				t.Fatalf("replayed work: quotes=%d approve=%d topup=%d", quotes.calls, h.txs.approveCalls, h.txs.topUpCalls)
+			wantApprove := 2
+			if tc.blocked {
+				wantApprove = 1
+			}
+			if quotes.calls != 1 || h.txs.approveCalls != wantApprove || h.txs.topUpCalls != 1 {
+				t.Fatalf("replayed work: quotes=%d approve=%d topup=%d, want quotes=1 approve=%d topup=1", quotes.calls, h.txs.approveCalls, h.txs.topUpCalls, wantApprove)
+			}
+			if interveningID != 0 && op.ID == interveningID {
+				t.Fatalf("resume returned the intervening operation %d", interveningID)
 			}
 			var ops int
 			if err := h.store.DB.QueryRow(`select count(*) from chain_operations where registry_id=?`, h.reg.ID).Scan(&ops); err != nil {
 				t.Fatalf("count operations: %v", err)
 			}
-			if ops != 2 {
-				t.Fatalf("chain operations = %d, want approve+topup only", ops)
+			wantOps := 2
+			if !tc.blocked {
+				wantOps = 3
+			}
+			if ops != wantOps {
+				t.Fatalf("chain operations = %d, want %d (original pair plus the allowed intervening attempt)", ops, wantOps)
+			}
+			var afterApprove, afterTopUp int64
+			if err := h.store.DB.QueryRow(`select coalesce(approve_operation_id,0), coalesce(topup_operation_id,0) from storage_topups where registry_id=? and days=30`, h.reg.ID).Scan(&afterApprove, &afterTopUp); err != nil {
+				t.Fatalf("read final bindings: %v", err)
+			}
+			if beforeApprove > 0 && afterApprove != beforeApprove {
+				t.Fatalf("approve binding changed %d -> %d across intervening work", beforeApprove, afterApprove)
+			}
+			if beforeTopUp > 0 && afterTopUp != beforeTopUp {
+				t.Fatalf("topup binding changed %d -> %d across intervening work", beforeTopUp, afterTopUp)
+			}
+			if afterApprove <= 0 || afterTopUp <= afterApprove {
+				t.Fatalf("final exact bindings approve=%d topup=%d", afterApprove, afterTopUp)
 			}
 			var stage, expires string
 			if err := h.store.DB.QueryRow(`select stage from storage_topups where registry_id=? and days=30`, h.reg.ID).Scan(&stage); err != nil {
@@ -130,14 +175,19 @@ func TestStartTopUpGasOverflowFailsBeforeChainWrite(t *testing.T) {
 func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 	errCrash := errors.New("injected crash")
 	cases := []struct {
-		name string
-		hook func(*Service) *func() error
+		name    string
+		hook    func(*Service) *func() error
+		blocked bool
 	}{
-		{"after reserve", func(s *Service) *func() error { return &s.StorageAfterRepoReserve }},
-		{"after approve receipt", func(s *Service) *func() error { return &s.StorageAfterRepoApprove }},
-		{"after create receipt", func(s *Service) *func() error { return &s.StorageAfterRepoCreate }},
-		{"after batch persistence", func(s *Service) *func() error { return &s.StorageAfterRepoBatch }},
-		{"after index publication", func(s *Service) *func() error { return &s.StorageAfterRepoIndex }},
+		{"after reserve", func(s *Service) *func() error { return &s.StorageAfterRepoReserve }, false},
+		{"after quote", func(s *Service) *func() error { return &s.StorageAfterRepoQuote }, false},
+		{"after approve reservation", func(s *Service) *func() error { return &s.StorageAfterRepoApproveReserve }, true},
+		{"after approve receipt", func(s *Service) *func() error { return &s.StorageAfterRepoApprove }, false},
+		{"after create reservation", func(s *Service) *func() error { return &s.StorageAfterRepoCreateReserve }, true},
+		{"after create receipt", func(s *Service) *func() error { return &s.StorageAfterRepoCreate }, false},
+		{"after batch persistence", func(s *Service) *func() error { return &s.StorageAfterRepoBatch }, false},
+		{"after index publication", func(s *Service) *func() error { return &s.StorageAfterRepoIndex }, false},
+		{"after completion", func(s *Service) *func() error { return &s.StorageAfterRepoCompleted }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,6 +206,20 @@ func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 				t.Fatal("first CreateRepository succeeded, want injected crash")
 			}
 			*hook = nil
+			var beforeApprove, beforeCreate int64
+			if err := h.store.DB.QueryRow(`select coalesce(approve_operation_id,0), coalesce(create_operation_id,0) from repository_creates where registry_id=? and name=?`, h.reg.ID, req.Name).Scan(&beforeApprove, &beforeCreate); err != nil {
+				t.Fatalf("read pre-crash bindings: %v", err)
+			}
+			intervening, ierr := h.exec.ExecuteTopUp(ctx, h.reg.ID, TopUpRequest{BatchID: testBatchID("intervening-" + tc.name), AmountPerChunk: bigFromInt(1)})
+			if tc.blocked {
+				if !errors.Is(ierr, ErrChainOperationActive) {
+					t.Fatalf("intervening topup error = %v, want active-operation block", ierr)
+				}
+			} else if ierr != nil {
+				t.Fatalf("intervening topup: %v", ierr)
+			} else if intervening.ID <= 0 {
+				t.Fatal("intervening topup did not persist an operation")
+			}
 
 			fresh := fix1RepoService(svc, h)
 			repo, err := fresh.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, req)
@@ -165,8 +229,12 @@ func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 			if repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(dedicated[:]) {
 				t.Fatalf("resumed repository = %+v", repo)
 			}
-			if quotes.calls != 1 || h.txs.approveCalls != 1 || h.txs.createCalls != 1 {
-				t.Fatalf("replayed purchase: quotes=%d approve=%d create=%d", quotes.calls, h.txs.approveCalls, h.txs.createCalls)
+			wantTopUpCalls := 1
+			if tc.blocked {
+				wantTopUpCalls = 0
+			}
+			if quotes.calls != 1 || h.txs.approveCalls != 1 || h.txs.createCalls != 1 || h.txs.topUpCalls != wantTopUpCalls {
+				t.Fatalf("replayed purchase: quotes=%d approve=%d create=%d topup=%d, want 1/1/1/%d", quotes.calls, h.txs.approveCalls, h.txs.createCalls, h.txs.topUpCalls, wantTopUpCalls)
 			}
 			if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
 				t.Fatalf("index writes = %d/%d, want 1/1", objs.putCalls(), feeds.updateCalls())
@@ -182,12 +250,26 @@ func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 			if err := h.store.DB.QueryRow(`select count(*) from stamp_batches where registry_id=?`, h.reg.ID).Scan(&batches); err != nil {
 				t.Fatalf("count batches: %v", err)
 			}
-			if ops != 2 || batches != 2 {
-				t.Fatalf("writes ops=%d stamp_batches=%d, want 2/2", ops, batches)
+			wantOps := 2
+			if !tc.blocked {
+				wantOps = 3
+			}
+			if ops != wantOps || batches != 2 {
+				t.Fatalf("writes ops=%d stamp_batches=%d, want %d/2", ops, batches, wantOps)
 			}
 			var stage, batchID []byte
-			if err := h.store.DB.QueryRow(`select stage, batch_id from repository_creates where registry_id=? and name=?`, h.reg.ID, req.Name).Scan(&stage, &batchID); err != nil {
+			var afterApprove, afterCreate int64
+			if err := h.store.DB.QueryRow(`select stage, batch_id, coalesce(approve_operation_id,0), coalesce(create_operation_id,0) from repository_creates where registry_id=? and name=?`, h.reg.ID, req.Name).Scan(&stage, &batchID, &afterApprove, &afterCreate); err != nil {
 				t.Fatalf("read repository intent: %v", err)
+			}
+			if beforeApprove > 0 && afterApprove != beforeApprove {
+				t.Fatalf("approve binding changed %d -> %d across intervening work", beforeApprove, afterApprove)
+			}
+			if beforeCreate > 0 && afterCreate != beforeCreate {
+				t.Fatalf("create binding changed %d -> %d across intervening work", beforeCreate, afterCreate)
+			}
+			if afterApprove <= 0 || afterCreate <= afterApprove {
+				t.Fatalf("final exact bindings approve=%d create=%d", afterApprove, afterCreate)
 			}
 			if string(stage) != repositoryCreateStageCompleted || string(batchID) != string(dedicated[:]) {
 				t.Fatalf("intent stage=%q batch=%x", stage, batchID)
@@ -216,9 +298,10 @@ func TestCreateDedicatedRepositoryPushWinsBoundaryNeverPurchases(t *testing.T) {
 	}
 	pushReg := h.reg
 	pushReg.DefaultStampBatchID = hex.EncodeToString(management[:])
+	independent := independentRepoIndexWriter(svc, h)
 	pushDone := make(chan error, 1)
 	go func() {
-		pushDone <- svc.RepoIndex.EnsureRepo(ctx, pushReg, "team-private", spec.RepoIndexStampManagement)
+		pushDone <- independent.EnsureRepo(ctx, pushReg, "team-private", spec.RepoIndexStampManagement)
 	}()
 	select {
 	case err := <-pushDone:
@@ -235,15 +318,15 @@ func TestCreateDedicatedRepositoryPushWinsBoundaryNeverPurchases(t *testing.T) {
 	}()
 	select {
 	case err := <-createDone:
-		t.Fatalf("creator finished while the push held the index lock: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		if !errors.Is(err, ErrStorageConflict) {
+			t.Fatalf("creator error = %v, want conflict while first push owns the claim", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("creator did not fail fast while the push owned the durable claim")
 	}
 	close(release)
 	if err := <-pushDone; err != nil {
 		t.Fatalf("first push: %v", err)
-	}
-	if err := <-createDone; !errors.Is(err, ErrStorageConflict) {
-		t.Fatalf("creator error = %v, want conflict", err)
 	}
 	if h.txs.approveCalls != 0 || h.txs.createCalls != 0 || quotes.calls != 0 {
 		t.Fatalf("occupied name purchased: approve=%d create=%d quote=%d", h.txs.approveCalls, h.txs.createCalls, quotes.calls)
@@ -292,21 +375,22 @@ func TestCreateDedicatedRepositoryCreatorWinsBoundaryPublishesBoundBatch(t *test
 
 	pushReg := h.reg
 	pushReg.DefaultStampBatchID = hex.EncodeToString(management[:])
+	independent := independentRepoIndexWriter(svc, h)
 	pushDone := make(chan error, 1)
 	go func() {
-		pushDone <- svc.RepoIndex.EnsureRepo(ctx, pushReg, "team-private", spec.RepoIndexStampManagement)
+		pushDone <- independent.EnsureRepo(ctx, pushReg, "team-private", spec.RepoIndexStampManagement)
 	}()
 	select {
 	case err := <-pushDone:
-		t.Fatalf("push completed while creator held the index lock: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		if !errors.Is(err, ErrRepoNameReserved) {
+			t.Fatalf("push error = %v, want ErrRepoNameReserved while creator owns the claim", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("push did not fail fast while the creator owned the durable claim")
 	}
 	close(release)
 	if err := <-createDone; err != nil {
 		t.Fatalf("creator: %v", err)
-	}
-	if err := <-pushDone; !errors.Is(err, ErrRepoNameReserved) {
-		t.Fatalf("concurrent push error = %v, want ErrRepoNameReserved", err)
 	}
 	if repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(dedicated[:]) {
 		t.Fatalf("creator batch = %+v, want purchased batch", repo.BatchID)

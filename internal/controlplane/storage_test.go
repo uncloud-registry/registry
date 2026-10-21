@@ -15,6 +15,7 @@ import (
 
 	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 	"github.com/uncloud-registry/registry/internal/controlplane/quote"
+	"github.com/uncloud-registry/registry/internal/spec"
 	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
@@ -503,6 +504,7 @@ func storageRepoHarness(t *testing.T) (*Service, *chainExecutorHarness, *repoInd
 	}
 	w, objs, feeds, _ := newRepoIndexWriter(t, 0)
 	w.Reservations = h.store
+	w.NameClaims = h.store
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	w.Now = func() time.Time { return now }
 	quotes := &storageLifecycleQuotes{quote: LifecycleQuote{
@@ -531,8 +533,14 @@ func TestCreateManagementRepositoryUsesDefaultBatchAndIsIdempotent(t *testing.T)
 	if repo.Name != "backend-api" || repo.Mode != "management" || repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(management[:]) {
 		t.Fatalf("repository = %+v", repo)
 	}
-	if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
-		t.Fatalf("index writes = %d/%d, want 1/1", objs.putCalls(), feeds.updateCalls())
+	if count := repoIndexWriteCounts(t, svc); count != (repoIndexWrites{puts: 1, intended: 1, feed: 1, confirmed: 1}) {
+		t.Fatalf("management index writes = %+v, want one full publication", count)
+	}
+	doc := readRepoIndex(t, objs, feeds, Registry{
+		ID: h.reg.ID, Host: h.reg.Host, FeedOwnerAddress: h.reg.FeedOwnerAddress, DefaultStampBatchID: hex.EncodeToString(management[:]),
+	})
+	if got := doc.Repos["backend-api"].Stamp; got != spec.RepoIndexStampManagement {
+		t.Fatalf("management index stamp = %q, want sentinel %q", got, spec.RepoIndexStampManagement)
 	}
 	ops, _ := h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
 	if len(ops) != 0 {
@@ -541,8 +549,8 @@ func TestCreateManagementRepositoryUsesDefaultBatchAndIsIdempotent(t *testing.T)
 	if _, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{Name: "backend-api", Mode: "management"}); err != nil {
 		t.Fatalf("idempotent CreateRepository: %v", err)
 	}
-	if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
-		t.Fatalf("duplicate management creation wrote again: %d/%d", objs.putCalls(), feeds.updateCalls())
+	if count := repoIndexWriteCounts(t, svc); count != (repoIndexWrites{puts: 1, intended: 1, feed: 1, confirmed: 1}) {
+		t.Fatalf("duplicate management creation wrote again: %+v", count)
 	}
 }
 
@@ -638,8 +646,11 @@ func TestCreateDedicatedRepositoryBuysOwnedBatchThenWritesIndex(t *testing.T) {
 		t.Fatalf("duplicate dedicated batch = %+v", duplicate.BatchID)
 	}
 	ops, _ = h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
-	if len(ops) != 2 || h.txs.approveCalls != 1 || h.txs.createCalls != 1 || objs.putCalls() != 1 || feeds.updateCalls() != 1 {
-		t.Fatalf("duplicate dedicated wrote again: ops=%d approve=%d create=%d puts=%d feeds=%d",
-			len(ops), h.txs.approveCalls, h.txs.createCalls, objs.putCalls(), feeds.updateCalls())
+	if len(ops) != 2 || h.txs.approveCalls != 1 || h.txs.createCalls != 1 {
+		t.Fatalf("duplicate dedicated wrote again: ops=%d approve=%d create=%d",
+			len(ops), h.txs.approveCalls, h.txs.createCalls)
+	}
+	if count := repoIndexWriteCounts(t, svc); count != (repoIndexWrites{puts: 1, intended: 1, feed: 1, confirmed: 1}) {
+		t.Fatalf("duplicate dedicated index writes = %+v, want no additional writes", count)
 	}
 }

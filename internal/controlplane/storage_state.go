@@ -977,12 +977,28 @@ func (s *Store) MarkRepositoryPendingIndex(ctx context.Context, id int64, now ti
 }
 
 func (s *Store) CompleteRepositoryCreate(ctx context.Context, id int64, now time.Time) error {
-	return s.updateRepositoryStage(ctx, id, repositoryCreateStageCompleted, now, []string{
-		repositoryCreateStagePending, repositoryCreateStageCompleted,
-	}, func(c *sql.Conn, ctx context.Context) error {
-		_, err := c.ExecContext(ctx, `update repository_creates set completed_at = ? where id = ?`,
-			now.UTC().Format(time.RFC3339Nano), id)
-		return err
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var stage string
+		if err := c.QueryRowContext(ctx, `select stage from repository_creates where id = ?`, id).Scan(&stage); err != nil {
+			return ErrStorageNotFound
+		}
+		if stage == repositoryCreateStageCompleted {
+			return nil
+		}
+		if stage != repositoryCreateStagePending {
+			return ErrStorageConflict
+		}
+		nowText := now.UTC().Format(time.RFC3339Nano)
+		res, err := c.ExecContext(ctx, `update repository_creates
+			set stage = ?, completed_at = ?, updated_at = ?
+			where id = ? and stage = ?`, repositoryCreateStageCompleted, nowText, nowText, id, repositoryCreateStagePending)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		return nil
 	})
 }
 
@@ -991,24 +1007,49 @@ func (s *Store) FailRepositoryCreate(ctx context.Context, id int64, conflict boo
 	allowed := []string{
 		repositoryCreateStageReserved, repositoryCreateStageApproveReserved,
 		repositoryCreateStageApproved, repositoryCreateStageCreateReserved,
-		repositoryCreateStageFailed,
 	}
-	var callback func(*sql.Conn, context.Context) error
 	if conflict {
 		stage = repositoryCreateStageConflict
 		allowed = []string{
 			repositoryCreateStageReserved, repositoryCreateStageApproveReserved,
 			repositoryCreateStageApproved, repositoryCreateStageCreateReserved,
 			repositoryCreateStagePersisted, repositoryCreateStagePending,
-			repositoryCreateStageConflict,
-		}
-	} else {
-		callback = func(c *sql.Conn, ctx context.Context) error {
-			_, err := c.ExecContext(ctx, `update repository_creates set failure_reason = 'chain transaction failed' where id = ?`, id)
-			return err
 		}
 	}
-	return s.updateRepositoryStage(ctx, id, stage, now, allowed, callback)
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var current string
+		if err := c.QueryRowContext(ctx, `select stage from repository_creates where id = ?`, id).Scan(&current); err != nil {
+			return ErrStorageNotFound
+		}
+		if current == stage {
+			return nil
+		}
+		permitted := false
+		for _, candidate := range allowed {
+			if current == candidate {
+				permitted = true
+				break
+			}
+		}
+		if !permitted {
+			return ErrStorageConflict
+		}
+		nowText := now.UTC().Format(time.RFC3339Nano)
+		var reason any
+		if stage == repositoryCreateStageFailed {
+			reason = "chain transaction failed"
+		}
+		res, err := c.ExecContext(ctx, `update repository_creates
+			set stage = ?, failure_reason = ?, completed_at = null, updated_at = ?
+			where id = ? and stage = ?`, stage, reason, nowText, id, current)
+		if err != nil {
+			return ErrStorageUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrStorageConflict
+		}
+		return nil
+	})
 }
 
 func (s *Store) updateRepositoryStage(ctx context.Context, id int64, target string, now time.Time, allowed []string, extra func(*sql.Conn, context.Context) error) error {

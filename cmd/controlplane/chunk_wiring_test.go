@@ -1,14 +1,19 @@
 package main
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/uncloud-registry/registry/internal/config"
 	"github.com/uncloud-registry/registry/internal/controlplane"
+	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 	"github.com/uncloud-registry/registry/internal/publish"
 	"github.com/uncloud-registry/registry/internal/stamper"
 )
@@ -149,6 +154,16 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	if ifs.Stamps != comps.chunk.stamps {
 		t.Fatal("the internal stamps route must reuse the one shared stamper.Service")
 	}
+	if comps.service == nil || comps.service.RepoIndex != comps.chunk.repoIndex || comps.service.Stamps != comps.chunk.stamps {
+		t.Fatal("the Service must receive the exact repo-index and stamper instances built for the chunk backend")
+	}
+	if ri.NameClaims != opened || ri.Reservations != opened {
+		t.Fatal("the repo index must use the store for both durable name claims and reservations")
+	}
+	if comps.service.Postage != nil || comps.service.Funding != nil || comps.service.Quotes != nil ||
+		comps.service.TopUpQuotes != nil || comps.service.ChainExecutor != nil {
+		t.Fatal("no-chain mode must leave every chain storage dependency nil")
+	}
 
 	req := httptest.NewRequest(http.MethodPost, publish.InternalStampsPath, strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
@@ -186,5 +201,115 @@ func TestPrepareWiresChunkBackend(t *testing.T) {
 	}
 	if comps.chunk.runtime.SnapshotOptions.OnError == nil {
 		t.Fatal("the snapshot loop OnError reporter must be non-nil")
+	}
+}
+
+func TestPrepareWiresEveryStorageDependency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unused", http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	cfg := testCfg(config.ModeProduction, config.TLSTermDirect)
+	cfg.ChunkGateways = srv.URL
+	cfg.InternalAddr = "127.0.0.1:8089"
+	cfg.InternalSecretFile = "/run/secrets/internal"
+	cfg.ChainID = 100
+	cfg.ChainName = "gnosis"
+	cfg.ChainRPCURL = "https://rpc.example.test"
+	cfg.ChainExplorerURL = "https://explorer.example.test"
+	cfg.ChainNativeSymbol = "xDAI"
+	cfg.ChainBZZToken = common.HexToAddress("0x543ddb01ba47acb11de34891cd86b675f04840db")
+	cfg.ChainPostageContract = common.HexToAddress("0xcdfdc3752caaa826fe62531e0000c40546ec56a6")
+	cfg.ChainBlockTime = 5 * time.Second
+	cfg.ChainQuoteTTL = time.Minute
+	cfg.ChainReceiptTimeout = time.Minute
+	cfg.ChainGasMarginBPS = 100
+
+	var opened *controlplane.Store
+	deps := defaultDeps()
+	deps.loadMasterKey = fakeMasterKey(t)
+	deps.loadTLSKeyPair = func(_, _ string) (tls.Certificate, error) { return tls.Certificate{}, nil }
+	deps.loadInternalSecret = func(string) ([]byte, error) {
+		return []byte("K7#q2!vL9@dR4$wX8%zP1&nM6^tY3*eB"), nil
+	}
+	deps.openStore = func(string, string) (*controlplane.Store, error) {
+		store, err := controlplane.OpenSQLite(filepath.Join(t.TempDir(), "cp.sqlite"))
+		if err != nil {
+			return nil, err
+		}
+		opened = store
+		return store, nil
+	}
+	t.Cleanup(func() {
+		if opened != nil && opened.DB != nil {
+			_ = opened.DB.Close()
+		}
+	})
+
+	comps, err := prepareControlPlane(cfg, deps)
+	if err != nil {
+		t.Fatalf("prepare complete storage wiring: %v", err)
+	}
+	svc := comps.service
+	if svc == nil || comps.chunk == nil {
+		t.Fatal("complete configuration must expose the assembled service and chunk components")
+	}
+	if svc.RepoIndex != comps.chunk.repoIndex || svc.Stamps != comps.chunk.stamps {
+		t.Fatal("Service must receive the exact repo-index and stamper instances")
+	}
+	client, postageOK := svc.Postage.(*chainpkg.Client)
+	funding, fundingOK := svc.Funding.(*chainpkg.Client)
+	if !postageOK || !fundingOK || client == nil || client != funding {
+		t.Fatal("one chain client must back both Postage and Funding")
+	}
+	quotes, quotesOK := svc.Quotes.(*controlplane.ChainQuoteSource)
+	topUpQuotes, topUpOK := svc.TopUpQuotes.(*controlplane.ChainQuoteSource)
+	if !quotesOK || !topUpOK || quotes == nil || quotes != topUpQuotes {
+		t.Fatal("one ChainQuoteSource must price both registry purchases and top-ups")
+	}
+	if svc.BlockTime != cfg.ChainBlockTime || svc.ChainExecutor == nil {
+		t.Fatal("chain block time and executor must be wired")
+	}
+}
+
+func TestValidateStorageServiceWiringRejectsPartialAssemblies(t *testing.T) {
+	client := &chainpkg.Client{}
+	quote := &controlplane.ChainQuoteSource{}
+	chunk := &chunkComponents{repoIndex: &controlplane.RepoIndexWriter{}, stamps: &stamper.Service{}}
+	newSvc := func() *controlplane.Service {
+		return &controlplane.Service{
+			ChainExecutor: &controlplane.ChainExecutor{}, Postage: client, Funding: client,
+			Quotes: quote, TopUpQuotes: quote, BlockTime: time.Second,
+			RepoIndex: chunk.repoIndex, Stamps: chunk.stamps,
+		}
+	}
+	if err := validateStorageServiceWiring(newSvc(), client, chunk); err != nil {
+		t.Fatalf("complete wiring rejected: %v", err)
+	}
+	if err := validateStorageServiceWiring(nil, nil, nil); err == nil {
+		t.Fatal("nil service must be rejected")
+	}
+	cases := []struct {
+		name   string
+		mutate func(*controlplane.Service)
+	}{
+		{"missing chain executor", func(s *controlplane.Service) { s.ChainExecutor = nil }},
+		{"missing postage", func(s *controlplane.Service) { s.Postage = nil }},
+		{"missing funding", func(s *controlplane.Service) { s.Funding = nil }},
+		{"missing quotes", func(s *controlplane.Service) { s.Quotes = nil }},
+		{"missing top-up quotes", func(s *controlplane.Service) { s.TopUpQuotes = nil }},
+		{"missing block time", func(s *controlplane.Service) { s.BlockTime = 0 }},
+		{"foreign repo index", func(s *controlplane.Service) { s.RepoIndex = &controlplane.RepoIndexWriter{} }},
+		{"foreign stamper", func(s *controlplane.Service) { s.Stamps = &stamper.Service{} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := newSvc()
+			tc.mutate(candidate)
+			if err := validateStorageServiceWiring(candidate, client, chunk); err == nil {
+				t.Fatalf("partial wiring %q was accepted", tc.name)
+			}
+		})
 	}
 }

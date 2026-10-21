@@ -378,6 +378,9 @@ type controlPlaneComponents struct {
 	// single-stamper and single-feed-updater invariants; production code does
 	// not read it after setup.
 	chunk *chunkComponents
+	// service is the assembled control-plane service. It is retained for
+	// startup wiring tests; production code reaches it only through handler.
+	service *controlplane.Service
 }
 
 // buildChainExecutor constructs the persisted chain executor for a configured
@@ -539,6 +542,15 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		return nil, err
 	}
 	service.ChainExecutor = chainExecutor
+	var chainQuotes *controlplane.ChainQuoteSource
+	if chainClient != nil {
+		service.Postage = chainClient
+		service.Funding = chainClient
+		chainQuotes = controlplane.NewChainQuoteSource(chainClient, cfg.ChainBZZToken, cfg.ChainPostageContract, cfg.ChainBlockTime, cfg.ChainQuoteTTL, cfg.ChainGasMarginBPS)
+		service.Quotes = chainQuotes
+		service.TopUpQuotes = chainQuotes
+		service.BlockTime = cfg.ChainBlockTime
+	}
 
 	// Legacy plaintext feed keys are read and encrypted ONLY under the
 	// validated explicit opt-in (CONTROLPLANE_MIGRATE_LEGACY_KEYS=true, already
@@ -562,6 +574,11 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 			return nil, err
 		}
 		chunk = c
+		service.RepoIndex = c.repoIndex
+		service.Stamps = c.stamps
+	}
+	if err := validateStorageServiceWiring(service, chainClient, chunk); err != nil {
+		return nil, err
 	}
 
 	// Task 23 telemetry: ONE instrumentation instance (the publication-queue
@@ -598,7 +615,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		hs.Logger = logger
 	}
 
-	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert, chunk: chunk}
+	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert, chunk: chunk, service: service}
 	if chunk != nil {
 		comps.stamperRuntime = chunk.runtime
 	}
@@ -621,8 +638,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// quote/funding readers exist; otherwise creation would strand in
 	// awaiting_funds or publishing.
 	if chainExecutor != nil && chainClient != nil && comps.reconciler != nil {
-		quotes := controlplane.NewChainQuoteSource(chainClient, cfg.ChainBZZToken, cfg.ChainPostageContract, cfg.ChainBlockTime, cfg.ChainQuoteTTL, cfg.ChainGasMarginBPS)
-		worker, err := controlplane.NewLifecycleWorker(store, chainExecutor, quotes, chainClient, controlplane.LifecycleWorkerConfig{})
+		worker, err := controlplane.NewLifecycleWorker(store, chainExecutor, chainQuotes, chainClient, controlplane.LifecycleWorkerConfig{})
 		if err != nil {
 			return nil, err
 		}
@@ -664,6 +680,28 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// process lifetime.
 	releaseStore = false
 	return comps, nil
+}
+
+// validateStorageServiceWiring fails startup on a partially wired storage
+// service. A configured chain must expose every reader and quote source an
+// explicit purchase/top-up needs, and chunk mode must install the exact ONE
+// repo-index/stamper instances it assembled.
+func validateStorageServiceWiring(service *controlplane.Service, chainClient *chainpkg.Client, chunk *chunkComponents) error {
+	if service == nil {
+		return errors.New("storage wiring: service is required")
+	}
+	if chainClient != nil {
+		if service.ChainExecutor == nil || service.Postage == nil || service.Funding == nil ||
+			service.Quotes == nil || service.TopUpQuotes == nil || service.BlockTime <= 0 {
+			return errors.New("storage wiring: configured chain is only partially wired")
+		}
+	}
+	if chunk != nil {
+		if chunk.repoIndex == nil || chunk.stamps == nil || service.RepoIndex != chunk.repoIndex || service.Stamps != chunk.stamps {
+			return errors.New("storage wiring: chunk backend is only partially wired")
+		}
+	}
+	return nil
 }
 
 func envOrDefault(name string, fallback string) string {

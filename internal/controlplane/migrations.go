@@ -2460,30 +2460,49 @@ const repositoryCreatesTableSQL = `create table repository_creates (
 	completed_at text check (completed_at is null or (typeof(completed_at) = 'text' and length(completed_at) between 1 and 64)),
 	check ((mode = 'management' and size_bytes is null and duration_days is null and redundancy is null)
 		or (mode = 'dedicated' and size_bytes is not null and duration_days is not null and redundancy is not null)),
-	check ((mode = 'management' and batch_nonce is null)
-		or (mode = 'dedicated' and (stage = 'reserved' or batch_nonce is not null))),
-	check ((mode = 'management' and batch_id is not null)
-		or (mode = 'dedicated' and (stage <> 'reserved' or batch_id is null))),
-	check ((mode = 'management' and depth is null and initial_balance_per_chunk is null and total_bzz is null
+	-- Every quote field is all-null or all-present; no partial accepted quote.
+	check ((mode = 'management'
+			and depth is null and initial_balance_per_chunk is null and total_bzz is null
 			and native_gas_cost is null and approve_gas is null and create_gas is null
 			and gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)
-		or (mode = 'dedicated' and (stage = 'reserved'
+		or (mode = 'dedicated' and (
+			(depth is null and initial_balance_per_chunk is null and total_bzz is null
+				and native_gas_cost is null and approve_gas is null and create_gas is null
+				and gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)
 			or (depth is not null and initial_balance_per_chunk is not null
 				and total_bzz is not null and native_gas_cost is not null and approve_gas is not null
 				and create_gas is not null and gas_fee_cap is not null and gas_tip_cap is not null
 				and quote_expires_at is not null)))),
+	check ((mode = 'management' and batch_nonce is null) or mode = 'dedicated'),
+	check ((batch_nonce is null) = (depth is null)),
+	check (mode = 'management'
+		or stage not in ('approve_reserved','approved','create_reserved','batch_persisted','pending_index','completed')
+		or batch_nonce is not null),
+	check ((mode = 'management' and batch_id is not null
+			and stage in ('reserved','pending_index','completed','failed','conflict'))
+		or (mode = 'dedicated' and (
+			(stage in ('reserved','approve_reserved','approved','create_reserved') and batch_id is null)
+			or (stage in ('batch_persisted','pending_index','completed') and batch_id is not null)
+			or stage in ('failed','conflict')))),
 	check (
-		(mode = 'management' and stage in ('reserved','pending_index','completed','failed','conflict') and approve_operation_id is null and create_operation_id is null)
-		or (mode = 'dedicated' and stage in ('failed','conflict'))
+		(mode = 'management' and stage in ('reserved','pending_index','completed','failed','conflict')
+			and approve_operation_id is null and create_operation_id is null)
 		or (mode = 'dedicated' and (
 			(stage = 'reserved' and approve_operation_id is null and create_operation_id is null and batch_id is null)
 			or (stage = 'approve_reserved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)
 			or (stage = 'approved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)
 			or (stage = 'create_reserved' and approve_operation_id is not null and create_operation_id is not null and batch_id is null)
 			or (stage in ('batch_persisted','pending_index','completed') and approve_operation_id is not null and create_operation_id is not null and batch_id is not null)
+			or (stage in ('failed','conflict')
+				and (create_operation_id is null or approve_operation_id is not null)
+				and (batch_id is null or create_operation_id is not null))
 		))
 	),
+	check (create_operation_id is null or approve_operation_id is not null),
+	check (mode = 'management' or batch_id is null or create_operation_id is not null),
+	check ((approve_operation_id is null and create_operation_id is null) or batch_nonce is not null),
 	check (stage <> 'completed' or batch_id is not null),
+	check ((stage = 'completed' and completed_at is not null) or (stage <> 'completed' and completed_at is null)),
 	check (stage <> 'failed' or failure_reason is not null),
 	check (stage = 'failed' or failure_reason is null)
 )`
@@ -2491,6 +2510,24 @@ const repositoryCreatesTableSQL = `create table repository_creates (
 var repositoryCreatesIndexSQLs = []string{
 	`create unique index idx_repository_creates_active on repository_creates(registry_id, name) where stage not in ('completed','failed','conflict')`,
 }
+
+// repoNameClaimsTableSQL is the migration-22 durable repository-name claim.
+// Every normal push and explicit creation must acquire this row before external
+// object/feed publication or any chain work. The lease makes crash recovery
+// bounded while owner_kind/owner_id/owner_token let only the exact owner finish.
+const repoNameClaimsTableSQL = `create table repo_name_claims (
+	registry_id integer not null references registries(id) on delete cascade
+		check (typeof(registry_id) = 'integer' and registry_id > 0),
+	name text not null check (typeof(name) = 'text' and length(name) between 1 and 100),
+	owner_kind text not null check (owner_kind in ('push','create')),
+	owner_id integer not null check (typeof(owner_id) = 'integer' and owner_id >= 0),
+	owner_token text not null check (typeof(owner_token) = 'text' and length(owner_token) = 32),
+	lease_expires_at text not null check (typeof(lease_expires_at) = 'text' and length(lease_expires_at) between 20 and 40),
+	created_at text not null check (typeof(created_at) = 'text'),
+	updated_at text not null check (typeof(updated_at) = 'text'),
+	primary key (registry_id, name),
+	check ((owner_kind = 'push' and owner_id = 0) or (owner_kind = 'create' and owner_id > 0))
+)`
 
 // durableStorageGuardTriggerSQLs bind every storage intent operation ID to the
 // exact chain-operation row, enforce stage/status coherence, and make the
@@ -2796,7 +2833,7 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 
 	// 10. Durable logical storage operations. These are intentionally part of
 	// migration 22 (still unreleased), not migration 23.
-	for _, stmt := range []string{storageTopUpsTableSQL, repositoryCreatesTableSQL} {
+	for _, stmt := range []string{storageTopUpsTableSQL, repositoryCreatesTableSQL, repoNameClaimsTableSQL} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: create durable storage operation table: %w", err)
 		}

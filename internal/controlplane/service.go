@@ -77,6 +77,7 @@ type Service struct {
 	StorageAfterTopUpTopUpReserve   func() error
 	StorageAfterTopUpConfirm        func() error
 	StorageAfterTopUpExpiry         func() error
+	StorageAfterTopUpExpiryApplied  func() error
 	StorageAfterTopUpCompleted      func() error
 	StorageAfterRepoReserve         func() error
 	StorageAfterRepoQuote           func() error

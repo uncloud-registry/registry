@@ -39,6 +39,14 @@ type RepoIndexReservations interface {
 	FindActiveRepositoryCreate(ctx context.Context, registryID int64, name string) (RepositoryCreate, bool, error)
 }
 
+// RepoNameClaims is the shared durable name-claim authority. Production binds
+// it to the same SQLite Store for every RepoIndexWriter instance.
+type RepoNameClaims interface {
+	AcquireRepoNameClaim(ctx context.Context, registryID int64, name, kind string, ownerID int64, now time.Time, lease time.Duration) (RepoNameClaim, error)
+	ValidateRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time) error
+	ReleaseRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time) error
+}
+
 // RepoIndexWriter maintains the per-registry RepoIndexDocument behind the
 // v1:repos feed. It is the single writer of that feed: one keyed mutex per
 // registry id serialises EnsureRepo calls so concurrent first pushes to
@@ -66,9 +74,15 @@ type RepoIndexWriter struct {
 	Heads RepoIndexHeads
 	// Now is the injectable clock for the entry createdAt.
 	Now func() time.Time
-	// Reservations is the durable repository-name reservation. When set,
-	// normal EnsureRepo paths refuse names owned by an active intent.
+	// Reservations is the durable repository-name intent. Explicit publication
+	// must match the exact intent id.
 	Reservations RepoIndexReservations
+	// NameClaims is the shared durable name claim. Normal pushes acquire it
+	// before publication; explicit publication validates its exact claim.
+	NameClaims RepoNameClaims
+	// AfterNameCheck is TEST-ONLY. It runs after the index check and before the
+	// durable name claim, allowing deterministic concurrent pre-work barriers.
+	AfterNameCheck func()
 
 	mu    sync.Mutex
 	locks map[string]*repoIndexLock
@@ -159,7 +173,7 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 		return err
 	}
 	defer unlock()
-	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0)
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0, RepoNameClaim{})
 }
 
 // EnsureRepoLocked is EnsureRepo without acquiring the writer lock. The caller
@@ -169,17 +183,16 @@ func (w *RepoIndexWriter) EnsureRepoLocked(ctx context.Context, reg Registry, re
 	if !spec.IsValidRepoIndexStamp(stamp) {
 		return errors.New("repo index writer: invalid stamp")
 	}
-	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0)
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, 0, RepoNameClaim{})
 }
 
-// EnsureRepoForReservationLocked publishes a name owned by the matching durable
-// reservation. The caller MUST hold the writer lock. It never bypasses a
-// different reservation.
-func (w *RepoIndexWriter) EnsureRepoForReservationLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64) error {
-	if !spec.IsValidRepoIndexStamp(stamp) || reservationID <= 0 {
+// EnsureRepoForClaimLocked publishes a name owned by the matching durable
+// reservation and exact live name claim. The caller MUST hold the writer lock.
+func (w *RepoIndexWriter) EnsureRepoForClaimLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64, claim RepoNameClaim) error {
+	if !spec.IsValidRepoIndexStamp(stamp) || reservationID <= 0 || claim.Token == "" {
 		return errors.New("repo index writer: invalid reservation stamp")
 	}
-	return w.ensureRepoLocked(ctx, reg, repo, stamp, reservationID)
+	return w.ensureRepoLocked(ctx, reg, repo, stamp, reservationID, claim)
 }
 
 func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
@@ -198,15 +211,12 @@ func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
 	return nil
 }
 
-func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64) error {
+func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, repo string, stamp string, reservationID int64, explicitClaim RepoNameClaim) (err error) {
 	doc, repairRef, err := w.loadRepoIndexLocked(ctx, reg, true)
 	if err != nil {
 		return err
 	}
 
-	// Idempotent: an existing entry is never modified. If it is present only in
-	// a previously-intended document whose feed update never landed, finish that
-	// exact publication so a resumed repository is not left absent from the feed.
 	if _, ok := doc.Repos[repo]; ok {
 		if repairRef != "" {
 			indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
@@ -220,17 +230,40 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 		return nil
 	}
 
-	if w.Reservations != nil {
-		reserved, ok, err := w.Reservations.FindActiveRepositoryCreate(ctx, reg.ID, repo)
+	var ownedClaim RepoNameClaim
+	if reservationID > 0 {
+		ownedClaim = explicitClaim
+		if w.NameClaims != nil {
+			if err := w.NameClaims.ValidateRepoNameClaim(ctx, ownedClaim, w.now().UTC()); err != nil {
+				return ErrRepoNameReserved
+			}
+		}
+		if w.Reservations != nil {
+			reserved, ok, err := w.Reservations.FindActiveRepositoryCreate(ctx, reg.ID, repo)
+			if err != nil {
+				return dataFreeRepoIndex("read repository reservation", err)
+			}
+			if !ok || reserved.ID != reservationID {
+				return ErrRepoNameReserved
+			}
+		}
+	} else if w.NameClaims != nil {
+		if w.AfterNameCheck != nil {
+			w.AfterNameCheck()
+		}
+		claim, err := w.NameClaims.AcquireRepoNameClaim(ctx, reg.ID, repo, RepoNameClaimKindPush, 0, w.now().UTC(), DefaultRepoNameClaimLease)
 		if err != nil {
-			return dataFreeRepoIndex("read repository reservation", err)
+			if errors.Is(err, ErrRepoNameClaimed) {
+				return ErrRepoNameReserved
+			}
+			return dataFreeRepoIndex("claim repository name", err)
 		}
-		if ok && (reservationID <= 0 || reserved.ID != reservationID) {
-			return ErrRepoNameReserved
-		}
-		if !ok && reservationID > 0 {
-			return ErrRepoNameReserved
-		}
+		ownedClaim = claim
+		defer func() {
+			if releaseErr := w.NameClaims.ReleaseRepoNameClaim(ctx, claim, w.now().UTC()); releaseErr != nil && err == nil {
+				err = dataFreeRepoIndex("release repository name claim", releaseErr)
+			}
+		}()
 	}
 
 	maxRepos := w.MaxRepos

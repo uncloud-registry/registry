@@ -1397,48 +1397,34 @@ func TestMigration22StorageIntentGuards(t *testing.T) {
 // SQL added by migration 22 and proves a fresh database and a genuine
 // v21->v22 upgrade produce byte-identical schema objects.
 func TestMigration22StorageSchemaIdentity(t *testing.T) {
-	expected := map[string]string{}
-	canonical := func(stmt string) string {
-		for _, prefix := range []string{"create unique index ", "create table ", "create index ", "create trigger "} {
-			if strings.HasPrefix(stmt, prefix) {
-				return strings.ToUpper(prefix[:len(prefix)-1]) + " " + stmt[len(prefix):]
-			}
-		}
-		return stmt
-	}
-	add := func(typ, name, sql string) { expected[typ+"|"+name] = canonical(sql) }
-	add("table", "chain_operations", chainOperationsTableSQL)
-	add("table", "storage_topups", storageTopUpsTableSQL)
-	add("table", "repository_creates", repositoryCreatesTableSQL)
-	add("index", "idx_chain_operations_active", chainOperationsIndexSQLs[0])
-	add("index", "idx_chain_operations_transaction_hash", chainOperationsIndexSQLs[1])
-	for _, stmt := range storageTopUpIndexSQLs {
-		add("index", "idx_storage_topups_active", stmt)
-	}
-	for _, stmt := range repositoryCreatesIndexSQLs {
-		add("index", "idx_repository_creates_active", stmt)
-	}
-	triggerNames := []string{
-		"chain_operations_intent_insert_guard",
-		"chain_operations_intent_update_guard",
-		"storage_topups_operation_insert_guard",
-		"storage_topups_operation_update_guard",
-		"repository_creates_operation_insert_guard",
-		"repository_creates_operation_update_guard",
-		"storage_topups_stage_transition_guard",
-		"repository_creates_stage_transition_guard",
-	}
-	for i, stmt := range durableStorageGuardTriggerSQLs {
-		add("trigger", triggerNames[i], stmt)
+	// Frozen literals authored independently of the production schema constants.
+	expected := map[string]string{
+		"index|idx_chain_operations_active":                 "CREATE UNIQUE INDEX idx_chain_operations_active on chain_operations(registry_id) where status in ('reserved','signed','broadcast')",
+		"index|idx_chain_operations_transaction_hash":       "CREATE UNIQUE INDEX idx_chain_operations_transaction_hash on chain_operations(transaction_hash) where transaction_hash is not null",
+		"index|idx_repository_creates_active":               "CREATE UNIQUE INDEX idx_repository_creates_active on repository_creates(registry_id, name) where stage not in ('completed','failed','conflict')",
+		"index|idx_storage_topups_active":                   "CREATE UNIQUE INDEX idx_storage_topups_active on storage_topups(registry_id, batch_id, days) where stage not in ('completed','failed')",
+		"table|chain_operations":                            "CREATE TABLE chain_operations (\n\tid integer primary key autoincrement,\n\tregistry_id integer not null references registries(id) on delete cascade\n\t\tcheck (typeof(registry_id) = 'integer' and registry_id > 0),\n\tkind text not null check (typeof(kind) = 'text' and kind in ('buy','topup')),\n\tstep text not null check (typeof(step) = 'text' and step in ('approve','create','topup')),\n\tstatus text not null check (typeof(status) = 'text' and status in ('reserved','signed','broadcast','confirmed','failed')),\n\tnonce integer check (nonce is null or typeof(nonce) = 'integer'),\n\traw_transaction blob check (raw_transaction is null or typeof(raw_transaction) = 'blob'),\n\ttransaction_hash text check (transaction_hash is null or (typeof(transaction_hash) = 'text' and length(transaction_hash) between 1 and 128)),\n\tattempts integer not null default 0 check (typeof(attempts) = 'integer' and attempts >= 0),\n\treceipt_status integer check (receipt_status is null or (typeof(receipt_status) = 'integer' and receipt_status in (0,1))),\n\treceipt_block_number integer check (receipt_block_number is null or (typeof(receipt_block_number) = 'integer' and receipt_block_number >= 0)),\n\treceipt_data blob check (receipt_data is null or typeof(receipt_data) = 'blob'),\n\tfailure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),\n\tretryable integer not null default 0 check (typeof(retryable) = 'integer' and retryable in (0,1)),\n\tintent_kind text check (intent_kind is null or (typeof(intent_kind) = 'text' and intent_kind in ('topup','repository'))),\n\tintent_id integer check (intent_id is null or (typeof(intent_id) = 'integer' and intent_id > 0)),\n\tcreated_at text not null check (typeof(created_at) = 'text'),\n\tupdated_at text not null check (typeof(updated_at) = 'text'),\n\tcheck ((intent_kind is null) = (intent_id is null)),\n\t-- step/kind agreement\n\tcheck ((step = 'approve' and kind in ('buy','topup')) or (step = 'create' and kind = 'buy') or (step = 'topup' and kind = 'topup')),\n\t-- signed material is all-null or all-present\n\tcheck ((nonce is null) = (raw_transaction is null)),\n\tcheck ((nonce is null) = (transaction_hash is null)),\n\tcheck (status not in ('signed','broadcast','confirmed') or (nonce is not null and raw_transaction is not null and transaction_hash is not null)),\n\tcheck (status <> 'reserved' or (nonce is null and raw_transaction is null and transaction_hash is null)),\n\t-- receipt fields are all-null or all-present; only confirmed/failed may carry\n\t-- them, confirmed only as a successful receipt, failed only as a reverted one.\n\tcheck ((receipt_status is null) = (receipt_block_number is null)),\n\tcheck ((receipt_status is null) = (receipt_data is null)),\n\tcheck (status in ('confirmed','failed') or (receipt_status is null and receipt_block_number is null and receipt_data is null)),\n\tcheck (status <> 'confirmed' or (receipt_status is not null and receipt_status = 1)),\n\tcheck (status <> 'failed' or receipt_status is null or receipt_status = 0),\n\t-- failed-only failure projection; every failed row carries a bounded reason\n\tcheck (status <> 'failed' or failure_reason is not null),\n\tcheck (status = 'failed' or failure_reason is null),\n\tcheck (status = 'failed' or retryable = 0)\n)",
+		"table|repo_name_claims":                            "CREATE TABLE repo_name_claims (\n\tregistry_id integer not null references registries(id) on delete cascade\n\t\tcheck (typeof(registry_id) = 'integer' and registry_id > 0),\n\tname text not null check (typeof(name) = 'text' and length(name) between 1 and 100),\n\towner_kind text not null check (owner_kind in ('push','create')),\n\towner_id integer not null check (typeof(owner_id) = 'integer' and owner_id >= 0),\n\towner_token text not null check (typeof(owner_token) = 'text' and length(owner_token) = 32),\n\tlease_expires_at text not null check (typeof(lease_expires_at) = 'text' and length(lease_expires_at) between 20 and 40),\n\tcreated_at text not null check (typeof(created_at) = 'text'),\n\tupdated_at text not null check (typeof(updated_at) = 'text'),\n\tprimary key (registry_id, name),\n\tcheck ((owner_kind = 'push' and owner_id = 0) or (owner_kind = 'create' and owner_id > 0))\n)",
+		"table|repository_creates":                          "CREATE TABLE repository_creates (\n\tid integer primary key autoincrement,\n\tregistry_id integer not null references registries(id) on delete cascade\n\t\tcheck (typeof(registry_id) = 'integer' and registry_id > 0),\n\tname text not null check (typeof(name) = 'text' and length(name) between 1 and 100),\n\tmode text not null check (mode in ('management','dedicated')),\n\tsize_bytes integer check (size_bytes is null or (typeof(size_bytes) = 'integer' and size_bytes > 0)),\n\tduration_days integer check (duration_days is null or (typeof(duration_days) = 'integer' and duration_days > 0)),\n\tredundancy text check (redundancy is null or redundancy in ('none','medium')),\n\tstage text not null check (stage in ('reserved','approve_reserved','approved','create_reserved','batch_persisted','pending_index','completed','failed','conflict')),\n\tbatch_id blob check (batch_id is null or (typeof(batch_id) = 'blob' and length(batch_id) = 32)),\n\tbatch_nonce blob check (batch_nonce is null or (typeof(batch_nonce) = 'blob' and length(batch_nonce) = 32)),\n\tapprove_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),\n\tcreate_operation_id integer check (create_operation_id is null or (typeof(create_operation_id) = 'integer' and create_operation_id > 0)),\n\tdepth integer check (depth is null or (typeof(depth) = 'integer' and depth between 17 and 40)),\n\tinitial_balance_per_chunk text check (initial_balance_per_chunk is null or (typeof(initial_balance_per_chunk) = 'text' and length(initial_balance_per_chunk) between 1 and 78)),\n\ttotal_bzz text check (total_bzz is null or (typeof(total_bzz) = 'text' and length(total_bzz) between 1 and 78)),\n\tnative_gas_cost text check (native_gas_cost is null or (typeof(native_gas_cost) = 'text' and length(native_gas_cost) between 1 and 78)),\n\tapprove_gas integer check (approve_gas is null or (typeof(approve_gas) = 'integer' and approve_gas > 0)),\n\tcreate_gas integer check (create_gas is null or (typeof(create_gas) = 'integer' and create_gas > 0)),\n\tgas_fee_cap text check (gas_fee_cap is null or (typeof(gas_fee_cap) = 'text' and length(gas_fee_cap) between 1 and 78)),\n\tgas_tip_cap text check (gas_tip_cap is null or (typeof(gas_tip_cap) = 'text' and length(gas_tip_cap) between 1 and 78)),\n\tquote_expires_at text check (quote_expires_at is null or (typeof(quote_expires_at) = 'text' and length(quote_expires_at) between 1 and 64)),\n\tfailure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),\n\tcreated_at text not null check (typeof(created_at) = 'text'),\n\tupdated_at text not null check (typeof(updated_at) = 'text'),\n\tcompleted_at text check (completed_at is null or (typeof(completed_at) = 'text' and length(completed_at) between 1 and 64)),\n\tcheck ((mode = 'management' and size_bytes is null and duration_days is null and redundancy is null)\n\t\tor (mode = 'dedicated' and size_bytes is not null and duration_days is not null and redundancy is not null)),\n\t-- Every quote field is all-null or all-present; no partial accepted quote.\n\tcheck ((mode = 'management'\n\t\t\tand depth is null and initial_balance_per_chunk is null and total_bzz is null\n\t\t\tand native_gas_cost is null and approve_gas is null and create_gas is null\n\t\t\tand gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)\n\t\tor (mode = 'dedicated' and (\n\t\t\t(depth is null and initial_balance_per_chunk is null and total_bzz is null\n\t\t\t\tand native_gas_cost is null and approve_gas is null and create_gas is null\n\t\t\t\tand gas_fee_cap is null and gas_tip_cap is null and quote_expires_at is null)\n\t\t\tor (depth is not null and initial_balance_per_chunk is not null\n\t\t\t\tand total_bzz is not null and native_gas_cost is not null and approve_gas is not null\n\t\t\t\tand create_gas is not null and gas_fee_cap is not null and gas_tip_cap is not null\n\t\t\t\tand quote_expires_at is not null)))),\n\tcheck ((mode = 'management' and batch_nonce is null) or mode = 'dedicated'),\n\tcheck ((batch_nonce is null) = (depth is null)),\n\tcheck (mode = 'management'\n\t\tor stage not in ('approve_reserved','approved','create_reserved','batch_persisted','pending_index','completed')\n\t\tor batch_nonce is not null),\n\tcheck ((mode = 'management' and batch_id is not null\n\t\t\tand stage in ('reserved','pending_index','completed','failed','conflict'))\n\t\tor (mode = 'dedicated' and (\n\t\t\t(stage in ('reserved','approve_reserved','approved','create_reserved') and batch_id is null)\n\t\t\tor (stage in ('batch_persisted','pending_index','completed') and batch_id is not null)\n\t\t\tor stage in ('failed','conflict')))),\n\tcheck (\n\t\t(mode = 'management' and stage in ('reserved','pending_index','completed','failed','conflict')\n\t\t\tand approve_operation_id is null and create_operation_id is null)\n\t\tor (mode = 'dedicated' and (\n\t\t\t(stage = 'reserved' and approve_operation_id is null and create_operation_id is null and batch_id is null)\n\t\t\tor (stage = 'approve_reserved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)\n\t\t\tor (stage = 'approved' and approve_operation_id is not null and create_operation_id is null and batch_id is null)\n\t\t\tor (stage = 'create_reserved' and approve_operation_id is not null and create_operation_id is not null and batch_id is null)\n\t\t\tor (stage in ('batch_persisted','pending_index','completed') and approve_operation_id is not null and create_operation_id is not null and batch_id is not null)\n\t\t\tor (stage in ('failed','conflict')\n\t\t\t\tand (create_operation_id is null or approve_operation_id is not null)\n\t\t\t\tand (batch_id is null or create_operation_id is not null))\n\t\t))\n\t),\n\tcheck (create_operation_id is null or approve_operation_id is not null),\n\tcheck (mode = 'management' or batch_id is null or create_operation_id is not null),\n\tcheck ((approve_operation_id is null and create_operation_id is null) or batch_nonce is not null),\n\tcheck (stage <> 'completed' or batch_id is not null),\n\tcheck ((stage = 'completed' and completed_at is not null) or (stage <> 'completed' and completed_at is null)),\n\tcheck (stage <> 'failed' or failure_reason is not null),\n\tcheck (stage = 'failed' or failure_reason is null)\n)",
+		"table|storage_topups":                              "CREATE TABLE storage_topups (\n\tid integer primary key autoincrement,\n\tregistry_id integer not null references registries(id) on delete cascade\n\t\tcheck (typeof(registry_id) = 'integer' and registry_id > 0),\n\tbatch_id blob not null check (typeof(batch_id) = 'blob' and length(batch_id) = 32),\n\tdays integer not null check (typeof(days) = 'integer' and days between 1 and 3650),\n\tstage text not null check (stage in ('quoted','approve_reserved','approved','topup_reserved','confirmed','completed','failed')),\n\tapprove_operation_id integer check (approve_operation_id is null or (typeof(approve_operation_id) = 'integer' and approve_operation_id > 0)),\n\ttopup_operation_id integer check (topup_operation_id is null or (typeof(topup_operation_id) = 'integer' and topup_operation_id > 0)),\n\tamount_per_chunk text not null check (typeof(amount_per_chunk) = 'text' and length(amount_per_chunk) between 1 and 78),\n\ttotal_bzz text not null check (typeof(total_bzz) = 'text' and length(total_bzz) between 1 and 78),\n\tnative_gas_cost text not null check (typeof(native_gas_cost) = 'text' and length(native_gas_cost) between 1 and 78),\n\tlast_price text not null check (typeof(last_price) = 'text' and length(last_price) between 1 and 78),\n\tapprove_gas integer not null check (typeof(approve_gas) = 'integer' and approve_gas > 0),\n\ttopup_gas integer not null check (typeof(topup_gas) = 'integer' and topup_gas > 0),\n\tgas_fee_cap text not null check (typeof(gas_fee_cap) = 'text' and length(gas_fee_cap) between 1 and 78),\n\tgas_tip_cap text not null check (typeof(gas_tip_cap) = 'text' and length(gas_tip_cap) between 1 and 78),\n\tquote_expires_at text not null check (typeof(quote_expires_at) = 'text' and length(quote_expires_at) between 1 and 64),\n\tresulting_expiry_at text check (resulting_expiry_at is null or (typeof(resulting_expiry_at) = 'text' and length(resulting_expiry_at) between 1 and 64)),\n\tfailure_reason text check (failure_reason is null or (typeof(failure_reason) = 'text' and length(failure_reason) between 1 and 512)),\n\tcreated_at text not null check (typeof(created_at) = 'text'),\n\tupdated_at text not null check (typeof(updated_at) = 'text'),\n\tcheck (stage <> 'failed' or failure_reason is not null),\n\tcheck (stage = 'failed' or failure_reason is null),\n\tcheck (\n\t\t(stage = 'quoted' and approve_operation_id is null and topup_operation_id is null and resulting_expiry_at is null)\n\t\tor (stage = 'approve_reserved' and approve_operation_id is not null and topup_operation_id is null and resulting_expiry_at is null)\n\t\tor (stage = 'approved' and approve_operation_id is not null and topup_operation_id is null and resulting_expiry_at is null)\n\t\tor (stage = 'topup_reserved' and approve_operation_id is not null and topup_operation_id is not null and resulting_expiry_at is null)\n\t\tor (stage in ('confirmed','completed') and approve_operation_id is not null and topup_operation_id is not null and resulting_expiry_at is not null)\n\t\tor (stage = 'failed' and resulting_expiry_at is null)\n\t),\n\tcheck (topup_operation_id is null or approve_operation_id is not null)\n)",
+		"trigger|chain_operations_intent_insert_guard":      "CREATE TRIGGER chain_operations_intent_insert_guard before insert on chain_operations\n\tfor each row when new.intent_id is not null\n\tbegin\n\t\tselect case when not (\n\t\t\t(new.intent_kind = 'topup' and exists (\n\t\t\t\tselect 1 from storage_topups s\n\t\t\t\twhere s.id = new.intent_id and s.registry_id = new.registry_id\n\t\t\t\t  and new.kind = 'topup'\n\t\t\t\t  and ((new.step = 'approve' and s.stage = 'quoted')\n\t\t\t\t    or (new.step = 'topup' and s.stage = 'approved'))))\n\t\t\tor (new.intent_kind = 'repository' and exists (\n\t\t\t\tselect 1 from repository_creates s\n\t\t\t\twhere s.id = new.intent_id and s.registry_id = new.registry_id\n\t\t\t\t  and s.mode = 'dedicated' and new.kind = 'buy'\n\t\t\t\t  and ((new.step = 'approve' and s.stage = 'reserved')\n\t\t\t\t    or (new.step = 'create' and s.stage = 'approved'))))\n\t\t) then raise(abort, 'invalid chain operation intent binding') end;\n\tend",
+		"trigger|chain_operations_intent_update_guard":      "CREATE TRIGGER chain_operations_intent_update_guard before update of registry_id, kind, step, intent_kind, intent_id on chain_operations\n\tfor each row when new.registry_id is not old.registry_id or new.kind is not old.kind or new.step is not old.step\n\t\tor new.intent_kind is not old.intent_kind or new.intent_id is not old.intent_id\n\tbegin select raise(abort, 'chain operation intent binding is immutable'); end",
+		"trigger|repository_creates_operation_insert_guard": "CREATE TRIGGER repository_creates_operation_insert_guard before insert on repository_creates\n\tfor each row when (\n\t\t(new.approve_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'approve'\n\t\t\t  and c.intent_kind = 'repository' and c.intent_id = new.id))\n\t\tor (new.create_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.create_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'create'\n\t\t\t  and c.intent_kind = 'repository' and c.intent_id = new.id))\n\t\tor (new.mode = 'dedicated' and new.stage in ('approved','create_reserved','batch_persisted','pending_index','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))\n\t\tor (new.mode = 'dedicated' and new.stage in ('batch_persisted','pending_index','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.create_operation_id and c.status = 'confirmed'))\n\t) begin select raise(abort, 'incoherent repository operation binding'); end",
+		"trigger|repository_creates_operation_update_guard": "CREATE TRIGGER repository_creates_operation_update_guard before update on repository_creates\n\tfor each row when (\n\t\t(new.approve_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'approve'\n\t\t\t  and c.intent_kind = 'repository' and c.intent_id = new.id))\n\t\tor (new.create_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.create_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'buy' and c.step = 'create'\n\t\t\t  and c.intent_kind = 'repository' and c.intent_id = new.id))\n\t\tor (new.mode = 'dedicated' and new.stage in ('approved','create_reserved','batch_persisted','pending_index','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))\n\t\tor (new.mode = 'dedicated' and new.stage in ('batch_persisted','pending_index','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.create_operation_id and c.status = 'confirmed'))\n\t) begin select raise(abort, 'incoherent repository operation binding'); end",
+		"trigger|repository_creates_stage_transition_guard": "CREATE TRIGGER repository_creates_stage_transition_guard before update of stage on repository_creates\n\tfor each row when (\n\t\t(old.stage in ('completed','failed','conflict') and new.stage is not old.stage)\n\t\tor (old.stage not in ('completed','failed','conflict') and new.stage not in ('failed','conflict') and\n\t\t\t(case new.stage when 'reserved' then 1 when 'approve_reserved' then 2 when 'approved' then 3\n\t\t\t\twhen 'create_reserved' then 4 when 'batch_persisted' then 5 when 'pending_index' then 6\n\t\t\t\twhen 'completed' then 7 else 99 end)\n\t\t\t< (case old.stage when 'reserved' then 1 when 'approve_reserved' then 2 when 'approved' then 3\n\t\t\t\twhen 'create_reserved' then 4 when 'batch_persisted' then 5 when 'pending_index' then 6\n\t\t\t\twhen 'completed' then 7 else 99 end))\n\t) begin select raise(abort, 'repository stage cannot regress'); end",
+		"trigger|storage_topups_operation_insert_guard":     "CREATE TRIGGER storage_topups_operation_insert_guard before insert on storage_topups\n\tfor each row when (\n\t\t(new.approve_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'approve'\n\t\t\t  and c.intent_kind = 'topup' and c.intent_id = new.id))\n\t\tor (new.topup_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.topup_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'topup'\n\t\t\t  and c.intent_kind = 'topup' and c.intent_id = new.id))\n\t\tor (new.stage in ('approved','topup_reserved','confirmed','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))\n\t\tor (new.stage in ('confirmed','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.topup_operation_id and c.status = 'confirmed'))\n\t) begin select raise(abort, 'incoherent storage topup operation binding'); end",
+		"trigger|storage_topups_operation_update_guard":     "CREATE TRIGGER storage_topups_operation_update_guard before update on storage_topups\n\tfor each row when (\n\t\t(new.approve_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'approve'\n\t\t\t  and c.intent_kind = 'topup' and c.intent_id = new.id))\n\t\tor (new.topup_operation_id is not null and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.topup_operation_id\n\t\t\t  and c.registry_id = new.registry_id and c.kind = 'topup' and c.step = 'topup'\n\t\t\t  and c.intent_kind = 'topup' and c.intent_id = new.id))\n\t\tor (new.stage in ('approved','topup_reserved','confirmed','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.approve_operation_id and c.status = 'confirmed'))\n\t\tor (new.stage in ('confirmed','completed') and not exists (\n\t\t\tselect 1 from chain_operations c where c.id = new.topup_operation_id and c.status = 'confirmed'))\n\t) begin select raise(abort, 'incoherent storage topup operation binding'); end",
+		"trigger|storage_topups_stage_transition_guard":     "CREATE TRIGGER storage_topups_stage_transition_guard before update of stage on storage_topups\n\tfor each row when (\n\t\t(old.stage in ('completed','failed') and new.stage is not old.stage)\n\t\tor (old.stage not in ('completed','failed') and new.stage <> 'failed' and\n\t\t\t(case new.stage when 'quoted' then 1 when 'approve_reserved' then 2 when 'approved' then 3\n\t\t\t\twhen 'topup_reserved' then 4 when 'confirmed' then 5 when 'completed' then 6 else 99 end)\n\t\t\t< (case old.stage when 'quoted' then 1 when 'approve_reserved' then 2 when 'approved' then 3\n\t\t\t\twhen 'topup_reserved' then 4 when 'confirmed' then 5 when 'completed' then 6 else 99 end))\n\t) begin select raise(abort, 'storage topup stage cannot regress'); end",
 	}
 	read := func(db *sql.DB) map[string]string {
 		t.Helper()
 		rows, err := db.Query(`select type, name, sql from sqlite_master
 			where sql is not null and (
-				name in ('chain_operations','storage_topups','repository_creates')
+				name in ('chain_operations','storage_topups','repository_creates','repo_name_claims')
 				or name like 'idx_chain_operations_%'
 				or name like 'idx_storage_topups_%'
 				or name like 'idx_repository_creates_%'
+				or name like 'idx_repo_name_claims_%'
 				or name like 'chain_operations_intent_%'
 				or name like 'storage_topups_%guard'
 				or name like 'repository_creates_%guard')
@@ -1494,4 +1480,132 @@ func TestMigration22StorageSchemaIdentity(t *testing.T) {
 			t.Fatalf("fresh/upgrade object %s differs:\nfresh %q\nupgraded %q", name, freshSQL, upgraded[name])
 		}
 	}
+}
+
+// TestMigration22RepositoryStageShapeGuards pins every persisted field-shape
+// rule independently from the Store: partial quotes, operations, batches,
+// terminal reasons, and completion timestamps are all rejected directly in SQL.
+func TestMigration22RepositoryStageShapeGuards(t *testing.T) {
+	db := openRawTestDB(t)
+	ctx := context.Background()
+	if err := ApplyMigrations(ctx, db); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	owner := seedV22User(t, db, "shape-owner@example.com")
+	regID := seedV21Registry(t, db, "shape", "ready", owner)
+	now := "2026-01-01T00:00:00Z"
+	mustFail := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected %s to be rejected", name)
+		}
+	}
+	insertManagement := func(name, stage string, batch, completed any) error {
+		_, err := db.Exec(`insert into repository_creates
+			(registry_id, name, mode, stage, batch_id, completed_at, created_at, updated_at)
+			values (?, ?, 'management', ?, ?, ?, ?, ?)`, regID, name, stage, batch, completed, now, now)
+		return err
+	}
+	insertDedicated := func(name, stage string, quote bool, batch, approve, create, completed any) error {
+		var nonce, depth, initial, total, gas, approveGas, createGas, fee, tip, expires any
+		if quote {
+			nonce = []byte("12345678901234567890123456789012")
+			depth, initial, total, gas = 20, "1", "2", "0"
+			approveGas, createGas, fee, tip, expires = 21000, 50000, "1", "1", now
+		}
+		_, err := db.Exec(`insert into repository_creates
+			(registry_id, name, mode, size_bytes, duration_days, redundancy, stage,
+			 batch_id, batch_nonce, depth, initial_balance_per_chunk, total_bzz,
+			 native_gas_cost, approve_gas, create_gas, gas_fee_cap, gas_tip_cap,
+			 quote_expires_at, approve_operation_id, create_operation_id, completed_at, created_at, updated_at)
+			values (?, ?, 'dedicated', 1024, 30, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			regID, name, stage, batch, nonce, depth, initial, total, gas, approveGas, createGas,
+			fee, tip, expires, approve, create, completed, now, now)
+		return err
+	}
+	if err := insertDedicated("partial-quote", "reserved", false, nil, nil, nil, nil); err != nil {
+		t.Fatalf("initial unquoted reserved row: %v", err)
+	}
+	for _, field := range []string{
+		"depth", "initial_balance_per_chunk", "total_bzz", "native_gas_cost", "approve_gas",
+		"create_gas", "gas_fee_cap", "gas_tip_cap", "quote_expires_at", "batch_nonce",
+	} {
+		name := "partial-quote-" + field
+		if err := insertDedicated(name, "reserved", true, nil, nil, nil, nil); err != nil {
+			t.Fatalf("initial full quote %s: %v", field, err)
+		}
+		mustFail("partial quote field "+field, func() error {
+			_, err := db.Exec(`update repository_creates set `+field+`=null where name=?`, name)
+			return err
+		}())
+	}
+	mustFail("operation without quote", insertDedicated("partial-op", "reserved", false, nil, 1, nil, nil))
+	mustFail("approve operation in reserved stage", insertDedicated("approve-too-early", "reserved", true, nil, 1, nil, nil))
+	mustFail("create operation without approve", insertDedicated("create-without-approve", "create_reserved", true, nil, nil, 1, nil))
+	mustFail("batch without create operation", insertDedicated("partial-batch", "reserved", true, []byte("12345678901234567890123456789012"), nil, nil, nil))
+	mustFail("batch stage without operations", insertDedicated("batch-without-ops", "batch_persisted", true, []byte("12345678901234567890123456789012"), nil, nil, nil))
+	mustFail("completion timestamp on reserved", insertManagement("early-complete", "reserved", []byte("12345678901234567890123456789012"), now))
+	mustFail("failed without reason", insertManagement("failed-no-reason", "failed", []byte("12345678901234567890123456789012"), nil))
+	if _, err := db.Exec(`insert into repository_creates
+		(registry_id, name, mode, stage, batch_id, failure_reason, created_at, updated_at)
+		values (?, 'failed-with-reason', 'management', 'failed', ?, 'boom', ?, ?)`,
+		regID, []byte("12345678901234567890123456789012"), now, now); err != nil {
+		t.Fatalf("coherent failed row: %v", err)
+	}
+	mustFail("failed with completion timestamp", func() error {
+		_, err := db.Exec(`update repository_creates set completed_at=? where name='failed-with-reason'`, now)
+		return err
+	}())
+	if _, err := db.Exec(`insert into repository_creates
+		(registry_id, name, mode, stage, batch_id, failure_reason, created_at, updated_at)
+		values (?, 'conflict-with-reason', 'management', 'conflict', ?, 'boom', ?, ?)`,
+		regID, []byte("12345678901234567890123456789012"), now, now); err == nil {
+		t.Fatal("conflict with failure reason was accepted")
+	}
+	mustFail("completed without completed_at", insertManagement("completed-no-time", "completed", []byte("12345678901234567890123456789012"), nil))
+	if err := insertManagement("completed-ok", "completed", []byte("12345678901234567890123456789012"), now); err != nil {
+		t.Fatalf("coherent completed row: %v", err)
+	}
+	mustFail("pending without batch", insertManagement("pending-no-batch", "pending_index", nil, nil))
+
+	res, err := db.Exec(`insert into storage_topups
+		(registry_id, batch_id, days, stage, amount_per_chunk, total_bzz, native_gas_cost,
+		 last_price, approve_gas, topup_gas, gas_fee_cap, gas_tip_cap, quote_expires_at, created_at, updated_at)
+		values (?, randomblob(32), 30, 'quoted', '1', '2', '0', '1', 21000, 22000, '1', '1', ?, ?, ?)`,
+		regID, now, now, now)
+	if err != nil {
+		t.Fatalf("insert topup: %v", err)
+	}
+	topupID, _ := res.LastInsertId()
+	mustFail("quoted topup with operation", func() error {
+		_, err := db.Exec(`update storage_topups set approve_operation_id=1 where id=?`, topupID)
+		return err
+	}())
+	mustFail("approved topup without operation", func() error {
+		_, err := db.Exec(`update storage_topups set stage='approved' where id=?`, topupID)
+		return err
+	}())
+	mustFail("confirmed topup without result", func() error {
+		_, err := db.Exec(`update storage_topups set stage='confirmed' where id=?`, topupID)
+		return err
+	}())
+	mustFail("quoted topup with result", func() error {
+		_, err := db.Exec(`update storage_topups set resulting_expiry_at=? where id=?`, now, topupID)
+		return err
+	}())
+	mustFail("topup result without topup operation", func() error {
+		_, err := db.Exec(`update storage_topups set resulting_expiry_at=? where id=?`, now, topupID)
+		return err
+	}())
+	mustFail("failed topup without reason", func() error {
+		_, err := db.Exec(`update storage_topups set stage='failed' where id=?`, topupID)
+		return err
+	}())
+	if _, err := db.Exec(`update storage_topups set stage='failed', failure_reason='boom' where id=?`, topupID); err != nil {
+		t.Fatalf("coherent failed topup: %v", err)
+	}
+	mustFail("failed topup with result", func() error {
+		_, err := db.Exec(`update storage_topups set resulting_expiry_at=? where id=?`, now, topupID)
+		return err
+	}())
 }

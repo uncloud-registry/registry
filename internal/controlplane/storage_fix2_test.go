@@ -326,7 +326,7 @@ func TestRepositoryReservationBlocksIndependentPushWriter(t *testing.T) {
 	independent := &RepoIndexWriter{
 		Documents: svc.RepoIndex.Documents, Feeds: svc.RepoIndex.Feeds, Resolve: svc.RepoIndex.Resolve,
 		Heads: svc.RepoIndex.Heads, MaxRepos: svc.RepoIndex.MaxRepos, Now: svc.RepoIndex.Now,
-		Reservations: h.store,
+		Reservations: h.store, NameClaims: h.store,
 	}
 	var pushErr error
 	svc.StorageAfterRepoReserve = func() error {
