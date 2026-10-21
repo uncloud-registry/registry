@@ -218,16 +218,8 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 		return err
 	}
 
-	if _, ok := doc.Repos[repo]; ok {
-		if repairRef != "" {
-			indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
-			if err := w.Feeds.UpdateRegistryFeed(ctx, reg, indexFeed, repairRef, reg.DefaultStampBatchID, false); err != nil {
-				return dataFreeRepoIndex("update repo index feed", err)
-			}
-			if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, repairRef); err != nil {
-				return dataFreeRepoIndex("confirm repo index head", err)
-			}
-		}
+	_, repoExists := doc.Repos[repo]
+	if repoExists && repairRef == "" {
 		return nil
 	}
 
@@ -263,6 +255,16 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 				err = dataFreeRepoIndex("release repository name claim", releaseErr)
 			}
 		}()
+	}
+	if repoExists {
+		indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+		if err := w.Feeds.UpdateRegistryFeed(ctx, reg, indexFeed, repairRef, reg.DefaultStampBatchID, false); err != nil {
+			return dataFreeRepoIndex("update repo index feed", err)
+		}
+		if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, repairRef); err != nil {
+			return dataFreeRepoIndex("confirm repo index head", err)
+		}
+		return nil
 	}
 
 	maxRepos := w.MaxRepos

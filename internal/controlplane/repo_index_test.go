@@ -765,6 +765,35 @@ func TestRepoIndexWriterLandedUnconfirmedThenHiddenKeepsLandedRepo(t *testing.T)
 	}
 }
 
+func TestRepoIndexWriterRepairRequiresDurableNameClaim(t *testing.T) {
+	t.Parallel()
+	w, _, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	feeds.failNextUpdate()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected failure")
+	}
+
+	now := w.now().UTC()
+	claim, err := w.NameClaims.AcquireRepoNameClaim(ctx, reg.ID, "a", RepoNameClaimKindCreate, 1, now, time.Minute)
+	if err != nil {
+		t.Fatalf("acquire competing claim: %v", err)
+	}
+	updates := feeds.updateCalls()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoNameReserved) {
+		t.Fatalf("repair with competing claim error = %v, want reserved", err)
+	}
+	if feeds.updateCalls() != updates {
+		t.Fatal("repair published without owning the durable name claim")
+	}
+	if err := w.NameClaims.ReleaseRepoNameClaim(ctx, claim, now); err != nil {
+		t.Fatalf("release competing claim: %v", err)
+	}
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("repair after claim release: %v", err)
+	}
+}
+
 // A hidden head with an intent whose update NEVER landed must not wedge either.
 func TestRepoIndexWriterIntentNeverLandedThenAbsentProceeds(t *testing.T) {
 	t.Parallel()
