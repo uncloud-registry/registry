@@ -472,15 +472,25 @@ func TestConcurrentTopUpsJoinTheSameDurableOperation(t *testing.T) {
 }
 
 type storageLifecycleQuotes struct {
-	quote LifecycleQuote
-	err   error
-	calls int
-	last  RegistryQuoteInputs
+	quote   LifecycleQuote
+	err     error
+	calls   int
+	last    RegistryQuoteInputs
+	entered chan struct{}
+	release chan struct{}
 }
 
-func (f *storageLifecycleQuotes) Quote(_ context.Context, owner common.Address, inputs RegistryQuoteInputs) (LifecycleQuote, error) {
+func (f *storageLifecycleQuotes) Quote(ctx context.Context, owner common.Address, inputs RegistryQuoteInputs) (LifecycleQuote, error) {
 	f.calls++
 	f.last = inputs
+	if f.entered != nil {
+		close(f.entered)
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return LifecycleQuote{}, ctx.Err()
+		}
+	}
 	if f.err != nil {
 		return LifecycleQuote{}, f.err
 	}
@@ -488,6 +498,67 @@ func (f *storageLifecycleQuotes) Quote(_ context.Context, owner common.Address, 
 		return LifecycleQuote{}, ErrStorageInvalid
 	}
 	return f.quote, nil
+}
+
+func TestCreateDedicatedRepositoryRenewsNameClaimDuringSlowPurchase(t *testing.T) {
+	svc, h, _, _, management, quotes := storageRepoHarness(t)
+	var clockMu sync.Mutex
+	current := time.Now().UTC()
+	now := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		current = current.Add(d)
+		clockMu.Unlock()
+	}
+	svc.StorageNow = now
+	svc.RepoIndex.Now = now
+	svc.repoNameClaimLease = 60 * time.Millisecond
+	svc.repoNameClaimRenewInterval = 10 * time.Millisecond
+	renewed := make(chan struct{}, 1)
+	svc.StorageAfterRepoClaimRenew = func() {
+		select {
+		case renewed <- struct{}{}:
+		default:
+		}
+	}
+	quotes.quote.Quote.ValidUntil = now().Add(time.Minute)
+	quotes.entered = make(chan struct{})
+	quotes.release = make(chan struct{})
+	dedicated := testBatchID("slow-claim-renewal")
+	h.decoder.created = chainpkg.BatchCreated{
+		BatchID: dedicated, Owner: common.HexToAddress(h.reg.FeedOwnerAddress),
+		Depth: 20, BucketDepth: 16, Immutable: true,
+	}
+	h.network.receiptLogs = []types.Log{{Address: testPostageContract}}
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
+			Name: "slow-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+		})
+		done <- err
+	}()
+	<-quotes.entered
+	advance(40 * time.Millisecond)
+	select {
+	case <-renewed:
+	case <-time.After(time.Second):
+		t.Fatal("repository-name claim was not renewed")
+	}
+	advance(30 * time.Millisecond)
+	pushReg := h.reg
+	pushReg.DefaultStampBatchID = hex.EncodeToString(management[:])
+	if err := independentRepoIndexWriter(svc, h).EnsureRepo(ctx, pushReg, "slow-private", spec.RepoIndexStampManagement); !errors.Is(err, ErrRepoNameReserved) {
+		t.Fatalf("push during slow purchase error = %v, want ErrRepoNameReserved", err)
+	}
+	close(quotes.release)
+	if err := <-done; err != nil {
+		t.Fatalf("slow CreateRepository: %v", err)
+	}
 }
 
 func storageRepoHarness(t *testing.T) (*Service, *chainExecutorHarness, *repoIndexObjectStore, *repoIndexFeedStore, [32]byte, *storageLifecycleQuotes) {

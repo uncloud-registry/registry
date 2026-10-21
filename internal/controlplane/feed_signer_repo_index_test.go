@@ -76,10 +76,11 @@ func attachRealRepoIndex(t *testing.T, w *feedTestWorld, objs *repoIndexObjectSt
 	updater := &orderedFeedUpdater{inner: w.feedStore}
 	w.signer.Feeds = updater
 	w.signer.RepoIndex = &RepoIndexWriter{
-		Documents: objs,
-		Feeds:     updater,
-		Resolve:   w.feedStore,
-		Heads:     w.store,
+		Documents:  objs,
+		Feeds:      updater,
+		Resolve:    w.feedStore,
+		Heads:      w.store,
+		NameClaims: w.store,
 	}
 	return updater, spec.RepoIndexFeedRef(w.registry.FeedOwnerAddress)
 }

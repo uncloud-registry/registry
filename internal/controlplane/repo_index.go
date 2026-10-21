@@ -43,6 +43,7 @@ type RepoIndexReservations interface {
 // it to the same SQLite Store for every RepoIndexWriter instance.
 type RepoNameClaims interface {
 	AcquireRepoNameClaim(ctx context.Context, registryID int64, name, kind string, ownerID int64, now time.Time, lease time.Duration) (RepoNameClaim, error)
+	RenewRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time, lease time.Duration) error
 	ValidateRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time) error
 	ReleaseRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time) error
 }
@@ -196,7 +197,7 @@ func (w *RepoIndexWriter) EnsureRepoForClaimLocked(ctx context.Context, reg Regi
 }
 
 func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
-	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil {
+	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil || w.NameClaims == nil {
 		return dataFreeRepoIndex("ensure repo", errors.New("repo index writer is not configured"))
 	}
 	if !spec.IsValidRepoName(repo) {
@@ -233,10 +234,8 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 	var ownedClaim RepoNameClaim
 	if reservationID > 0 {
 		ownedClaim = explicitClaim
-		if w.NameClaims != nil {
-			if err := w.NameClaims.ValidateRepoNameClaim(ctx, ownedClaim, w.now().UTC()); err != nil {
-				return ErrRepoNameReserved
-			}
+		if err := w.NameClaims.ValidateRepoNameClaim(ctx, ownedClaim, w.now().UTC()); err != nil {
+			return ErrRepoNameReserved
 		}
 		if w.Reservations != nil {
 			reserved, ok, err := w.Reservations.FindActiveRepositoryCreate(ctx, reg.ID, repo)
@@ -247,7 +246,7 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 				return ErrRepoNameReserved
 			}
 		}
-	} else if w.NameClaims != nil {
+	} else {
 		if w.AfterNameCheck != nil {
 			w.AfterNameCheck()
 		}

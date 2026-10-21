@@ -695,11 +695,16 @@ func validateStorageServiceWiring(service *controlplane.Service, chainClient *ch
 			service.Quotes == nil || service.TopUpQuotes == nil || service.BlockTime <= 0 {
 			return errors.New("storage wiring: configured chain is only partially wired")
 		}
+	} else if service.ChainExecutor != nil || service.Postage != nil || service.Funding != nil ||
+		service.Quotes != nil || service.TopUpQuotes != nil || service.BlockTime > 0 {
+		return errors.New("storage wiring: chain lifecycle dependencies have no configured chain")
 	}
 	if chunk != nil {
 		if chunk.repoIndex == nil || chunk.stamps == nil || service.RepoIndex != chunk.repoIndex || service.Stamps != chunk.stamps {
 			return errors.New("storage wiring: chunk backend is only partially wired")
 		}
+	} else if service.RepoIndex != nil || service.Stamps != nil {
+		return errors.New("storage wiring: chunk lifecycle dependencies have no configured backend")
 	}
 	return nil
 }

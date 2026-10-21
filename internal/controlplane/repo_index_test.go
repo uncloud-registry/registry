@@ -121,17 +121,68 @@ func (s *repoIndexFeedStore) failNextUpdate() {
 	s.mu.Unlock()
 }
 
+type testRepoNameClaims struct {
+	mu    sync.Mutex
+	claim *RepoNameClaim
+	next  int
+}
+
+func (s *testRepoNameClaims) AcquireRepoNameClaim(_ context.Context, registryID int64, name, kind string, ownerID int64, now time.Time, lease time.Duration) (RepoNameClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim != nil && s.claim.LeaseExpiresAt.After(now) {
+		return RepoNameClaim{}, ErrRepoNameClaimed
+	}
+	s.next++
+	claim := RepoNameClaim{
+		RegistryID: registryID, Name: name, OwnerKind: kind, OwnerID: ownerID,
+		Token: fmt.Sprintf("claim-%d", s.next), LeaseExpiresAt: now.Add(lease),
+	}
+	s.claim = &claim
+	return claim, nil
+}
+
+func (s *testRepoNameClaims) RenewRepoNameClaim(_ context.Context, claim RepoNameClaim, now time.Time, lease time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim == nil || s.claim.Token != claim.Token || !s.claim.LeaseExpiresAt.After(now) {
+		return ErrRepoNameClaimLost
+	}
+	s.claim.LeaseExpiresAt = now.Add(lease)
+	return nil
+}
+
+func (s *testRepoNameClaims) ValidateRepoNameClaim(_ context.Context, claim RepoNameClaim, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim == nil || s.claim.Token != claim.Token || !s.claim.LeaseExpiresAt.After(now) {
+		return ErrRepoNameClaimLost
+	}
+	return nil
+}
+
+func (s *testRepoNameClaims) ReleaseRepoNameClaim(_ context.Context, claim RepoNameClaim, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim == nil || s.claim.Token != claim.Token || !s.claim.LeaseExpiresAt.After(now) {
+		return ErrRepoNameClaimLost
+	}
+	s.claim = nil
+	return nil
+}
+
 func newRepoIndexWriter(t *testing.T, maxRepos int) (*RepoIndexWriter, *repoIndexObjectStore, *repoIndexFeedStore, Registry) {
 	t.Helper()
 	objs := &repoIndexObjectStore{refs: map[string][]byte{}}
 	feeds := &repoIndexFeedStore{MemoryRegistryFeedStore: &MemoryRegistryFeedStore{Feeds: map[string]string{}}}
 	w := &RepoIndexWriter{
-		Documents: objs,
-		Feeds:     feeds,
-		Resolve:   feeds,
-		Heads:     newMemRepoIndexHeads(),
-		MaxRepos:  maxRepos,
-		Now:       func() time.Time { return time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC) },
+		Documents:  objs,
+		Feeds:      feeds,
+		Resolve:    feeds,
+		Heads:      newMemRepoIndexHeads(),
+		NameClaims: &testRepoNameClaims{},
+		MaxRepos:   maxRepos,
+		Now:        func() time.Time { return time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC) },
 	}
 	reg := Registry{
 		ID:                  1,
@@ -193,6 +244,17 @@ func TestRepoIndexWriterFirstRepoCreatesIndex(t *testing.T) {
 	}
 	if objs.putCalls() != 1 || feeds.updateCalls() != 1 {
 		t.Fatalf("puts=%d updates=%d, want 1/1", objs.putCalls(), feeds.updateCalls())
+	}
+}
+
+func TestRepoIndexWriterRequiresDurableNameClaims(t *testing.T) {
+	w, objs, _, reg := newRepoIndexWriter(t, 0)
+	w.NameClaims = nil
+	if err := w.EnsureRepo(context.Background(), reg, "backend-api", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("EnsureRepo without durable name claims succeeded")
+	}
+	if objs.putCalls() != 0 {
+		t.Fatalf("document puts = %d, want zero", objs.putCalls())
 	}
 }
 

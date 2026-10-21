@@ -163,6 +163,29 @@ func (s *Store) ValidateRepoNameClaim(ctx context.Context, claim RepoNameClaim, 
 	return nil
 }
 
+// RenewRepoNameClaim extends a live claim only for its exact token. It lets a
+// slow external operation retain ownership without holding a database lock.
+func (s *Store) RenewRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time, lease time.Duration) error {
+	if s == nil || s.DB == nil || claim.RegistryID <= 0 || claim.Name == "" || claim.Token == "" ||
+		lease <= 0 || lease > maxRepoNameClaimLease {
+		return ErrRepoNameClaimLost
+	}
+	now = now.UTC()
+	res, err := s.DB.ExecContext(ctx, `update repo_name_claims
+		set lease_expires_at = ?, updated_at = ?
+		where registry_id = ? and name = ? and owner_kind = ? and owner_id = ? and owner_token = ?
+		  and lease_expires_at > ?`,
+		now.Add(lease).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), claim.RegistryID, claim.Name,
+		claim.OwnerKind, claim.OwnerID, claim.Token, now.Format(time.RFC3339Nano))
+	if err != nil {
+		return ErrStorageUnavailable
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrRepoNameClaimLost
+	}
+	return nil
+}
+
 // ReleaseRepoNameClaim deletes a claim only for the exact live owner. It is
 // safe to retry after a crash; a mismatched/stale owner is rejected.
 func (s *Store) ReleaseRepoNameClaim(ctx context.Context, claim RepoNameClaim, now time.Time) error {

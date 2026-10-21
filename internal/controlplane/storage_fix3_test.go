@@ -217,6 +217,9 @@ func TestRepoNameClaimIsSingleWinnerAndLeaseRecoverable(t *testing.T) {
 	}
 	wrong := stolen
 	wrong.Token = "00000000000000000000000000000000"
+	if err := h.store.RenewRepoNameClaim(ctx, wrong, now.Add(3*time.Second), time.Minute); !errors.Is(err, ErrRepoNameClaimLost) {
+		t.Fatalf("wrong-token renewal error = %v, want lost", err)
+	}
 	if err := h.store.CompleteRepoNameClaim(ctx, wrong, now.Add(3*time.Second)); !errors.Is(err, ErrRepoNameClaimLost) {
 		t.Fatalf("wrong-token completion error = %v, want lost", err)
 	}
@@ -226,7 +229,13 @@ func TestRepoNameClaimIsSingleWinnerAndLeaseRecoverable(t *testing.T) {
 	if err := h.store.ReleaseRepoNameClaim(ctx, wrong, now.Add(3*time.Second)); !errors.Is(err, ErrRepoNameClaimLost) {
 		t.Fatalf("wrong-owner release error = %v, want lost", err)
 	}
-	if err := h.store.CompleteRepoNameClaim(ctx, stolen, now.Add(3*time.Second)); err != nil {
+	if err := h.store.RenewRepoNameClaim(ctx, stolen, now.Add(3*time.Second), time.Minute); err != nil {
+		t.Fatalf("exact owner renewal: %v", err)
+	}
+	if _, err := h.store.AcquireRepoNameClaim(ctx, h.reg.ID, "claim-stale", RepoNameClaimKindCreate, 22, now.Add(62*time.Second), time.Minute); !errors.Is(err, ErrRepoNameClaimed) {
+		t.Fatalf("steal before renewed expiry error = %v, want claimed", err)
+	}
+	if err := h.store.CompleteRepoNameClaim(ctx, stolen, now.Add(4*time.Second)); err != nil {
 		t.Fatalf("exact owner completion: %v", err)
 	}
 }

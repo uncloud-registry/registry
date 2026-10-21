@@ -88,6 +88,7 @@ type Service struct {
 	StorageAfterRepoBatch           func() error
 	StorageAfterRepoIndex           func() error
 	StorageAfterRepoCompleted       func() error
+	StorageAfterRepoClaimRenew      func()
 
 	// topUpCalls coalesces concurrent identical in-flight top-up starts. The
 	// durable storage_topups/chain_operations rows remain the authority.
@@ -95,6 +96,9 @@ type Service struct {
 	// storageWriteMu serialises chain-writing storage operations so distinct
 	// top-ups/purchases can never join each other's executor step.
 	storageWriteMu sync.Mutex
+	// Test overrides for the durable repository-name claim heartbeat.
+	repoNameClaimLease         time.Duration
+	repoNameClaimRenewInterval time.Duration
 }
 
 // errInvalidCredentials is the single, public credential failure. It is

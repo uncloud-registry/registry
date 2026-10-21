@@ -344,6 +344,15 @@ func TestCreateDedicatedRepositoryPushWinsBoundaryNeverPurchases(t *testing.T) {
 	if doc.Repos["team-private"].Stamp != spec.RepoIndexStampManagement {
 		t.Fatalf("index stamp = %q, want management", doc.Repos["team-private"].Stamp)
 	}
+	fresh := fix1RepoService(svc, h)
+	if _, err := fresh.CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
+		Name: "team-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+	}); !errors.Is(err, ErrStorageConflict) {
+		t.Fatalf("retry after winning push error = %v, want conflict", err)
+	}
+	if h.txs.approveCalls != 0 || h.txs.createCalls != 0 || quotes.calls != 0 {
+		t.Fatalf("retry after winning push purchased: approve=%d create=%d quote=%d", h.txs.approveCalls, h.txs.createCalls, quotes.calls)
+	}
 }
 
 func TestCreateDedicatedRepositoryCreatorWinsBoundaryPublishesBoundBatch(t *testing.T) {
@@ -407,6 +416,31 @@ func TestCreateDedicatedRepositoryCreatorWinsBoundaryPublishesBoundBatch(t *test
 	})
 	if doc.Repos["team-private"].Stamp != hex.EncodeToString(dedicated[:]) {
 		t.Fatalf("index stamp = %q, want purchased batch", doc.Repos["team-private"].Stamp)
+	}
+}
+
+func TestCreateDedicatedRepositoryStaleIntentDoesNotPurchaseAfterPush(t *testing.T) {
+	svc, h, _, _, management, quotes := storageRepoHarness(t)
+	ctx := context.Background()
+	req := RepositoryCreateRequest{
+		Name: "stale-private", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+	}
+	if _, err := h.store.CreateOrResumeRepositoryCreate(ctx, RepositoryCreate{
+		RegistryID: h.reg.ID, Name: req.Name, Mode: req.Mode, Stage: repositoryCreateStageReserved,
+		SizeBytes: req.SizeBytes, DurationDays: req.DurationDays, Redundancy: req.Redundancy,
+	}, svc.storageNow()); err != nil {
+		t.Fatalf("seed stale intent: %v", err)
+	}
+	pushReg := h.reg
+	pushReg.DefaultStampBatchID = hex.EncodeToString(management[:])
+	if err := independentRepoIndexWriter(svc, h).EnsureRepo(ctx, pushReg, req.Name, spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("winning push: %v", err)
+	}
+	if _, err := fix1RepoService(svc, h).CreateRepository(ctx, h.reg.OwnerUserID, h.reg.ID, req); !errors.Is(err, ErrStorageConflict) {
+		t.Fatalf("retry stale intent error = %v, want conflict", err)
+	}
+	if h.txs.approveCalls != 0 || h.txs.createCalls != 0 || quotes.calls != 0 {
+		t.Fatalf("stale intent purchased after push: approve=%d create=%d quote=%d", h.txs.approveCalls, h.txs.createCalls, quotes.calls)
 	}
 }
 

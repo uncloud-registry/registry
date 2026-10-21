@@ -312,4 +312,10 @@ func TestValidateStorageServiceWiringRejectsPartialAssemblies(t *testing.T) {
 			}
 		})
 	}
+	if err := validateStorageServiceWiring(newSvc(), nil, chunk); err == nil {
+		t.Fatal("chain lifecycle dependencies without a chain assembly marker were accepted")
+	}
+	if err := validateStorageServiceWiring(newSvc(), client, nil); err == nil {
+		t.Fatal("chunk lifecycle dependencies without a chunk assembly marker were accepted")
+	}
 }

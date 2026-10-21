@@ -121,6 +121,49 @@ func (s *Service) storageNow() time.Time {
 	return time.Now().UTC()
 }
 
+func (s *Service) repoClaimLease() time.Duration {
+	if s != nil && s.repoNameClaimLease > 0 {
+		return s.repoNameClaimLease
+	}
+	return DefaultRepoNameClaimLease
+}
+
+func (s *Service) repoClaimRenewInterval() time.Duration {
+	if s != nil && s.repoNameClaimRenewInterval > 0 {
+		return s.repoNameClaimRenewInterval
+	}
+	return s.repoClaimLease() / 3
+}
+
+func (s *Service) maintainRepoNameClaim(ctx context.Context, claim RepoNameClaim) (context.Context, func() error) {
+	claimCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(s.repoClaimRenewInterval())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-claimCtx.Done():
+				done <- nil
+				return
+			case <-ticker.C:
+				if err := s.Store.RenewRepoNameClaim(claimCtx, claim, s.storageNow(), s.repoClaimLease()); err != nil {
+					cancel()
+					done <- err
+					return
+				}
+				if s.StorageAfterRepoClaimRenew != nil {
+					s.StorageAfterRepoClaimRenew()
+				}
+			}
+		}
+	}()
+	return claimCtx, func() error {
+		cancel()
+		return <-done
+	}
+}
+
 func (s *Service) stampExpiringThreshold() time.Duration {
 	if s != nil && s.StampExpiringThreshold > 0 {
 		return s.StampExpiringThreshold
@@ -851,9 +894,24 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 				return ErrStorageConflict
 			}
 			row = active
-			owned, cerr := s.Store.AcquireRepoNameClaim(ctx, registryID, req.Name, RepoNameClaimKindCreate, row.ID, now, DefaultRepoNameClaimLease)
+			if exists {
+				stampMatches := row.Mode == "management" && entry.Stamp == spec.RepoIndexStampManagement
+				if row.Mode == "dedicated" && row.BatchID != nil {
+					stampMatches = entry.Stamp == hex.EncodeToString(row.BatchID[:])
+				}
+				if !stampMatches {
+					if failErr := s.Store.FailRepositoryCreate(ctx, row.ID, true, s.storageNow()); failErr != nil {
+						return ErrStorageUnavailable
+					}
+					return ErrStorageConflict
+				}
+			}
+			owned, cerr := s.Store.AcquireRepoNameClaim(ctx, registryID, req.Name, RepoNameClaimKindCreate, row.ID, now, s.repoClaimLease())
 			if cerr != nil {
 				if errors.Is(cerr, ErrRepoNameClaimed) {
+					if failErr := s.Store.FailRepositoryCreate(ctx, row.ID, true, s.storageNow()); failErr != nil {
+						return ErrStorageUnavailable
+					}
 					return ErrStorageConflict
 				}
 				return ErrStorageUnavailable
@@ -913,10 +971,13 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 			return ErrStorageConflict
 		}
 		row = claimed
-		dur := DefaultRepoNameClaimLease
+		dur := s.repoClaimLease()
 		owned, cerr := s.Store.AcquireRepoNameClaim(ctx, registryID, req.Name, RepoNameClaimKindCreate, row.ID, now, dur)
 		if cerr != nil {
 			if errors.Is(cerr, ErrRepoNameClaimed) {
+				if failErr := s.Store.FailRepositoryCreate(ctx, row.ID, true, s.storageNow()); failErr != nil {
+					return ErrStorageUnavailable
+				}
 				return ErrStorageConflict
 			}
 			return ErrStorageUnavailable
@@ -940,11 +1001,16 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 	if resolvedOK {
 		return resolved, nil
 	}
+	workCtx, stopRenewal := s.maintainRepoNameClaim(ctx, claim)
 	var result Repository
 	if req.Mode == "management" {
-		result, err = s.publishManagementRepository(ctx, reg, req, row, claim)
+		result, err = s.publishManagementRepository(workCtx, reg, req, row, claim)
 	} else {
-		result, err = s.resumeDedicatedRepositoryCreate(ctx, reg, req, row, now, claim)
+		result, err = s.resumeDedicatedRepositoryCreate(workCtx, reg, req, row, now, claim)
+	}
+	renewErr := stopRenewal()
+	if renewErr != nil {
+		return Repository{}, ErrStorageUnavailable
 	}
 	if err != nil {
 		return Repository{}, err
