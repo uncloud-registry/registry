@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/uncloud-registry/registry/internal/auth"
+	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 	"github.com/uncloud-registry/registry/internal/spec"
+	"github.com/uncloud-registry/registry/internal/stamper"
 )
 
 type Service struct {
@@ -42,6 +45,38 @@ type Service struct {
 	// this task starts no worker and exposes no endpoint over it; lifecycle
 	// tasks invoke it explicitly. It is nil when no chain is configured.
 	ChainExecutor *ChainExecutor
+	// Postage is the read-only chain batch/economics source used by stamp
+	// inventory. It is nil when no chain is configured.
+	Postage chainpkg.PostageReader
+	// Stamps is the reservation-usage reader. It is the ONE stamper service for
+	// this database and is nil when no chunk backend is configured.
+	Stamps *stamper.Service
+	// Funding reads the owner's BZZ and native balances before a top-up.
+	Funding FundingReader
+	// Quotes prices registry/dedicated purchases and top-ups.
+	Quotes LifecycleQuoteSource
+	// TopUpQuotes prices approve+topUp gas and amounts. ChainQuoteSource
+	// implements it in production.
+	TopUpQuotes TopUpQuoteSource
+	// RepoIndex is the single-writer v1:repos index writer used by explicit
+	// repository creation.
+	RepoIndex *RepoIndexWriter
+	// BlockTime is the chain's expected block time for expiry estimates.
+	BlockTime time.Duration
+	// StampExpiringThreshold is how close to expiry a stamp becomes "expiring".
+	// Zero uses a 7-day default.
+	StampExpiringThreshold time.Duration
+	// StorageNow is a TEST-ONLY injectable clock for storage reads/writes.
+	StorageNow func() time.Time
+
+	// topUpCalls coalesces concurrent identical top-up starts. It is process
+	// local only; durable chain_operations remain the authority.
+	topUpCalls sync.Map
+	// repoCalls coalesces concurrent identical explicit repository creations.
+	repoCalls sync.Map
+	// storageWriteMu serialises chain-writing storage operations so distinct
+	// top-ups/purchases can never join each other's executor step.
+	storageWriteMu sync.Mutex
 }
 
 // errInvalidCredentials is the single, public credential failure. It is

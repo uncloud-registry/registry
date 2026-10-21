@@ -2,8 +2,12 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"time"
+
+	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 )
 
 // StampBatchState is the narrow, data-free local reservation view of one stamp
@@ -111,6 +115,159 @@ func (s *Store) ListStampBatchStates(ctx context.Context) ([]StampBatchState, er
 		return nil, stampBatchListError(ctx, err)
 	}
 	return out, nil
+}
+
+// RegistryStampBatch is one durable batch row owned by a registry. It carries
+// no chain balance or snapshot cursor: inventory code combines it with fresh
+// chain and stamper reads.
+type RegistryStampBatch struct {
+	ID          [32]byte
+	Depth       uint8
+	BucketDepth uint8
+	CreatedAt   time.Time
+	ExpiresAt   *time.Time
+}
+
+// ListRegistryStampBatches returns one registry's batch rows in ascending id
+// order. A stored id/depth that is not structurally valid fails the whole read
+// closed with a data-free class.
+func (s *Store) ListRegistryStampBatches(ctx context.Context, registryID int64) ([]RegistryStampBatch, error) {
+	if s == nil || s.DB == nil || registryID <= 0 {
+		return nil, errStampBatchList
+	}
+	rows, err := s.DB.QueryContext(ctx, `select batch_id, depth, bucket_depth, created_at, expires_at
+		from stamp_batches where registry_id = ? order by batch_id`, registryID)
+	if err != nil {
+		return nil, stampBatchListError(ctx, err)
+	}
+	defer rows.Close()
+	var out []RegistryStampBatch
+	for rows.Next() {
+		var raw []byte
+		var depth, bucket int
+		var createdText string
+		var expiresText any
+		if err := rows.Scan(&raw, &depth, &bucket, &createdText, &expiresText); err != nil {
+			return nil, stampBatchListError(ctx, err)
+		}
+		id, err := stampBatchID(raw)
+		if err != nil {
+			return nil, err
+		}
+		if depth < 17 || depth > 40 || bucket != 16 {
+			return nil, errStampBatchState
+		}
+		created, err := time.Parse(time.RFC3339, createdText)
+		if err != nil {
+			return nil, errStampBatchState
+		}
+		var expires *time.Time
+		if expiresText != nil {
+			text, ok := expiresText.(string)
+			if !ok {
+				return nil, errStampBatchState
+			}
+			parsed, err := time.Parse(time.RFC3339, text)
+			if err != nil {
+				return nil, errStampBatchState
+			}
+			expires = &parsed
+		}
+		out = append(out, RegistryStampBatch{
+			ID: id, Depth: uint8(depth), BucketDepth: uint8(bucket),
+			CreatedAt: created, ExpiresAt: expires,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, stampBatchListError(ctx, err)
+	}
+	return out, nil
+}
+
+// FindRegistryStampBatch reads one registry-owned batch. found is false when
+// the id is unknown or belongs to another registry; the two cases are
+// deliberately indistinguishable.
+func (s *Store) FindRegistryStampBatch(ctx context.Context, registryID int64, batchID [32]byte) (RegistryStampBatch, bool, error) {
+	if s == nil || s.DB == nil || registryID <= 0 {
+		return RegistryStampBatch{}, false, errStampBatchList
+	}
+	var raw []byte
+	var depth, bucket int
+	var createdText string
+	var expiresText any
+	err := s.DB.QueryRowContext(ctx, `select batch_id, depth, bucket_depth, created_at, expires_at
+		from stamp_batches where registry_id = ? and batch_id = ?`, registryID, batchID[:]).
+		Scan(&raw, &depth, &bucket, &createdText, &expiresText)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RegistryStampBatch{}, false, nil
+	}
+	if err != nil {
+		return RegistryStampBatch{}, false, stampBatchListError(ctx, err)
+	}
+	id, err := stampBatchID(raw)
+	if err != nil {
+		return RegistryStampBatch{}, false, err
+	}
+	if depth < 17 || depth > 40 || bucket != 16 {
+		return RegistryStampBatch{}, false, errStampBatchState
+	}
+	created, err := time.Parse(time.RFC3339, createdText)
+	if err != nil {
+		return RegistryStampBatch{}, false, errStampBatchState
+	}
+	var expires *time.Time
+	if expiresText != nil {
+		text, ok := expiresText.(string)
+		if !ok {
+			return RegistryStampBatch{}, false, errStampBatchState
+		}
+		parsed, err := time.Parse(time.RFC3339, text)
+		if err != nil {
+			return RegistryStampBatch{}, false, errStampBatchState
+		}
+		expires = &parsed
+	}
+	return RegistryStampBatch{ID: id, Depth: uint8(depth), BucketDepth: uint8(bucket), CreatedAt: created, ExpiresAt: expires}, true, nil
+}
+
+// ExtendStampBatchExpiry moves one registry-owned batch's stored expiry forward
+// to at least target. NULL -> value and value -> later are allowed; an existing
+// later expiry is preserved because the schema trigger only permits forward
+// movement. It returns ErrStorageNotFound when the batch is not this registry's.
+func (s *Store) ExtendStampBatchExpiry(ctx context.Context, registryID int64, batchID [32]byte, target time.Time) error {
+	if s == nil || s.DB == nil || registryID <= 0 || target.IsZero() {
+		return errStampBatchList
+	}
+	target = target.UTC()
+	result, err := s.DB.ExecContext(ctx, `update stamp_batches
+		set expires_at = case when expires_at is null or expires_at < ? then ? else expires_at end
+		where registry_id = ? and batch_id = ?`, target.Format(time.RFC3339), target.Format(time.RFC3339), registryID, batchID[:])
+	if err != nil {
+		return stampBatchListError(ctx, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return errStampBatchState
+	}
+	if n == 0 {
+		return ErrStorageNotFound
+	}
+	return nil
+}
+
+// InsertStampBatch records one confirmed chain batch for a registry. A replay of
+// the same id with identical shape is idempotent; any conflicting row is
+// refused. It is used by explicit repository creation, which buys a dedicated
+// batch outside the registry lifecycle.
+func (s *Store) InsertStampBatch(ctx context.Context, registryID int64, created *chainpkg.BatchCreated, now time.Time) error {
+	if s == nil || s.DB == nil || registryID <= 0 || created == nil ||
+		created.BatchID == ([32]byte{}) || created.Depth < 17 || created.Depth > 40 ||
+		created.BucketDepth != chainpkg.BucketDepth || !created.Immutable || now.IsZero() {
+		return errStampBatchState
+	}
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		return ensureStampBatchRow(ctx, c, registryID, created, now)
+	})
 }
 
 // stampBatchID validates that a stored batch id is exactly 32 bytes. It never

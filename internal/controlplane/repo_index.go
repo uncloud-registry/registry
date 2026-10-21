@@ -235,6 +235,57 @@ func (w *RepoIndexWriter) EnsureRepo(ctx context.Context, reg Registry, repo str
 	return nil
 }
 
+// HasRepo reports whether repo is already present in the registry's index. It
+// is read-only and performs the same head/stale/corruption checks as EnsureRepo,
+// so a caller can refuse to purchase a dedicated batch for an existing repo
+// before any chain write. It never creates or repairs an index.
+func (w *RepoIndexWriter) HasRepo(ctx context.Context, reg Registry, repo string) (bool, error) {
+	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil {
+		return false, dataFreeRepoIndex("has repo", errors.New("repo index writer is not configured"))
+	}
+	if !spec.IsValidRepoName(repo) {
+		return false, errors.New("repo index writer: invalid repository name")
+	}
+	if reg.Host == "" || len(spec.NormalizeOwner(reg.FeedOwnerAddress)) != 40 || !isHexString(spec.NormalizeOwner(reg.FeedOwnerAddress)) {
+		return false, errors.New("repo index writer: registry has no valid feed owner or host")
+	}
+	unlock := w.lock(reg.ID)
+	defer unlock()
+
+	indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
+	confirmed, intended, herr := w.Heads.RepoIndexHeads(ctx, reg.ID, indexFeed)
+	if herr != nil {
+		return false, dataFreeRepoIndex("read repo index heads", herr)
+	}
+	ref, err := w.Resolve.ResolveFeed(ctx, indexFeed)
+	known := func(r string) bool { return r != "" && (r == confirmed || r == intended) }
+	switch {
+	case errors.Is(err, resolve.ErrFeedNotFound) && confirmed != "":
+		return false, dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+	case errors.Is(err, resolve.ErrFeedNotFound) && intended != "":
+		ref = intended
+	case errors.Is(err, resolve.ErrFeedNotFound):
+		return false, nil
+	case err != nil:
+		return false, dataFreeRepoIndex("resolve repo index feed", err)
+	case !known(ref):
+		return false, dataFreeRepoIndex("verify repo index head", ErrRepoIndexStale)
+	}
+	data, gerr := w.Documents.Get(ctx, ref)
+	if gerr != nil {
+		return false, dataFreeRepoIndex("read repo index document", gerr)
+	}
+	doc, derr := spec.DecodeRepoIndexDocument(data)
+	if derr != nil {
+		return false, dataFreeRepoIndex("decode repo index document", derr)
+	}
+	if doc.Registry != reg.Host {
+		return false, dataFreeRepoIndex("verify repo index document", errors.New("repo index registry mismatch"))
+	}
+	_, ok := doc.Repos[repo]
+	return ok, nil
+}
+
 func (w *RepoIndexWriter) now() time.Time {
 	if w.Now == nil {
 		return time.Now()

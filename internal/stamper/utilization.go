@@ -122,12 +122,50 @@ func (s *Service) Usage(ctx context.Context, batchID [32]byte) (Usage, error) {
 	return u, nil
 }
 
+// RemainingBalance normalises a postage batch balance at a chain head:
+//
+//	normalisedBalance - (currentBlock-lastUpdatedBlock)*lastPrice
+//
+// The postage contract stores a balance normalised to lastUpdatedBlock; the
+// effective balance at currentBlock is what can still pay for future blocks. A
+// spend at or above the stored balance saturates at zero (an expired batch is a
+// normal chain outcome, never a negative balance). Nil, negative, zero-price,
+// or future/corrupt block inputs are ErrBadBatchInfo (never a panic). Inputs
+// are never mutated and the result is always a fresh value.
+func RemainingBalance(normalisedBalance, lastPrice *big.Int, currentBlock, lastUpdatedBlock uint64) (*big.Int, error) {
+	if normalisedBalance == nil || lastPrice == nil {
+		return nil, ErrBadBatchInfo
+	}
+	if normalisedBalance.Sign() < 0 || lastPrice.Sign() <= 0 {
+		return nil, ErrBadBatchInfo
+	}
+	if lastUpdatedBlock > currentBlock {
+		return nil, ErrBadBatchInfo
+	}
+	elapsed := new(big.Int).SetUint64(currentBlock - lastUpdatedBlock)
+	spend := new(big.Int).Mul(elapsed, lastPrice)
+	if spend.Cmp(normalisedBalance) >= 0 {
+		return new(big.Int), nil
+	}
+	return new(big.Int).Sub(new(big.Int).Set(normalisedBalance), spend), nil
+}
+
 // BatchInfo is the chain-derived economics of a batch needed to project when it
 // runs dry. The provider belongs to Phase 4; here it is only an interface.
 type BatchInfo struct {
+	// RemainingBalance is the effective remaining balance. When CurrentBlock and
+	// LastUpdatedBlock are set, TimeToExpiry normalises this raw contract value
+	// with RemainingBalance before projecting.
 	RemainingBalance *big.Int
 	PricePerBlock    *big.Int
 	BlockTime        time.Duration
+	// CurrentBlock / LastUpdatedBlock are optional chain head data. Both zero
+	// means the caller already supplied an effective RemainingBalance.
+	CurrentBlock     uint64
+	LastUpdatedBlock uint64
+	// Normalise requests normalisation when both block fields are meaningful;
+	// a batch last updated at block zero needs this explicit intent.
+	Normalise bool
 }
 
 // BatchInfoProvider reads a batch's current balance and price. Info errors are
@@ -171,11 +209,19 @@ func (s *Service) TimeToExpiry(ctx context.Context, batchID [32]byte, p BatchInf
 	if info.PricePerBlock.Sign() <= 0 || info.BlockTime <= 0 {
 		return 0, ErrBadBatchInfo
 	}
-	if info.RemainingBalance.Sign() <= 0 {
+	remaining := info.RemainingBalance
+	if info.Normalise {
+		var err error
+		remaining, err = RemainingBalance(info.RemainingBalance, info.PricePerBlock, info.CurrentBlock, info.LastUpdatedBlock)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if remaining.Sign() <= 0 {
 		return 0, nil
 	}
 
-	nanos := new(big.Int).Mul(info.RemainingBalance, big.NewInt(int64(info.BlockTime)))
+	nanos := new(big.Int).Mul(remaining, big.NewInt(int64(info.BlockTime)))
 	nanos.Quo(nanos, info.PricePerBlock)
 	// nanos is non-negative, so IsInt64 is exactly "fits in a time.Duration".
 	if !nanos.IsInt64() {
