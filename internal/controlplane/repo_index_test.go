@@ -826,6 +826,26 @@ func TestRepoIndexWriterVisibleIntentConfirmationRequiresDurableNameClaim(t *tes
 	}
 }
 
+func TestRepoIndexWriterExtendsVisibleIntentWithoutWedgingOnFailure(t *testing.T) {
+	t.Parallel()
+	w, objs, feeds, reg := newRepoIndexWriter(t, 0)
+	ctx := context.Background()
+	feeds.landButFailNext()
+	if err := w.EnsureRepo(ctx, reg, "a", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the injected lost outcome")
+	}
+	feeds.failNextUpdate()
+	if err := w.EnsureRepo(ctx, reg, "b", spec.RepoIndexStampManagement); err == nil {
+		t.Fatal("expected the definite extension failure")
+	}
+	if err := w.EnsureRepo(ctx, reg, "b", spec.RepoIndexStampManagement); err != nil {
+		t.Fatalf("retry after extension failure: %v", err)
+	}
+	if got := readRepoIndex(t, objs, feeds, reg); len(got.Repos) != 2 {
+		t.Fatalf("repos = %v, want a and b", got.Repos)
+	}
+}
+
 // A hidden head with an intent whose update NEVER landed must not wedge either.
 func TestRepoIndexWriterIntentNeverLandedThenAbsentProceeds(t *testing.T) {
 	t.Parallel()

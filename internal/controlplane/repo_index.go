@@ -256,7 +256,7 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 			}
 		}()
 	}
-	if repoExists {
+	if repair.ref != "" {
 		indexFeed := spec.RepoIndexFeedRef(reg.FeedOwnerAddress)
 		if repair.updateFeed {
 			if err := w.Feeds.UpdateRegistryFeed(ctx, reg, indexFeed, repair.ref, reg.DefaultStampBatchID, false); err != nil {
@@ -266,6 +266,8 @@ func (w *RepoIndexWriter) ensureRepoLocked(ctx context.Context, reg Registry, re
 		if err := w.Heads.ConfirmRepoIndexHead(ctx, reg.ID, indexFeed, repair.ref); err != nil {
 			return dataFreeRepoIndex("confirm repo index head", err)
 		}
+	}
+	if repoExists {
 		return nil
 	}
 
