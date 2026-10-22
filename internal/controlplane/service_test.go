@@ -500,13 +500,17 @@ func TestAnonymousPullNeverBroadensMemberPush(t *testing.T) {
 	if err := issue("bob@example.com", "password123", "repository:backend/api:pull"); err != nil {
 		t.Fatalf("expected pull-only member pull to be allowed on anonymous-pull registry: %v", err)
 	}
-	// Anonymous pull authorizes anonymous (non-member) pull.
-	if err := issue("carol@example.com", "password123", "repository:backend/api:pull"); err != nil {
-		t.Fatalf("expected anonymous non-member pull on anonymous-pull registry: %v", err)
+	// Authenticated non-members stay denied. Public pull is issued only through
+	// the unauthenticated path, with the exact anonymous subject.
+	if err := issue("carol@example.com", "password123", "repository:backend/api:pull"); err == nil {
+		t.Fatal("expected authenticated non-member pull to be denied on anonymous-pull registry")
+	}
+	if _, err := service.IssueAnonymousRegistryToken(context.Background(), host, "repository:backend/api:pull"); err != nil {
+		t.Fatalf("expected unauthenticated pull on anonymous-pull registry: %v", err)
 	}
 	// But never anonymous push, even on an anonymous-pull registry.
-	if err := issue("carol@example.com", "password123", "repository:backend/api:push"); err == nil {
-		t.Fatal("expected anonymous non-member push to be denied on anonymous-pull registry")
+	if _, err := service.IssueAnonymousRegistryToken(context.Background(), host, "repository:backend/api:push"); err == nil {
+		t.Fatal("expected anonymous push to be denied on anonymous-pull registry")
 	}
 
 	// The issued pull token for bob still verifies against the registry verifier

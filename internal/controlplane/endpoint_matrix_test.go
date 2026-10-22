@@ -50,7 +50,7 @@ func TestProductionServiceMethodMatrix(t *testing.T) {
 		{"maintainer", into{"maintainer@example.com", RoleMaintainer}, false, false, true, false, true, true},
 		{"writer", into{"writer@example.com", RoleWriter}, false, false, false, false, true, true},
 		{"reader", into{"reader@example.com", RoleReader}, false, false, false, false, true, false},
-		{"non-member", into{"stranger@example.com", ""}, false, false, false, false, true, false},
+		{"non-member", into{"stranger@example.com", ""}, false, false, false, false, false, false},
 	}
 
 	for _, tc := range cases {

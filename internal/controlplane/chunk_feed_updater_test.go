@@ -76,6 +76,51 @@ func (w *chunkFeedWorld) updater(chunks chunkstore.Store, reader *docstore.FeedR
 	}
 }
 
+type blockingPutStore struct {
+	inner   *chunkstore.Memory
+	mu      sync.Mutex
+	armed   bool
+	blocked bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingPutStore() *blockingPutStore {
+	return &blockingPutStore{
+		inner:   chunkstore.NewMemory(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (s *blockingPutStore) arm() {
+	s.mu.Lock()
+	s.armed = true
+	s.mu.Unlock()
+}
+
+func (s *blockingPutStore) Put(ctx context.Context, ch swarm.Chunk) error {
+	s.mu.Lock()
+	block := s.armed && !s.blocked
+	if block {
+		s.blocked = true
+		close(s.entered)
+	}
+	s.mu.Unlock()
+	if block {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.release:
+		}
+	}
+	return s.inner.Put(ctx, ch)
+}
+
+func (s *blockingPutStore) Get(ctx context.Context, a swarm.Address) (swarm.Chunk, error) {
+	return s.inner.Get(ctx, a)
+}
+
 // countingStore wraps a Memory and counts Gets and Puts.
 type countingStore struct {
 	inner *chunkstore.Memory
@@ -218,6 +263,119 @@ func TestChunkFeedUpdaterCreateThenUpdateThenReadBack(t *testing.T) {
 	}
 	if upd1.Index != 1 || upd1.Ref.String() != ref1 {
 		t.Fatalf("after update: index=%d ref=%s want 1/%s", upd1.Index, upd1.Ref, ref1)
+	}
+}
+
+func TestChunkFeedUpdaterLeaseReclaimPreservesPolicyMutationFence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	w := newChunkFeedWorld(t)
+	if _, err := w.store.CreateMembership(ctx, Membership{
+		RegistryID: w.registry.ID,
+		UserID:     w.registry.OwnerUserID,
+		Role:       RoleAdmin,
+	}); err != nil {
+		t.Fatalf("create owner membership: %v", err)
+	}
+	if err := w.store.MarkRegistryReady(ctx, w.registry.ID); err != nil {
+		t.Fatalf("mark registry ready: %v", err)
+	}
+	if err := w.store.EnqueueRegistryPolicyUpdate(ctx, w.registry.ID); err != nil {
+		t.Fatalf("enqueue policy update: %v", err)
+	}
+
+	chunks := newBlockingPutStore()
+	reader := &docstore.FeedReader{Store: chunks}
+	upd := w.updater(chunks, reader)
+	if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, randHexN(t, 32), w.batch, true); err != nil {
+		t.Fatalf("create feed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	jobsA, workerA, err := w.store.ClaimStalePublicationJobs(ctx, now, time.Second, 1)
+	if err != nil || len(jobsA) != 1 {
+		t.Fatalf("claim worker A: jobs=%d err=%v", len(jobsA), err)
+	}
+	if jobsA[0].Kind != PublicationKindAuth {
+		t.Fatalf("worker A claimed %q, want auth", jobsA[0].Kind)
+	}
+
+	refA := randHexN(t, 32)
+	if err := w.store.SetPublicationObjectRef(ctx, jobsA[0].ID, workerA, refA); err != nil {
+		t.Fatalf("worker A object ref: %v", err)
+	}
+	chunks.arm()
+	aFeedDone := make(chan error, 1)
+	allowASet := make(chan struct{})
+	aSetDone := make(chan error, 1)
+	go func() {
+		err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refA, w.batch, false)
+		aFeedDone <- err
+		<-allowASet
+		if err != nil {
+			aSetDone <- err
+			return
+		}
+		aSetDone <- w.store.SetPublicationFeedRef(ctx, jobsA[0].ID, workerA, refA)
+	}()
+
+	select {
+	case <-chunks.entered:
+	case <-ctx.Done():
+		t.Fatal("worker A did not enter the external feed write")
+	}
+
+	jobsB, workerB, err := w.store.ClaimStalePublicationJobs(ctx, now.Add(2*time.Second), time.Second, 1)
+	if err != nil || len(jobsB) != 1 || jobsB[0].ID != jobsA[0].ID {
+		t.Fatalf("reclaim worker B: jobs=%v err=%v", jobsB, err)
+	}
+
+	refB := refA
+	bDone := make(chan error, 1)
+	go func() {
+		if err := upd.UpdateRegistryFeed(ctx, w.registry, w.feed, refB, w.batch, false); err != nil {
+			bDone <- err
+			return
+		}
+		if err := w.store.SetPublicationFeedRef(ctx, jobsB[0].ID, workerB, refB); err != nil {
+			bDone <- err
+			return
+		}
+		bDone <- w.store.CompletePublicationJob(ctx, jobsB[0].ID, workerB, now.Add(3*time.Second))
+	}()
+
+	select {
+	case err := <-bDone:
+		t.Fatalf("reclaimed worker passed the in-flight production feed lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if _, err := w.store.UpdateRegistrySettingsAndEnqueuePolicy(ctx, w.registry.ID, true, w.batch); !errors.Is(err, errPolicyPublicationInFlight) {
+		t.Fatalf("mutation while reclaimed worker waits = %v, want errPolicyPublicationInFlight", err)
+	}
+
+	close(chunks.release)
+	if err := <-aFeedDone; err != nil {
+		t.Fatalf("worker A feed write: %v", err)
+	}
+	if err := <-bDone; err != nil {
+		t.Fatalf("worker B publish: %v", err)
+	}
+	close(allowASet)
+	if err := <-aSetDone; !errors.Is(err, errLostClaim) {
+		t.Fatalf("stale worker A settlement = %v, want errLostClaim", err)
+	}
+
+	latest, err := reader.LatestHex(ctx, w.owner, w.topic)
+	if err != nil {
+		t.Fatalf("read final feed: %v", err)
+	}
+	if latest.Index != 1 || latest.Ref.String() != refB {
+		t.Fatalf("final feed = index %d ref %s, want serialized ref %s at index 1", latest.Index, latest.Ref, refB)
+	}
+	if _, err := w.store.UpdateRegistrySettingsAndEnqueuePolicy(ctx, w.registry.ID, true, w.batch); err != nil {
+		t.Fatalf("mutation after reclaimed publication completes: %v", err)
 	}
 }
 

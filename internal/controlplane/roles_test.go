@@ -14,8 +14,8 @@ func TestCapabilitiesForRole(t *testing.T) {
 		want Capabilities
 		ok   bool
 	}{
-		{RoleAdmin, Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true}, true},
-		{RoleMaintainer, Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true}, true},
+		{RoleAdmin, Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true, CanTopUp: true, CanManageMembers: true}, true},
+		{RoleMaintainer, Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true}, true},
 		{RoleWriter, Capabilities{CanPull: true, CanPush: true}, true},
 		{RoleReader, Capabilities{CanPull: true}, true},
 		{"owner", Capabilities{}, false},
@@ -43,13 +43,13 @@ func TestCapabilitiesFrozenJSONContract(t *testing.T) {
 	t.Parallel()
 
 	raw, err := json.Marshal(Capabilities{
-		CanPull: true, CanPush: true, CanManageRepositories: true,
-		CanManageStorage: true, CanManageMembers: true, CanManageSettings: true,
+		CanPull: true, CanPush: true, CanCreateRepo: true,
+		CanTopUp: true, CanManageMembers: true,
 	})
 	if err != nil {
 		t.Fatalf("marshal capabilities: %v", err)
 	}
-	want := `{"canPull":true,"canPush":true,"canManageRepositories":true,"canManageStorage":true,"canManageMembers":true,"canManageSettings":true}`
+	want := `{"canPull":true,"canPush":true,"canCreateRepo":true,"canManageMembers":true,"canTopUp":true}`
 	if string(raw) != want {
 		t.Fatalf("capabilities JSON = %s, want %s", raw, want)
 	}
@@ -60,7 +60,7 @@ func TestCapabilitiesFrozenJSONContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal zero capabilities: %v", err)
 	}
-	wantZero := `{"canPull":false,"canPush":false,"canManageRepositories":false,"canManageStorage":false,"canManageMembers":false,"canManageSettings":false}`
+	wantZero := `{"canPull":false,"canPush":false,"canCreateRepo":false,"canManageMembers":false,"canTopUp":false}`
 	if string(zero) != wantZero {
 		t.Fatalf("zero capabilities JSON = %s, want %s", zero, wantZero)
 	}

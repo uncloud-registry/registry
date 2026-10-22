@@ -24,12 +24,11 @@ const (
 // always recomputed from it so the two can never drift. Its JSON shape is the
 // frozen-contract vocabulary, so it never renames or omits a field.
 type Capabilities struct {
-	CanPull               bool `json:"canPull"`
-	CanPush               bool `json:"canPush"`
-	CanManageRepositories bool `json:"canManageRepositories"`
-	CanManageStorage      bool `json:"canManageStorage"`
-	CanManageMembers      bool `json:"canManageMembers"`
-	CanManageSettings     bool `json:"canManageSettings"`
+	CanPull          bool `json:"canPull"`
+	CanPush          bool `json:"canPush"`
+	CanCreateRepo    bool `json:"canCreateRepo"`
+	CanManageMembers bool `json:"canManageMembers"`
+	CanTopUp         bool `json:"canTopUp"`
 }
 
 // Capability names one of the six registry capabilities. It exists so service
@@ -54,13 +53,13 @@ func (c Capabilities) Has(cap Capability) bool {
 	case CapPush:
 		return c.CanPush
 	case CapManageRepositories:
-		return c.CanManageRepositories
+		return c.CanCreateRepo
 	case CapManageStorage:
-		return c.CanManageStorage
+		return c.CanTopUp
 	case CapManageMembers:
 		return c.CanManageMembers
 	case CapManageSettings:
-		return c.CanManageSettings
+		return c.CanManageMembers
 	default:
 		return false
 	}
@@ -127,9 +126,9 @@ func policyActors(actors []memberActor, anonymousPull bool) (pull, push []string
 func CapabilitiesForRole(role string) (Capabilities, bool) {
 	switch role {
 	case RoleAdmin:
-		return Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true}, true
+		return Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true, CanManageMembers: true, CanTopUp: true}, true
 	case RoleMaintainer:
-		return Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true}, true
+		return Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true}, true
 	case RoleWriter:
 		return Capabilities{CanPull: true, CanPush: true}, true
 	case RoleReader:

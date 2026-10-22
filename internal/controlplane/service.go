@@ -700,19 +700,10 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 		if !errors.Is(err, sql.ErrNoRows) {
 			return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
 		}
-		// No membership: push is always forbidden and pull is allowed only when
-		// anonymous pull is enabled. The subject is STILL the authenticated
-		// user identity — an authenticated caller is never issued the
-		// anonymous actor; only the separate unauthenticated path may.
-		for _, a := range actions {
-			if a == auth.ActionPush {
-				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
-			}
-			if a == auth.ActionPull && !registry.AnonymousPull {
-				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
-			}
-		}
-		return s.classifiedIssue(host, ActorForUserID(user.ID), repository, actions)
+		// Authenticated issuance is membership-bound. Public pull remains
+		// available only through the separate unauthenticated token path, whose
+		// subject is the exact anonymous actor expected by the public policy.
+		return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
 	}
 
 	// Capabilities are the SOLE authorization source: the token subject is the

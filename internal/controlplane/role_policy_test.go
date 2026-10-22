@@ -260,8 +260,8 @@ func TestCapabilityMatrixAllRolesAndNonMember(t *testing.T) {
 	ctx := context.Background()
 
 	matrix := map[string]Capabilities{
-		RoleAdmin:      {CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true},
-		RoleMaintainer: {CanPull: true, CanPush: true, CanManageRepositories: true},
+		RoleAdmin:      {CanPull: true, CanPush: true, CanCreateRepo: true, CanManageMembers: true, CanTopUp: true},
+		RoleMaintainer: {CanPull: true, CanPush: true, CanCreateRepo: true},
 		RoleWriter:     {CanPull: true, CanPush: true},
 		RoleReader:     {CanPull: true},
 	}
@@ -411,32 +411,19 @@ func TestIssueRegistryTokenUsesUserSubject(t *testing.T) {
 	}
 }
 
-// TestAuthenticatedTokenSubjectIsAlwaysUser proves every authenticated token —
-// including an authenticated NON-member pulling a public registry — carries the
-// exact user:<id> subject, and that only the separate unauthenticated issuance
-// path produces the exact anonymous subject.
-func TestAuthenticatedTokenSubjectIsAlwaysUser(t *testing.T) {
+// TestAuthenticatedNonMemberUsesAnonymousPath proves authenticated non-members
+// are denied token issuance even on a public registry. Only the separate
+// unauthenticated path may produce the exact anonymous subject.
+func TestAuthenticatedNonMemberUsesAnonymousPath(t *testing.T) {
 	w := newRolePolicyWorld(t)
 	ctx := context.Background()
 
-	stranger := w.register(t, "stranger@example.com")
+	w.register(t, "stranger@example.com")
 	verifier := auth.NewRegistryTokenVerifier(staticTestKeySet(w.pubKeys), auth.RegistryIssuer, w.registry.Host)
 
-	// Authenticated non-member on a public registry: pull is granted, but the
-	// subject is the user identity, never anonymous.
-	token, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:pull", "stranger@example.com", "password123")
-	if err != nil {
-		t.Fatalf("authenticated non-member pull: %v", err)
+	if _, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:pull", "stranger@example.com", "password123"); err == nil {
+		t.Fatal("authenticated non-member pull must be denied; public access uses the anonymous path")
 	}
-	principal, err := verifier.Verify(token, w.registry.Host, "backend/api", auth.ActionPull)
-	if err != nil {
-		t.Fatalf("verify non-member pull token: %v", err)
-	}
-	if principal.Subject != ActorForUserID(stranger.ID) {
-		t.Fatalf("authenticated non-member subject = %q, want %q", principal.Subject, ActorForUserID(stranger.ID))
-	}
-
-	// Authenticated non-member push is always denied.
 	if _, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:push", "stranger@example.com", "password123"); err == nil {
 		t.Fatal("authenticated non-member push must be denied")
 	}
