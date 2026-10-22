@@ -746,6 +746,22 @@ func TestReadyRegistryWithoutBatchRejectsPolicyMutation(t *testing.T) {
 	if membership.Role != RoleWriter {
 		t.Fatalf("rejected batch-less mutation changed role to %q", membership.Role)
 	}
+	if _, err := w.store.DB.ExecContext(ctx, `update registries set policy_pending = 1 where id = ?`, w.registry.ID); err != nil {
+		t.Fatalf("craft pending batch-less registry: %v", err)
+	}
+	verified, err := w.store.RegistryPolicyJobsVerified(ctx, w.registry.ID)
+	if err != nil {
+		t.Fatalf("verify batch-less policy jobs: %v", err)
+	}
+	if verified {
+		t.Fatal("batch-less registry must never verify auth-only policy work")
+	}
+	if err := w.store.ClearRegistryPolicyPending(ctx, w.registry.ID); err != nil {
+		t.Fatalf("attempt batch-less pending clear: %v", err)
+	}
+	if !w.reloadRegistry(t).PolicyPending {
+		t.Fatal("batch-less registry must retain policy_pending")
+	}
 }
 
 // TestReadyPolicyUpdateRetriesBeyondMaxAttempts proves a READY registry's policy

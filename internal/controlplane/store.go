@@ -33,7 +33,7 @@ type Store struct {
 	//
 	// HONEST LIMIT: about a dozen direct s.DB.ExecContext / s.DB.BeginTx writes
 	// in the control plane bypass withWriteTx and therefore the gate: the
-	// single-statement inserts CreateUser, CreateMembership, and CreateInvite;
+	// single-statement inserts CreateUser and CreateInvite;
 	// the feed-signer store updaters ExtendFeedSignerLease,
 	// ReleaseFeedSignerOperation, and AbandonFeedSignerOperationForRetry;
 	// updateProvisioningState (MarkRegistryReady / MarkRegistryFailed) in the
@@ -752,29 +752,6 @@ func (s *Store) CreateRegistry(ctx context.Context, registry Registry, keyCipher
 	return registry, nil
 }
 
-func (s *Store) CreateMembership(ctx context.Context, membership Membership) (Membership, error) {
-	// The canonical role is authoritative; legacy role aliases ("owner",
-	// "member", ...) are projected onto it and the legacy flags are normalized
-	// to the exact projection so the schema's role/flag agreement holds.
-	role, canPull, canPush, ok := canonicalRoleForWrite(membership.Role, membership.CanPull, membership.CanPush)
-	if !ok {
-		return Membership{}, fmt.Errorf("create membership: membership must grant pull or push access")
-	}
-	now := time.Now().UTC()
-	result, err := s.DB.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?, ?, ?, ?, ?, ?)`,
-		membership.RegistryID, membership.UserID, role, boolToInt(canPull), boolToInt(canPush), now.Format(time.RFC3339))
-	if err != nil {
-		return Membership{}, err
-	}
-	id, _ := result.LastInsertId()
-	membership.ID = id
-	membership.Role = role
-	membership.CanPull = canPull
-	membership.CanPush = canPush
-	membership.CreatedAt = now
-	return membership, nil
-}
-
 func (s *Store) ListRegistriesForUser(ctx context.Context, userID int64) ([]Registry, error) {
 	// Explicit per-column prefix: the JOIN makes bare column names ambiguous
 	// (both tables carry created_at), so registryColumns is not reused here.
@@ -1441,26 +1418,17 @@ func (s *Store) UpdateMembershipPermissionsAndEnqueuePolicy(ctx context.Context,
 	})
 }
 
-// RegistryPolicyJobsVerified reports whether every REQUIRED canonical policy
-// job for a registry is in the verified succeeded state. The auth job is always
-// required; the stamp job is required only when the registry has a management
-// batch. An extra stamp row on a batch-less registry never counts.
+// RegistryPolicyJobsVerified reports whether both canonical policy jobs are in
+// the verified succeeded state. A batch-less registry always fails closed.
 func (s *Store) RegistryPolicyJobsVerified(ctx context.Context, registryID int64) (bool, error) {
 	var batch string
 	if err := s.DB.QueryRowContext(ctx, `select default_stamp_batch_id from registries where id = ?`, registryID).Scan(&batch); err != nil {
 		return false, err
 	}
-	var total, succeeded int
 	if batch == "" {
-		if err := s.DB.QueryRowContext(ctx, `select count(*),
-				coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
-			from registry_publication_jobs
-			where registry_id = ? and kind = ?`,
-			registryID, PublicationKindAuth).Scan(&total, &succeeded); err != nil {
-			return false, err
-		}
-		return total == 1 && succeeded == 1, nil
+		return false, nil
 	}
+	var total, succeeded int
 	if err := s.DB.QueryRowContext(ctx, `select count(*),
 			coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
 		from registry_publication_jobs
@@ -1471,27 +1439,16 @@ func (s *Store) RegistryPolicyJobsVerified(ctx context.Context, registryID int64
 	return total == 2 && succeeded == 2, nil
 }
 
-// ClearRegistryPolicyPending clears policy_pending only when every REQUIRED
-// policy job is verified succeeded, so the flag can never clear early. The
-// required set is auth plus stamp-iff-a-management-batch, evaluated atomically
-// against the registry's own current batch inside the UPDATE.
+// ClearRegistryPolicyPending clears policy_pending only when a non-empty
+// management batch and exactly two verified canonical policy jobs exist.
 func (s *Store) ClearRegistryPolicyPending(ctx context.Context, registryID int64) error {
 	_, err := s.DB.ExecContext(ctx, `update registries set policy_pending = 0
-		where id = ? and policy_pending = 1 and (
-			(default_stamp_batch_id = ''
-				and (select count(*) from registry_publication_jobs
-					where registry_id = registries.id and kind = ? and state = 'succeeded') = 1
-				and (select count(*) from registry_publication_jobs
-					where registry_id = registries.id and kind in (?, ?)) = 1)
-			or
-			(default_stamp_batch_id <> ''
-				and (select count(*) from registry_publication_jobs
-					where registry_id = registries.id and kind in (?, ?) and state = 'succeeded') = 2
-				and (select count(*) from registry_publication_jobs
-					where registry_id = registries.id and kind in (?, ?)) = 2)
-		)`, registryID,
-		PublicationKindAuth, PublicationKindAuth, PublicationKindStamp,
-		PublicationKindAuth, PublicationKindStamp, PublicationKindAuth, PublicationKindStamp)
+		where id = ? and policy_pending = 1 and default_stamp_batch_id <> ''
+			and (select count(*) from registry_publication_jobs
+				where registry_id = registries.id and kind in (?, ?) and state = 'succeeded') = 2
+			and (select count(*) from registry_publication_jobs
+				where registry_id = registries.id and kind in (?, ?)) = 2`,
+		registryID, PublicationKindAuth, PublicationKindStamp, PublicationKindAuth, PublicationKindStamp)
 	return err
 }
 

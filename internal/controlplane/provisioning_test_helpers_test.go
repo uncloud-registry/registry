@@ -2,7 +2,9 @@ package controlplane
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 )
 
 // newMemPublisher returns a Publisher fully backed by in-memory stores (an
@@ -15,6 +17,27 @@ func newMemPublisher() *Publisher {
 	up := &memoryUploader{refs: map[string][]byte{}}
 	fs := &MemoryRegistryFeedStore{Feeds: map[string]string{}}
 	return &Publisher{Documents: up, Feeds: fs, FeedsReader: fs}
+}
+
+// CreateMembership is a test-only direct fixture insert. Production membership
+// changes must use transactional Store methods that enqueue both policy jobs.
+func (s *Store) CreateMembership(ctx context.Context, membership Membership) (Membership, error) {
+	role, canPull, canPush, ok := canonicalRoleForWrite(membership.Role, membership.CanPull, membership.CanPush)
+	if !ok {
+		return Membership{}, fmt.Errorf("create membership: membership must grant pull or push access")
+	}
+	now := time.Now().UTC()
+	result, err := s.DB.ExecContext(ctx, `insert into registry_memberships (registry_id, user_id, role, can_pull, can_push, created_at) values (?, ?, ?, ?, ?, ?)`,
+		membership.RegistryID, membership.UserID, role, boolToInt(canPull), boolToInt(canPush), now.Format(time.RFC3339))
+	if err != nil {
+		return Membership{}, err
+	}
+	membership.ID, _ = result.LastInsertId()
+	membership.Role = role
+	membership.CanPull = canPull
+	membership.CanPush = canPush
+	membership.CreatedAt = now
+	return membership, nil
 }
 
 // createReadyTestRegistry preserves the old synchronous fixture while making
