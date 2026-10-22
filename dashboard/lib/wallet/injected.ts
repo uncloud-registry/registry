@@ -323,7 +323,7 @@ function parseChainId(value: unknown): bigint {
   throw new WalletUsageError();
 }
 
-function normalizeAddress(value: string): string {
+export function normalizeAddress(value: string): string {
   if (typeof value !== "string") throw new WalletUsageError();
   try {
     return getAddress(value);
@@ -340,7 +340,8 @@ function normalizeAmount(value: bigint): bigint {
 }
 
 function toReceipt(hash: string, raw: unknown): TxReceipt | null {
-  if (raw === null || raw === undefined) return null;
+  if (raw === null) return null;
+  if (raw === undefined) throw new WalletError("failed", true);
   if (typeof raw !== "object") throw new WalletError("failed", true);
   const record = raw as { status?: unknown; blockNumber?: unknown; error?: unknown };
   if ("error" in record) {

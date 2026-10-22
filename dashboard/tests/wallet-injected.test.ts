@@ -410,6 +410,21 @@ describe("injected wallet provider", () => {
     expect(receiptCalls).toHaveLength(2);
   });
 
+  it("rejects undefined instead of polling it as a pending receipt", async () => {
+    const ethereum = new FakeEip1193();
+    ethereum.receiptSequence = [undefined, { status: "0x1", blockNumber: "0x10" }];
+    const wallet = createInjectedWalletProvider(detail("wallet-a", ethereum), {
+      receiptPollIntervalMs: 0,
+    });
+
+    const handle = await wallet.sendNative(RECIPIENT, 1n);
+    await expect(handle.wait()).rejects.toMatchObject({ category: "failed" });
+    const receiptCalls = ethereum.calls.filter(
+      (call) => call.method === "eth_getTransactionReceipt",
+    );
+    expect(receiptCalls).toHaveLength(1);
+  });
+
   it("accepts only valid success and revert receipt status encodings", async () => {
     for (const [status, expected] of [
       ["0x1", "success"],

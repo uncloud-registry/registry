@@ -104,9 +104,12 @@ export function createWalletStore() {
     }
 
     function bindChange(activeGeneration: number) {
+      let eventGeneration = activeGeneration;
       return (state: WalletState): void => {
-        if (activeGeneration !== generation) return;
+        if (eventGeneration !== generation) return;
         if (state.address === null) {
+          generation += 1;
+          eventGeneration = generation;
           paused = true;
           cancelQueued();
           set({ status: "disconnected", address: null, chainId: null, sending: false });

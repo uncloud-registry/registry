@@ -98,14 +98,19 @@ describe("FakeWalletProvider", () => {
   });
 
   it("validates state changes and construction inputs", () => {
+    const validChecksum = "0x5A384227B65FA093DEC03Ec34e111Db80A040615";
+    const badChecksum = "0x52908400098527886E0F7030069857D2E4169Ee7";
     expect(() => new FakeWalletProvider({ chainId: 0n })).toThrow(WalletUsageError);
     expect(() => new FakeWalletProvider({ address: "not-an-address" })).toThrow(
       WalletUsageError,
     );
+    expect(() => new FakeWalletProvider({ address: badChecksum })).toThrow(WalletUsageError);
+    expect(() => new FakeWalletProvider({ address: validChecksum })).not.toThrow();
 
     const wallet = new FakeWalletProvider({ address: ADDRESS, chainId: 1n });
     expect(() => wallet.setChainId(0n)).toThrow(WalletUsageError);
     expect(() => wallet.setAccount("not-an-address")).toThrow(WalletUsageError);
+    expect(() => wallet.setAccount(badChecksum)).toThrow(WalletUsageError);
   });
 
   it("fails a queued send at receipt time", async () => {

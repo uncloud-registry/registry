@@ -12,12 +12,15 @@ const RECIPIENT = "0x4444444444444444444444444444444444444444";
 function deferred<T>(): {
   readonly promise: Promise<T>;
   readonly resolve: (value: T) => void;
+  readonly reject: (reason: unknown) => void;
 } {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 async function flush(): Promise<void> {
@@ -496,6 +499,26 @@ describe("wallet store", () => {
 
     gate.resolve();
     await expect(inFlight).resolves.toMatchObject({ receipt: { status: "success" } });
+  });
+
+  it("ignores an in-flight failure after the provider disconnects", async () => {
+    const store = createWalletStore();
+    const wallet = fakeWallet();
+    await store.getState().connect(wallet);
+    const gate = deferred<void>();
+    wallet.holdNextSend(gate.promise);
+
+    const inFlight = store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n });
+    await flush();
+    wallet.disconnect();
+    gate.reject(new Error("stale provider failure"));
+
+    await expect(inFlight).rejects.toMatchObject({ category: "failed" });
+    expect(store.getState()).toMatchObject({
+      status: "disconnected",
+      error: "none",
+      sending: false,
+    });
   });
 
   it("allows sends again after the provider reconnects", async () => {

@@ -1,13 +1,12 @@
 import { WalletError, WalletUsageError } from "./types";
 import type { TxHandle, TxReceipt, WalletProvider, WalletState } from "./types";
+import { normalizeAddress } from "./injected";
 
-const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const UINT256_MAX = (1n << 256n) - 1n;
 
 function assertAddress(value: unknown): asserts value is string {
-  if (typeof value !== "string" || !ADDRESS_PATTERN.test(value)) {
-    throw new WalletUsageError();
-  }
+  if (typeof value !== "string") throw new WalletUsageError();
+  normalizeAddress(value);
 }
 
 function assertAmount(value: unknown): asserts value is bigint {
