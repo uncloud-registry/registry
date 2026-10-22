@@ -421,6 +421,9 @@ func TestAuthenticatedNonMemberUsesAnonymousPath(t *testing.T) {
 	w.register(t, "stranger@example.com")
 	verifier := auth.NewRegistryTokenVerifier(staticTestKeySet(w.pubKeys), auth.RegistryIssuer, w.registry.Host)
 
+	if _, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "", "stranger@example.com", "password123"); err == nil {
+		t.Fatal("scope-less authenticated non-member login must be denied")
+	}
 	if _, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:pull", "stranger@example.com", "password123"); err == nil {
 		t.Fatal("authenticated non-member pull must be denied; public access uses the anonymous path")
 	}
@@ -692,46 +695,32 @@ func TestSettingsMutationAndPolicyEnqueueAreOneTransaction(t *testing.T) {
 	}
 }
 
-// TestSettingsEmptyBatchStillEnqueuesAuthPolicy proves an empty resulting batch
-// does not silently leave the auth-policy change unpublished: the auth job is
-// still enqueued and policy_pending is set, the (now meaningless) stamp job is
-// removed, and the update lands and clears pending through the outbox.
-func TestSettingsEmptyBatchStillEnqueuesAuthPolicy(t *testing.T) {
+// TestSettingsEmptyBatchRejected proves a ready registry cannot erase its
+// management batch without a verifiable stamp-policy revocation. The settings
+// and both previously verified publication rows remain unchanged.
+func TestSettingsEmptyBatchRejected(t *testing.T) {
 	w := newRolePolicyWorld(t)
 	ctx := context.Background()
+	before := w.reloadRegistry(t)
 
-	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, true, ""); err != nil {
-		t.Fatalf("settings change to empty batch: %v", err)
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, !before.AnonymousPull, ""); !errors.Is(err, errDefaultStampBatchRequired) {
+		t.Fatalf("empty-batch service settings change = %v, want errDefaultStampBatchRequired", err)
 	}
-	if !w.reloadRegistry(t).PolicyPending {
-		t.Fatal("empty-batch settings change must set policy_pending")
+	if _, err := w.store.UpdateRegistrySettingsAndEnqueuePolicy(ctx, w.registry.ID, !before.AnonymousPull, ""); !errors.Is(err, errDefaultStampBatchRequired) {
+		t.Fatalf("empty-batch store settings change = %v, want errDefaultStampBatchRequired", err)
+	}
+	after := w.reloadRegistry(t)
+	if after.AnonymousPull != before.AnonymousPull || after.DefaultStampBatchID != before.DefaultStampBatchID || after.PolicyPending != before.PolicyPending {
+		t.Fatalf("rejected settings changed registry: before=%+v after=%+v", before, after)
 	}
 	for _, kind := range []string{PublicationKindAuth, PublicationKindStamp} {
 		var state string
-		var n int
-		if err := w.store.DB.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, kind).Scan(&n); err != nil {
-			t.Fatalf("count %s jobs: %v", kind, err)
-		}
-		if kind == PublicationKindStamp {
-			if n != 0 {
-				t.Fatalf("empty batch must remove the stamp job, found %d", n)
-			}
-			continue
-		}
-		if n != 1 {
-			t.Fatalf("auth job must still be enqueued, got %d", n)
-		}
 		if err := w.store.DB.QueryRowContext(ctx, `select state from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, kind).Scan(&state); err != nil {
 			t.Fatalf("read %s job: %v", kind, err)
 		}
-		if state != PublicationStatePending {
-			t.Fatalf("auth job state = %q, want pending", state)
+		if state != PublicationStateSucceeded {
+			t.Fatalf("%s job state = %q, want unchanged succeeded", kind, state)
 		}
-	}
-
-	w.reconcile(t)
-	if w.reloadRegistry(t).PolicyPending {
-		t.Fatal("policy_pending must clear once the required auth job is verified")
 	}
 }
 

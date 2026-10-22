@@ -99,9 +99,10 @@ func TestUpdateRegistrySettingsRefusesUnownedBatch(t *testing.T) {
 	}
 }
 
-// TestUpdateRegistrySettingsEmptyBatchSkipsHook proves an empty batch id never
-// consults the hook (nothing to validate).
-func TestUpdateRegistrySettingsEmptyBatchSkipsHook(t *testing.T) {
+// TestUpdateRegistrySettingsEmptyBatchRejected proves settings cannot erase the
+// management batch without a verifiable stamp-policy revocation. Validation
+// happens before the ownership hook or any store mutation.
+func TestUpdateRegistrySettingsEmptyBatchRejected(t *testing.T) {
 	w := newStampWorld(t)
 	seedOwnerMembership(t, w)
 	ctx := context.Background()
@@ -109,8 +110,8 @@ func TestUpdateRegistrySettingsEmptyBatchSkipsHook(t *testing.T) {
 		t.Fatal("the hook must not be called for an empty batch id")
 		return nil
 	}
-	if _, err := w.service.UpdateRegistrySettings(ctx, w.registry.OwnerUserID, w.registry.ID, true, ""); err != nil {
-		t.Fatalf("empty batch with a hook configured must succeed: %v", err)
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.registry.OwnerUserID, w.registry.ID, true, ""); !errors.Is(err, errDefaultStampBatchRequired) {
+		t.Fatalf("empty batch = %v, want errDefaultStampBatchRequired", err)
 	}
 }
 

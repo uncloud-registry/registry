@@ -327,6 +327,9 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 	if _, err := s.requireCapability(ctx, userID, registryID, CapManageSettings); err != nil {
 		return RegistryDashboard{}, err
 	}
+	if defaultStampBatchID == "" {
+		return RegistryDashboard{}, errDefaultStampBatchRequired
+	}
 	// A postage batch may only be set by the registry that owns it. The check
 	// runs BEFORE the store write so a foreign or unknown batch can never be
 	// persisted. The error is data-free.
@@ -679,6 +682,17 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 		return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
 	}
 
+	membership, err := s.Store.FindMembership(ctx, registry.ID, user.ID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
+		}
+		// Authenticated issuance, including scope-less Docker login, is
+		// membership-bound. Public pull remains available only through the
+		// separate unauthenticated token path.
+		return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
+	}
+
 	// A scope-less request is the Docker CLI's `docker login` credential
 	// check: credentials and registry are already verified above, so answer
 	// with a token that grants no repository access.
@@ -693,17 +707,6 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 	repository, actions, err := auth.ParseDockerScope(scope)
 	if err != nil {
 		return "", &classifiedFailure{cause: causeInvalidScope, class: tokenClassMalformed}
-	}
-
-	membership, err := s.Store.FindMembership(ctx, registry.ID, user.ID)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
-		}
-		// Authenticated issuance is membership-bound. Public pull remains
-		// available only through the separate unauthenticated token path, whose
-		// subject is the exact anonymous actor expected by the public policy.
-		return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
 	}
 
 	// Capabilities are the SOLE authorization source: the token subject is the

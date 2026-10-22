@@ -20,7 +20,10 @@ import (
 // never sets it, so with a nil gate behaviour is unchanged.
 var writeGateTestOverride sync.Locker
 
-var errPolicyPublicationInFlight = errors.New("controlplane: policy publication in flight")
+var (
+	errPolicyPublicationInFlight = errors.New("controlplane: policy publication in flight")
+	errDefaultStampBatchRequired = errors.New("controlplane: default stamp batch is required")
+)
 
 type Store struct {
 	DB *sql.DB
@@ -854,6 +857,9 @@ func (s *Store) FindRegistryByHost(ctx context.Context, host string) (Registry, 
 // share one transaction, a crash or enqueue failure can never commit a settings
 // change with no outstanding policy work.
 func (s *Store) UpdateRegistrySettingsAndEnqueuePolicy(ctx context.Context, registryID int64, anonymousPull bool, defaultStampBatchID string) (Registry, error) {
+	if defaultStampBatchID == "" {
+		return Registry{}, errDefaultStampBatchRequired
+	}
 	now := s.nowUTC()
 	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `update registries set anonymous_pull = ?, default_stamp_batch_id = ? where id = ? and provisioning_state = 'ready'`,
@@ -1259,11 +1265,10 @@ func listMembershipSubjectsTx(ctx context.Context, q execQuerier, registryID int
 // point: the previous verified refs are cleared and the latest canonical
 // payload is staged for the outbox. Nothing is published here.
 //
-// The AUTH job is always required. The STAMP job is required only when the
-// registry has a management batch: an empty resulting batch has no stamp policy
-// to publish (the document schema requires a non-empty batchID), so any stale
-// stamp row is removed and the auth update still lands. policy_pending is set
-// so the outbox publishes and clears it once every REQUIRED job is verified.
+// AUTH is always required. STAMP is required whenever the registry has a
+// management batch. Legacy ready fixtures with no batch and no prior stamp row
+// may still publish auth-only updates; an empty batch with an existing stamp row
+// is rejected because deleting that row would leave old external authority live.
 func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registryID int64, now time.Time) error {
 	var reg Registry
 	if err := scanRegistryRow(c.QueryRowContext(ctx, `select `+registryColumns+` from registries where id = ?`, registryID), &reg); err != nil {
@@ -1307,10 +1312,12 @@ func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registry
 			payload []byte
 		}{PublicationKindStamp, stampPayload})
 	} else {
-		// No management batch: there is no stamp policy to publish, so a stale
-		// stamp row must not linger and block or falsely satisfy verification.
-		if _, err := c.ExecContext(ctx, `delete from registry_publication_jobs where registry_id = ? and kind = ?`, registryID, PublicationKindStamp); err != nil {
+		var stampRows int
+		if err := c.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and kind = ?`, registryID, PublicationKindStamp).Scan(&stampRows); err != nil {
 			return err
+		}
+		if stampRows != 0 {
+			return errDefaultStampBatchRequired
 		}
 	}
 	nowNanos := timeToNanos(now.UTC())
