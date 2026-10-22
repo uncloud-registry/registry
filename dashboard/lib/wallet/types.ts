@@ -146,7 +146,7 @@ export function toWalletError(error: unknown): WalletError {
   if (numeric !== null) {
     switch (numeric) {
       case 4001:
-        return new WalletError("rejected", false);
+        return new WalletError("rejected", true);
       case 4900:
       case 4901:
         return new WalletError("unavailable", true);
@@ -163,7 +163,7 @@ export function toWalletError(error: unknown): WalletError {
   const code = stringProviderCode(error);
   switch (code) {
     case "ACTION_REJECTED":
-      return new WalletError("rejected", false);
+      return new WalletError("rejected", true);
     case "INSUFFICIENT_FUNDS":
       return new WalletError("insufficient-funds", true);
     case "UNSUPPORTED_OPERATION":

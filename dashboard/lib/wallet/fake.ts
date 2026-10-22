@@ -1,5 +1,24 @@
-import { WalletError } from "./types";
+import { WalletError, WalletUsageError } from "./types";
 import type { TxHandle, TxReceipt, WalletProvider, WalletState } from "./types";
+
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+const UINT256_MAX = (1n << 256n) - 1n;
+
+function assertAddress(value: unknown): asserts value is string {
+  if (typeof value !== "string" || !ADDRESS_PATTERN.test(value)) {
+    throw new WalletUsageError();
+  }
+}
+
+function assertAmount(value: unknown): asserts value is bigint {
+  if (typeof value !== "bigint" || value < 0n || value > UINT256_MAX) {
+    throw new WalletUsageError();
+  }
+}
+
+function assertChainId(value: unknown): asserts value is bigint {
+  if (typeof value !== "bigint" || value <= 0n) throw new WalletUsageError();
+}
 
 export type FakeSendBehavior = "approve" | "reject" | "fail" | "revert";
 
@@ -43,10 +62,14 @@ export class FakeWalletProvider implements WalletProvider {
   private peakActiveSends = 0;
 
   constructor(options: FakeWalletProviderOptions = {}) {
+    const chainId = options.chainId ?? 1n;
+    assertChainId(chainId);
+    const address = options.address === undefined ? null : options.address;
+    if (address !== null) assertAddress(address);
     this.id = options.id ?? "fake-wallet";
     this.name = options.name ?? "Fake Wallet";
-    this.addressValue = options.address === undefined ? null : options.address;
-    this.chainIdValue = options.chainId ?? 1n;
+    this.addressValue = address;
+    this.chainIdValue = chainId;
     this.confirmations = options.confirmations ?? 1;
   }
 
@@ -72,6 +95,7 @@ export class FakeWalletProvider implements WalletProvider {
   }
 
   async switchChain(chainId: bigint): Promise<void> {
+    assertChainId(chainId);
     if (this.nextSwitchError !== null) {
       const error = this.nextSwitchError;
       this.nextSwitchError = null;
@@ -82,10 +106,15 @@ export class FakeWalletProvider implements WalletProvider {
   }
 
   async sendToken(token: string, to: string, amount: bigint): Promise<TxHandle> {
+    assertAddress(token);
+    assertAddress(to);
+    assertAmount(amount);
     return this.send("token", token, to, amount);
   }
 
   async sendNative(to: string, amount: bigint): Promise<TxHandle> {
+    assertAddress(to);
+    assertAmount(amount);
     return this.send("native", undefined, to, amount);
   }
 
@@ -109,11 +138,13 @@ export class FakeWalletProvider implements WalletProvider {
   }
 
   setAccount(address: string | null): void {
+    if (address !== null) assertAddress(address);
     this.addressValue = address;
     this.notify();
   }
 
   setChainId(chainId: bigint): void {
+    assertChainId(chainId);
     this.chainIdValue = chainId;
     this.notify();
   }
@@ -140,7 +171,7 @@ export class FakeWalletProvider implements WalletProvider {
     this.peakActiveSends = Math.max(this.peakActiveSends, this.activeSends);
     try {
       const behavior = this.behaviors.shift() ?? "approve";
-      if (behavior === "reject") throw new WalletError("rejected", false);
+      if (behavior === "reject") throw new WalletError("rejected", true);
       if (typeof behavior === "object") await behavior.hold;
 
       const hash = this.nextHash();

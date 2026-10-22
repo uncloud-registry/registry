@@ -42,6 +42,15 @@ export class SerializedTransactionExecutor {
     this.rejectQueued();
   }
 
+  /**
+   * Rejects everything still queued without disposing the executor or
+   * disturbing the single in-flight task. The boundary survives, so work
+   * enqueued afterwards still waits for any current task to settle.
+   */
+  cancelQueued(): void {
+    this.rejectQueued();
+  }
+
   dispose(): void {
     this.disposed = true;
     this.rejectQueued();

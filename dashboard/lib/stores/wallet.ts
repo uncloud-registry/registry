@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { SerializedTransactionExecutor } from "../wallet/transactionExecutor";
 import {
   WalletError,
+  WalletUsageError,
   isWalletAbortError,
   isWalletUsageError,
   parseBaseUnits,
@@ -21,13 +22,13 @@ export interface WalletSendTokenRequest {
   readonly token: string;
   readonly to: string;
   readonly amount: string;
-  readonly chainId?: bigint;
+  readonly chainId: bigint;
 }
 
 export interface WalletSendNativeRequest {
   readonly to: string;
   readonly amount: string;
-  readonly chainId?: bigint;
+  readonly chainId: bigint;
 }
 
 export interface WalletStoreState {
@@ -54,11 +55,21 @@ export function setDefaultWalletProvider(provider: WalletProvider | null): void 
   defaultProvider = provider;
 }
 
+function requireExpectedChain(chainId: unknown): bigint {
+  if (typeof chainId !== "bigint" || chainId <= 0n) throw new WalletUsageError();
+  return chainId;
+}
+
 /**
  * In-memory wallet state. No persistence middleware is installed, so provider
  * errors, addresses, and chain state are never written to browser storage.
- * Every transaction goes through one FIFO executor bound to the current
- * provider; logout and provider replacement reject work that has not started.
+ *
+ * A single `SerializedTransactionExecutor` spans provider replacements so only
+ * one wallet transaction is ever in flight: replacement rejects queued work and
+ * new work waits for the previous in-flight task to settle. Disconnect cancels
+ * queued work and blocks new sends until the provider reconnects. Every awaited
+ * provider operation is bound to a generation, so stale completions and shared
+ * event callbacks cannot mutate current state.
  */
 export function createWalletStore() {
   let provider: WalletProvider | null = null;
@@ -66,71 +77,93 @@ export function createWalletStore() {
   let unsubscribe: (() => void) | null = null;
   let generation = 0;
   let pending = 0;
+  let paused = true;
 
   return create<WalletStoreState>()((set, get) => {
-    function detach(): void {
-      generation += 1;
-      pending = 0;
+    function removeListener(): void {
       if (unsubscribe !== null) {
         unsubscribe();
         unsubscribe = null;
       }
-      if (executor !== null) {
-        executor.dispose();
-        executor = null;
-      }
-      provider = null;
     }
 
-    function handleChange(state: WalletState): void {
-      if (state.address === null) {
-        set({ status: "disconnected", address: null, chainId: null });
+    function ensureExecutor(nextProvider: WalletProvider): void {
+      if (executor === null) {
+        executor = new SerializedTransactionExecutor(nextProvider);
         return;
       }
-      set({ status: "connected", address: state.address, chainId: state.chainId });
+      executor.setProvider(nextProvider);
+    }
+
+    function cancelQueued(): void {
+      executor?.cancelQueued();
+    }
+
+    function updateSending(): void {
+      set({ sending: !paused && pending > 0 });
+    }
+
+    function bindChange(activeGeneration: number) {
+      return (state: WalletState): void => {
+        if (activeGeneration !== generation) return;
+        if (state.address === null) {
+          paused = true;
+          cancelQueued();
+          set({ status: "disconnected", address: null, chainId: null, sending: false });
+          return;
+        }
+        paused = false;
+        set({ status: "connected", address: state.address, chainId: state.chainId });
+      };
+    }
+
+    function unavailable(): WalletError {
+      return new WalletError("unavailable", false);
     }
 
     function requireProvider(): WalletProvider {
-      if (provider === null) throw new WalletError("unavailable", false);
+      if (paused || provider === null) throw unavailable();
       return provider;
     }
 
-    function requireChain(chainId: bigint | undefined): void {
-      if (chainId === undefined) return;
-      if (get().chainId === chainId) return;
-      const error = new WalletError("wrong-chain", true);
-      set({ error: error.category });
-      throw error;
-    }
-
-    async function runTransaction<T>(task: (p: WalletProvider) => Promise<T>): Promise<T> {
+    async function runTransaction<T>(
+      expectedChainId: bigint,
+      task: (activeProvider: WalletProvider) => Promise<T>,
+    ): Promise<T> {
+      requireProvider();
       const activeExecutor = executor;
-      if (activeExecutor === null) throw new WalletError("unavailable", false);
-      const activeGeneration = generation;
+      if (activeExecutor === null) throw unavailable();
+
+      const requestGeneration = generation;
       pending += 1;
       set({ sending: true, error: "none" });
       try {
-        return await activeExecutor.enqueue(task);
+        return await activeExecutor.enqueue(async (activeProvider) => {
+          const current = get();
+          if (paused || current.status !== "connected" || current.chainId === null) {
+            throw unavailable();
+          }
+          if (current.chainId !== expectedChainId) {
+            throw new WalletError("wrong-chain", true);
+          }
+          return task(activeProvider);
+        });
       } catch (error) {
         if (isWalletAbortError(error) || isWalletUsageError(error)) throw error;
         const mapped = toWalletError(error);
-        if (activeGeneration === generation) set({ error: mapped.category });
+        if (requestGeneration === generation) set({ error: mapped.category });
         throw mapped;
       } finally {
-        if (activeGeneration === generation) {
-          pending -= 1;
-          set({ sending: pending > 0 });
-        }
+        pending = Math.max(0, pending - 1);
+        updateSending();
       }
     }
 
-    async function send(
-      task: (p: WalletProvider) => Promise<WalletSendResult>,
-      chainId: bigint | undefined,
+    function send(
+      expectedChainId: bigint,
+      task: (activeProvider: WalletProvider) => Promise<WalletSendResult>,
     ): Promise<WalletSendResult> {
-      requireProvider();
-      requireChain(chainId);
-      return runTransaction(task);
+      return runTransaction(expectedChainId, task);
     }
 
     return {
@@ -142,33 +175,54 @@ export function createWalletStore() {
 
       async connect(nextProvider = defaultProvider ?? undefined) {
         if (nextProvider === undefined || nextProvider === null) {
-          const error = new WalletError("unavailable", false);
+          const error = unavailable();
           set({ status: "disconnected", error: error.category });
           throw error;
         }
 
-        detach();
-        provider = nextProvider;
+        generation += 1;
         const activeGeneration = generation;
-        executor = new SerializedTransactionExecutor(nextProvider);
-        unsubscribe = nextProvider.onChange(handleChange);
-        set({ status: "connecting", error: "none", sending: false });
+        removeListener();
+        provider = nextProvider;
+        paused = false;
+        ensureExecutor(nextProvider);
+        unsubscribe = nextProvider.onChange(bindChange(activeGeneration));
+        set({ status: "connecting", error: "none", sending: pending > 0 });
 
         try {
           const { address, chainId } = await nextProvider.connect();
           if (activeGeneration !== generation) return;
-          set({ status: "connected", address, chainId, error: "none" });
+          set({
+            status: "connected",
+            address,
+            chainId,
+            error: "none",
+            sending: !paused && pending > 0,
+          });
         } catch (error) {
           if (activeGeneration !== generation) return;
-          detach();
+          paused = true;
+          removeListener();
+          provider = null;
+          cancelQueued();
           const mapped = toWalletError(error);
-          set({ status: "disconnected", address: null, chainId: null, error: mapped.category });
+          set({
+            status: "disconnected",
+            address: null,
+            chainId: null,
+            error: mapped.category,
+            sending: false,
+          });
           throw mapped;
         }
       },
 
       disconnect() {
-        detach();
+        generation += 1;
+        paused = true;
+        removeListener();
+        provider = null;
+        cancelQueued();
         set({
           status: "disconnected",
           address: null,
@@ -179,11 +233,14 @@ export function createWalletStore() {
       },
 
       async switchChain(chainId) {
+        if (typeof chainId !== "bigint" || chainId <= 0n) throw new WalletUsageError();
         const activeProvider = requireProvider();
+        const activeGeneration = generation;
         set({ error: "none" });
         try {
           await activeProvider.switchChain(chainId);
         } catch (error) {
+          if (activeGeneration !== generation) return;
           const mapped = toWalletError(error);
           set({ error: mapped.category });
           throw mapped;
@@ -192,22 +249,24 @@ export function createWalletStore() {
 
       async sendToken(request) {
         const amount = parseBaseUnits(request.amount);
-        return send(async (activeProvider) => {
+        const expectedChainId = requireExpectedChain(request.chainId);
+        return send(expectedChainId, async (activeProvider) => {
           const handle = await activeProvider.sendToken(request.token, request.to, amount);
           const receipt = await handle.wait();
           if (receipt.status === "reverted") throw new WalletError("failed", true);
           return { hash: handle.hash, receipt };
-        }, request.chainId);
+        });
       },
 
       async sendNative(request) {
         const amount = parseBaseUnits(request.amount);
-        return send(async (activeProvider) => {
+        const expectedChainId = requireExpectedChain(request.chainId);
+        return send(expectedChainId, async (activeProvider) => {
           const handle = await activeProvider.sendNative(request.to, amount);
           const receipt = await handle.wait();
           if (receipt.status === "reverted") throw new WalletError("failed", true);
           return { hash: handle.hash, receipt };
-        }, request.chainId);
+        });
       },
 
       clearError() {

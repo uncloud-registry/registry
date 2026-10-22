@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeWalletProvider } from "../lib/wallet/fake";
 import { createWalletStore, setDefaultWalletProvider } from "../lib/stores/wallet";
 import { WalletAbortError, WalletError, WalletUsageError } from "../lib/wallet/types";
+import type { WalletState } from "../lib/wallet/types";
 
 const ADDRESS = "0x1111111111111111111111111111111111111111";
 const SECOND_ADDRESS = "0x2222222222222222222222222222222222222222";
@@ -134,6 +135,73 @@ describe("wallet store", () => {
     expect(store.getState().error).toBe("wrong-chain");
   });
 
+  it("ignores a stale chain-switch completion after provider replacement", async () => {
+    const store = createWalletStore();
+    const first = fakeWallet({ chainId: 1n });
+    await store.getState().connect(first);
+
+    const gate = deferred<void>();
+    const originalSwitch = first.switchChain.bind(first);
+    first.switchChain = async (chainId) => {
+      await gate.promise;
+      await originalSwitch(chainId);
+    };
+
+    const pending = store.getState().switchChain(137n);
+    await flush();
+
+    const second = fakeWallet({ address: SECOND_ADDRESS, chainId: 1n });
+    await store.getState().connect(second);
+
+    gate.resolve();
+    await expect(pending).resolves.toBeUndefined();
+    expect(store.getState().chainId).toBe(1n);
+    expect(store.getState().error).toBe("none");
+  });
+
+  it("ignores a stale chain-switch failure after provider replacement", async () => {
+    const store = createWalletStore();
+    const first = fakeWallet({ chainId: 1n });
+    await store.getState().connect(first);
+
+    const gate = deferred<void>();
+    first.switchChain = async () => {
+      await gate.promise;
+      throw new WalletError("wrong-chain", true);
+    };
+
+    const pending = store.getState().switchChain(137n);
+    await flush();
+
+    const second = fakeWallet({ address: SECOND_ADDRESS, chainId: 1n });
+    await store.getState().connect(second);
+
+    gate.resolve();
+    await expect(pending).resolves.toBeUndefined();
+    expect(store.getState().error).toBe("none");
+  });
+
+  it("ignores stale provider event callbacks after provider replacement", async () => {
+    const store = createWalletStore();
+    const first = fakeWallet();
+    let staleCallback: ((state: WalletState) => void) | null = null;
+    const realOnChange = first.onChange.bind(first);
+    first.onChange = (callback) => {
+      staleCallback = callback;
+      return realOnChange(callback);
+    };
+    await store.getState().connect(first);
+
+    const second = fakeWallet({ address: SECOND_ADDRESS, chainId: 1n });
+    await store.getState().connect(second);
+
+    expect(staleCallback).not.toBeNull();
+    staleCallback!({ address: "0x9999999999999999999999999999999999999999", chainId: 137n });
+
+    expect(store.getState().address).toBe(SECOND_ADDRESS);
+    expect(store.getState().chainId).toBe(1n);
+  });
+
   it("sends a token transfer with a decimal string amount converted to bigint", async () => {
     const store = createWalletStore();
     const wallet = fakeWallet();
@@ -184,6 +252,53 @@ describe("wallet store", () => {
     expect(store.getState().error).toBe("wrong-chain");
   });
 
+  it("requires an expected chain before queueing a send", async () => {
+    const store = createWalletStore();
+    const wallet = fakeWallet();
+    await store.getState().connect(wallet);
+
+    await expect(
+      store.getState().sendNative({
+        to: RECIPIENT,
+        amount: "1",
+      } as unknown as { to: string; amount: string; chainId: bigint }),
+    ).rejects.toBeInstanceOf(WalletUsageError);
+    await expect(
+      store.getState().sendToken({
+        token: TOKEN,
+        to: RECIPIENT,
+        amount: "1",
+      } as unknown as { token: string; to: string; amount: string; chainId: bigint }),
+    ).rejects.toBeInstanceOf(WalletUsageError);
+
+    expect(wallet.started).toBe(0);
+    expect(wallet.sent).toHaveLength(0);
+  });
+
+  it("re-checks the expected chain inside the serialized task immediately before sending", async () => {
+    const store = createWalletStore();
+    const wallet = fakeWallet({ chainId: 1n });
+    await store.getState().connect(wallet);
+    const gate = deferred<void>();
+    wallet.holdNextSend(gate.promise);
+
+    const first = store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n });
+    const second = store.getState().sendNative({ to: RECIPIENT, amount: "2", chainId: 1n });
+    await flush();
+    expect(wallet.started).toBe(1);
+
+    wallet.setChainId(137n);
+    expect(store.getState().chainId).toBe(137n);
+
+    gate.resolve();
+    await expect(first).resolves.toMatchObject({ receipt: { status: "success" } });
+    await expect(second).rejects.toMatchObject({ category: "wrong-chain" });
+
+    expect(wallet.started).toBe(1);
+    expect(wallet.sent).toHaveLength(1);
+    expect(store.getState().error).toBe("wrong-chain");
+  });
+
   it("rejects invalid amounts before touching the provider", async () => {
     const store = createWalletStore();
     const wallet = fakeWallet();
@@ -206,7 +321,7 @@ describe("wallet store", () => {
 
     await expect(
       store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n }),
-    ).rejects.toMatchObject({ category: "rejected" });
+    ).rejects.toMatchObject({ category: "rejected", retryable: true });
 
     expect(store.getState().error).toBe("rejected");
     expect(store.getState().sending).toBe(false);
@@ -323,6 +438,84 @@ describe("wallet store", () => {
 
     gate.resolve();
     await expect(inFlight).resolves.toMatchObject({ receipt: { status: "success" } });
+  });
+
+  it("does not start replacement-provider sends until old in-flight work settles", async () => {
+    const store = createWalletStore();
+    const first = fakeWallet();
+    await store.getState().connect(first);
+    const gate = deferred<void>();
+    first.holdNextSend(gate.promise);
+
+    const inFlight = store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n });
+    await flush();
+    expect(first.started).toBe(1);
+
+    const second = fakeWallet({ address: SECOND_ADDRESS, chainId: 1n });
+    await store.getState().connect(second);
+
+    const replacement = store
+      .getState()
+      .sendNative({ to: RECIPIENT, amount: "2", chainId: 1n });
+    await flush();
+    expect(second.started).toBe(0);
+
+    gate.resolve();
+    await expect(inFlight).resolves.toMatchObject({ receipt: { status: "success" } });
+    await expect(replacement).resolves.toMatchObject({ receipt: { status: "success" } });
+
+    expect(second.started).toBe(1);
+    expect(second.maxActiveSends).toBe(1);
+    expect(second.sent[0]).toMatchObject({ amount: 2n });
+  });
+
+  it("invalidates queued work and blocks sends when the provider disconnects", async () => {
+    const store = createWalletStore();
+    const wallet = fakeWallet();
+    await store.getState().connect(wallet);
+    const gate = deferred<void>();
+    wallet.holdNextSend(gate.promise);
+
+    const inFlight = store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n });
+    const queued = store.getState().sendNative({ to: RECIPIENT, amount: "2", chainId: 1n });
+    await flush();
+
+    wallet.disconnect();
+
+    await expect(queued).rejects.toBeInstanceOf(WalletAbortError);
+    expect(store.getState()).toMatchObject({
+      status: "disconnected",
+      address: null,
+      chainId: null,
+      sending: false,
+    });
+    await expect(
+      store.getState().sendNative({ to: RECIPIENT, amount: "3", chainId: 1n }),
+    ).rejects.toMatchObject({ category: "unavailable" });
+    expect(wallet.started).toBe(1);
+
+    gate.resolve();
+    await expect(inFlight).resolves.toMatchObject({ receipt: { status: "success" } });
+  });
+
+  it("allows sends again after the provider reconnects", async () => {
+    const store = createWalletStore();
+    const wallet = fakeWallet();
+    await store.getState().connect(wallet);
+
+    wallet.disconnect();
+    expect(store.getState().status).toBe("disconnected");
+    await expect(
+      store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n }),
+    ).rejects.toMatchObject({ category: "unavailable" });
+
+    wallet.setAccount(ADDRESS);
+    expect(store.getState().status).toBe("connected");
+
+    await expect(
+      store.getState().sendNative({ to: RECIPIENT, amount: "1", chainId: 1n }),
+    ).resolves.toMatchObject({ receipt: { status: "success" } });
+    expect(wallet.sent).toHaveLength(1);
   });
 
   it("clears the last bounded error on request", async () => {

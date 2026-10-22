@@ -8,6 +8,9 @@ const ANNOUNCE_EVENT = "eip6963:announceProvider";
 const REQUEST_EVENT = "eip6963:requestProvider";
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const HASH_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_SAFE_BLOCK = BigInt(Number.MAX_SAFE_INTEGER);
+const UINT256_MAX = (1n << 256n) - 1n;
 
 const ERC20_INTERFACE = new Interface([
   "function transfer(address to, uint256 amount) returns (bool)",
@@ -53,9 +56,11 @@ export interface ProviderDiscoveryOptions {
 }
 
 /**
- * EIP-6963 discovery with UUID deduplication and `window.ethereum` fallback.
- * The announce listener is removed on dispose; the request event is dispatched
- * synchronously so wallets answer immediately.
+ * EIP-6963 discovery with UUID validation, first-valid-wins deduplication, and
+ * `window.ethereum` fallback. Invalid or duplicate announcements are ignored so
+ * a late announcer cannot impersonate a known wallet UUID. The announce listener
+ * is removed on dispose; the request event is dispatched synchronously so wallets
+ * answer immediately.
  */
 export function createProviderDiscovery(
   options: ProviderDiscoveryOptions = {},
@@ -90,9 +95,12 @@ export function createProviderDiscovery(
     const detail = (event as CustomEvent<Eip6963ProviderDetail | undefined>).detail;
     if (typeof detail !== "object" || detail === null) return;
     const { info, provider } = detail;
-    if (typeof info?.uuid !== "string" || info.uuid.length === 0) return;
+    if (typeof info?.uuid !== "string" || !UUID_PATTERN.test(info.uuid)) return;
+    if (typeof info.name !== "string" || info.name.length === 0) return;
     if (typeof provider?.request !== "function") return;
-    announced.set(info.uuid, detail);
+    const key = info.uuid.toLowerCase();
+    if (announced.has(key)) return;
+    announced.set(key, detail);
     notify();
   };
 
@@ -325,29 +333,50 @@ function normalizeAddress(value: string): string {
 }
 
 function normalizeAmount(value: bigint): bigint {
-  if (typeof value !== "bigint" || value < 0n) throw new WalletUsageError();
+  if (typeof value !== "bigint" || value < 0n || value > UINT256_MAX) {
+    throw new WalletUsageError();
+  }
   return value;
 }
 
 function toReceipt(hash: string, raw: unknown): TxReceipt | null {
-  if (typeof raw !== "object" || raw === null) return null;
-  const record = raw as { status?: unknown; blockNumber?: unknown };
-  const reverted =
-    record.status === "0x0" || record.status === 0 || record.status === 0n;
-  return {
-    hash,
-    status: reverted ? "reverted" : "success",
-    blockNumber: parseBlockNumber(record.blockNumber),
-  };
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "object") throw new WalletError("failed", true);
+  const record = raw as { status?: unknown; blockNumber?: unknown; error?: unknown };
+  if ("error" in record) {
+    if (record.error === undefined || record.error === null) {
+      throw new WalletError("failed", true);
+    }
+    throw toWalletError(record.error);
+  }
+  const status = receiptStatus(record.status);
+  if (status === null) throw new WalletError("failed", true);
+  const blockNumber = parseBlockNumber(record.blockNumber);
+  if (blockNumber === null) throw new WalletError("failed", true);
+  return { hash, status, blockNumber };
 }
 
-function parseBlockNumber(value: unknown): number {
-  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
-  if (typeof value === "bigint") return Number(value);
-  if (typeof value === "string" && /^0x[0-9a-fA-F]+$/.test(value)) {
-    return Number(BigInt(value));
+function receiptStatus(value: unknown): TxReceipt["status"] | null {
+  if (value === "0x0" || value === 0 || value === 0n) return "reverted";
+  if (value === "0x1" || value === 1 || value === 1n) return "success";
+  return null;
+}
+
+function parseBlockNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return value;
   }
-  return 0;
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_SAFE_BLOCK) return null;
+    return Number(value);
+  }
+  if (typeof value === "string" && /^0x[0-9a-fA-F]+$/.test(value)) {
+    const parsed = BigInt(value);
+    if (parsed > MAX_SAFE_BLOCK) return null;
+    return Number(parsed);
+  }
+  return null;
 }
 
 function delay(ms: number): Promise<void> {

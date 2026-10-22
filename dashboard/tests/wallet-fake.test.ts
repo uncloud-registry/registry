@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FakeWalletProvider } from "../lib/wallet/fake";
-import { WalletAbortError, WalletError } from "../lib/wallet/types";
+import { WalletAbortError, WalletError, WalletUsageError } from "../lib/wallet/types";
 import type { WalletState } from "../lib/wallet/types";
 
 const ADDRESS = "0x1111111111111111111111111111111111111111";
@@ -53,11 +53,59 @@ describe("FakeWalletProvider", () => {
     await expect(handle.wait()).resolves.toMatchObject({ status: "success", blockNumber: 3 });
   });
 
-  it("rejects a queued send with a bounded error", async () => {
+  it("rejects a queued send with a bounded retryable error", async () => {
     const wallet = new FakeWalletProvider({ address: ADDRESS, chainId: 1n });
     wallet.queueBehavior("reject");
-    await expect(wallet.sendNative(RECIPIENT, 1n)).rejects.toMatchObject({ category: "rejected" });
+    await expect(wallet.sendNative(RECIPIENT, 1n)).rejects.toMatchObject({
+      category: "rejected",
+      retryable: true,
+    });
     expect(wallet.sent).toHaveLength(0);
+  });
+
+  it("validates addresses, amounts, and chain ids like the injected provider", async () => {
+    const wallet = new FakeWalletProvider({ address: ADDRESS, chainId: 1n });
+    const oversized = 1n << 256n;
+
+    await expect(wallet.sendNative("not-an-address", 1n)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+    await expect(wallet.sendNative(RECIPIENT, -1n)).rejects.toBeInstanceOf(WalletUsageError);
+    await expect(wallet.sendNative(RECIPIENT, oversized)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+    await expect(wallet.sendToken("not-an-address", RECIPIENT, 1n)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+    await expect(wallet.sendToken(TOKEN, "not-an-address", 1n)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+    await expect(wallet.sendToken(TOKEN, RECIPIENT, -1n)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+    await expect(wallet.sendToken(TOKEN, RECIPIENT, oversized)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+
+    await expect(wallet.switchChain(0n)).rejects.toBeInstanceOf(WalletUsageError);
+    await expect(wallet.switchChain(-1n)).rejects.toBeInstanceOf(WalletUsageError);
+    await expect(wallet.switchChain(1 as unknown as bigint)).rejects.toBeInstanceOf(
+      WalletUsageError,
+    );
+
+    expect(wallet.started).toBe(0);
+    expect(wallet.sent).toHaveLength(0);
+  });
+
+  it("validates state changes and construction inputs", () => {
+    expect(() => new FakeWalletProvider({ chainId: 0n })).toThrow(WalletUsageError);
+    expect(() => new FakeWalletProvider({ address: "not-an-address" })).toThrow(
+      WalletUsageError,
+    );
+
+    const wallet = new FakeWalletProvider({ address: ADDRESS, chainId: 1n });
+    expect(() => wallet.setChainId(0n)).toThrow(WalletUsageError);
+    expect(() => wallet.setAccount("not-an-address")).toThrow(WalletUsageError);
   });
 
   it("fails a queued send at receipt time", async () => {

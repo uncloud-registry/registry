@@ -144,6 +144,59 @@ describe("SerializedTransactionExecutor", () => {
     expect(seen).toEqual(["old"]);
   });
 
+  it("keeps one serialization boundary so replacement work waits for old in-flight work", async () => {
+    const executor = new SerializedTransactionExecutor(stubProvider("old"));
+    const gate = deferred<void>();
+    const started: string[] = [];
+
+    const inFlight = executor.enqueue(async (provider) => {
+      started.push(provider.id);
+      await gate.promise;
+      return provider.id;
+    });
+    await flush();
+
+    executor.setProvider(stubProvider("new"));
+    const replacement = executor.enqueue(async (provider) => {
+      started.push(provider.id);
+      return provider.id;
+    });
+    await flush();
+
+    expect(started).toEqual(["old"]);
+
+    gate.resolve();
+    await expect(inFlight).resolves.toBe("old");
+    await expect(replacement).resolves.toBe("new");
+    expect(started).toEqual(["old", "new"]);
+  });
+
+  it("cancels queued work without disposing or breaking the serialization boundary", async () => {
+    const executor = new SerializedTransactionExecutor(stubProvider());
+    const gate = deferred<void>();
+    const started: string[] = [];
+
+    const inFlight = executor.enqueue(async () => {
+      started.push("in-flight");
+      await gate.promise;
+      return "in-flight";
+    });
+    const queued = executor.enqueue(async () => {
+      started.push("queued");
+      return "queued";
+    });
+    await flush();
+
+    executor.cancelQueued();
+
+    await expect(queued).rejects.toBeInstanceOf(WalletAbortError);
+    expect(started).toEqual(["in-flight"]);
+
+    gate.resolve();
+    await expect(inFlight).resolves.toBe("in-flight");
+    await expect(executor.enqueue(async () => "next")).resolves.toBe("next");
+  });
+
   it("rejects new work after dispose", async () => {
     const executor = new SerializedTransactionExecutor(stubProvider());
     executor.dispose();

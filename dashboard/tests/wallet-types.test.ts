@@ -91,6 +91,12 @@ describe("wallet error helpers", () => {
     expect(toWalletError({ code: 4200, message: "unsupported" }).category).toBe("unsupported");
   });
 
+  it("marks user rejection retryable so the send can be resent", () => {
+    expect(toWalletError({ code: 4001 }).retryable).toBe(true);
+    expect(toWalletError({ code: "ACTION_REJECTED" }).retryable).toBe(true);
+    expect(toWalletError({ code: 4001 }).category).toBe("rejected");
+  });
+
   it("maps nested provider codes without retaining the raw message", () => {
     const mapped = toWalletError({
       code: "UNKNOWN_ERROR",
