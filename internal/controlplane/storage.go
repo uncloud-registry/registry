@@ -423,12 +423,17 @@ func (s *Service) ownedStampBatch(ctx context.Context, registryID int64, batchID
 	return batch, nil
 }
 
-func (s *Service) requireAdmin(ctx context.Context, userID, registryID int64) (Registry, error) {
+// requireStorageManager authorizes an owner-funded chain write (top-up) through
+// the capability primitive: only a membership whose role grants
+// CapManageStorage (admin) may proceed. The role is the durable authority; no
+// raw role string is compared here.
+func (s *Service) requireStorageManager(ctx context.Context, userID, registryID int64) (Registry, error) {
 	reg, member, err := s.storageMembership(ctx, userID, registryID)
 	if err != nil {
 		return Registry{}, err
 	}
-	if member.Role != RoleAdmin {
+	capabilities, _ := CapabilitiesForRole(member.Role)
+	if !capabilities.Has(CapManageStorage) {
 		return Registry{}, ErrStorageForbidden
 	}
 	return reg, nil
@@ -486,7 +491,7 @@ func topUpQuoteDTO(batchID [32]byte, days int, pricing TopUpPricing, now time.Ti
 // GetTopUpQuote re-prices at the current head. Admin membership is required
 // because the quote exists solely to authorize an owner-funded chain write.
 func (s *Service) GetTopUpQuote(ctx context.Context, userID, registryID int64, batchID string, days int) (TopUpQuote, error) {
-	reg, err := s.requireAdmin(ctx, userID, registryID)
+	reg, err := s.requireStorageManager(ctx, userID, registryID)
 	if err != nil {
 		return TopUpQuote{}, err
 	}
@@ -586,7 +591,7 @@ func (s *Service) finishTopUpCall(key string, call *storageTopUpCall, op Operati
 // applied as max(existing expiry, now) + duration only after a confirmed topUp,
 // and the resulting expiry is persisted before the intent is completed.
 func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batchID string, req TopUpStartRequest) (result Operation, err error) {
-	reg, err := s.requireAdmin(ctx, userID, registryID)
+	reg, err := s.requireStorageManager(ctx, userID, registryID)
 	if err != nil {
 		return Operation{}, err
 	}
@@ -844,7 +849,10 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 	if err != nil {
 		return Repository{}, err
 	}
-	if member.Role != RoleAdmin && member.Role != RoleMaintainer {
+	// Repository creation is authorized through the capability primitive:
+	// admin and maintainer grant CapManageRepositories; writer/reader do not.
+	capabilities, _ := CapabilitiesForRole(member.Role)
+	if !capabilities.Has(CapManageRepositories) {
 		return Repository{}, ErrStorageForbidden
 	}
 	if !storageRepositoryNamePattern.MatchString(req.Name) || !validRepositoryMode(req.Mode) {

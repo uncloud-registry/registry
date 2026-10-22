@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,30 @@ type rolePolicyWorld struct {
 	registry Registry
 	ownerID  int64
 	pubKeys  map[string]ed25519.PublicKey
+}
+
+type blockingPolicyFeedStore struct {
+	base    *MemoryRegistryFeedStore
+	target  string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingPolicyFeedStore) UpdateRegistryFeed(ctx context.Context, reg Registry, feed, ref, batchID string, createOnly bool) error {
+	if feed == b.target {
+		b.once.Do(func() { close(b.entered) })
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return b.base.UpdateRegistryFeed(ctx, reg, feed, ref, batchID, createOnly)
+}
+
+func (b *blockingPolicyFeedStore) ResolveFeed(ctx context.Context, feed string) (string, error) {
+	return b.base.ResolveFeed(ctx, feed)
 }
 
 func newRolePolicyWorld(t *testing.T) *rolePolicyWorld {
@@ -93,6 +118,22 @@ func (w *rolePolicyWorld) reconcileAt(t *testing.T, now time.Time) {
 	if err != nil {
 		t.Fatalf("new reconciler: %v", err)
 	}
+	rec.now = func() time.Time { return now }
+	if err := rec.RunOnce(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+}
+
+// reconcileWithAttempts runs one reconciler pass at a deterministic clock with
+// a bounded terminal-attempt rule, so tests can drive a policy job past the
+// configured threshold.
+func (w *rolePolicyWorld) reconcileWithAttempts(t *testing.T, maxAttempts int, now time.Time) {
+	t.Helper()
+	rec, err := w.service.NewReconciler()
+	if err != nil {
+		t.Fatalf("new reconciler: %v", err)
+	}
+	rec.MaxAttempts = maxAttempts
 	rec.now = func() time.Time { return now }
 	if err := rec.RunOnce(context.Background()); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -219,12 +260,12 @@ func TestCapabilityMatrixAllRolesAndNonMember(t *testing.T) {
 	ctx := context.Background()
 
 	matrix := map[string]Capabilities{
-		RoleAdmin:      {CanPull: true, CanPush: true, CanCreateRepo: true, CanManageMembers: true, CanTopUp: true},
-		RoleMaintainer: {CanPull: true, CanPush: true, CanCreateRepo: true},
+		RoleAdmin:      {CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true},
+		RoleMaintainer: {CanPull: true, CanPush: true, CanManageRepositories: true},
 		RoleWriter:     {CanPull: true, CanPush: true},
 		RoleReader:     {CanPull: true},
 	}
-	caps := []Capability{CapPull, CapPush, CapCreateRepo, CapManageMembers, CapTopUp}
+	caps := []Capability{CapPull, CapPush, CapManageRepositories, CapManageStorage, CapManageMembers, CapManageSettings}
 
 	for role, want := range matrix {
 		user := w.addMember(t, role+"@example.com", role)
@@ -367,6 +408,51 @@ func TestIssueRegistryTokenUsesUserSubject(t *testing.T) {
 	}
 	if principal.Subject != want {
 		t.Fatalf("pull token subject = %q, want %q", principal.Subject, want)
+	}
+}
+
+// TestAuthenticatedTokenSubjectIsAlwaysUser proves every authenticated token —
+// including an authenticated NON-member pulling a public registry — carries the
+// exact user:<id> subject, and that only the separate unauthenticated issuance
+// path produces the exact anonymous subject.
+func TestAuthenticatedTokenSubjectIsAlwaysUser(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	stranger := w.register(t, "stranger@example.com")
+	verifier := auth.NewRegistryTokenVerifier(staticTestKeySet(w.pubKeys), auth.RegistryIssuer, w.registry.Host)
+
+	// Authenticated non-member on a public registry: pull is granted, but the
+	// subject is the user identity, never anonymous.
+	token, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:pull", "stranger@example.com", "password123")
+	if err != nil {
+		t.Fatalf("authenticated non-member pull: %v", err)
+	}
+	principal, err := verifier.Verify(token, w.registry.Host, "backend/api", auth.ActionPull)
+	if err != nil {
+		t.Fatalf("verify non-member pull token: %v", err)
+	}
+	if principal.Subject != ActorForUserID(stranger.ID) {
+		t.Fatalf("authenticated non-member subject = %q, want %q", principal.Subject, ActorForUserID(stranger.ID))
+	}
+
+	// Authenticated non-member push is always denied.
+	if _, err := w.service.IssueRegistryToken(ctx, w.registry.Host, "repository:backend/api:push", "stranger@example.com", "password123"); err == nil {
+		t.Fatal("authenticated non-member push must be denied")
+	}
+
+	// The unauthenticated path is the ONLY source of the exact anonymous
+	// subject.
+	anonToken, err := w.service.IssueAnonymousRegistryToken(ctx, w.registry.Host, "repository:backend/api:pull")
+	if err != nil {
+		t.Fatalf("anonymous pull issuance: %v", err)
+	}
+	anonPrincipal, err := verifier.Verify(anonToken, w.registry.Host, "backend/api", auth.ActionPull)
+	if err != nil {
+		t.Fatalf("verify anonymous token: %v", err)
+	}
+	if anonPrincipal.Subject != auth.AnonymousSubject {
+		t.Fatalf("anonymous subject = %q, want %q", anonPrincipal.Subject, auth.AnonymousSubject)
 	}
 }
 
@@ -556,5 +642,332 @@ func TestRemovedUserDeniedAfterPolicyLands(t *testing.T) {
 	after := w.publishedAuthPolicy(t)
 	if containsActor(after.DefaultRepo.Push, ActorForUserID(bob.ID)) {
 		t.Fatalf("removed/demoted user must be denied after the replacement lands: %v", after.DefaultRepo.Push)
+	}
+}
+
+// TestSettingsMutationAndPolicyEnqueueAreOneTransaction proves the settings
+// mutation and its required policy jobs commit in ONE transaction: a failure
+// after the settings UPDATE but before the enqueue rolls the settings change
+// back, so there is never a committed settings change with no outstanding
+// policy work.
+func TestSettingsMutationAndPolicyEnqueueAreOneTransaction(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	before := w.reloadRegistry(t)
+	if !before.AnonymousPull {
+		t.Fatal("precondition: fixture registry must start with anonymous pull on")
+	}
+	if before.DefaultStampBatchID == "" {
+		t.Fatal("precondition: fixture registry must start with a management batch")
+	}
+	batchBefore := before.DefaultStampBatchID
+
+	w.store.settingsEnqueueHook = func() error { return errors.New("injected enqueue failure") }
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, false, "batch-2"); err == nil {
+		t.Fatal("expected the injected enqueue failure to surface")
+	}
+	w.store.settingsEnqueueHook = nil
+
+	after := w.reloadRegistry(t)
+	if !after.AnonymousPull || after.DefaultStampBatchID != batchBefore {
+		t.Fatalf("settings change must roll back with its enqueue: anonymousPull=%v batch=%q want %q", after.AnonymousPull, after.DefaultStampBatchID, batchBefore)
+	}
+	if after.PolicyPending {
+		t.Fatal("a rolled-back settings change must not leave policy_pending set")
+	}
+	var pending int
+	if err := w.store.DB.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and state <> 'succeeded'`, w.registry.ID).Scan(&pending); err != nil {
+		t.Fatalf("count non-succeeded jobs: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("a rolled-back settings change must not leave outstanding jobs, got %d", pending)
+	}
+
+	// A successful change commits settings AND work together.
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, false, "batch-2"); err != nil {
+		t.Fatalf("settings change: %v", err)
+	}
+	after = w.reloadRegistry(t)
+	if after.AnonymousPull || after.DefaultStampBatchID == batchBefore || after.DefaultStampBatchID == "" {
+		t.Fatalf("settings did not commit: anonymousPull=%v batch=%q (before %q)", after.AnonymousPull, after.DefaultStampBatchID, batchBefore)
+	}
+	if !after.PolicyPending {
+		t.Fatal("a committed settings change must set policy_pending")
+	}
+	w.reconcile(t)
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("policy_pending must clear once the settings policy update lands")
+	}
+	doc := w.publishedAuthPolicy(t)
+	if containsActor(doc.DefaultRepo.Pull, auth.AnonymousSubject) {
+		t.Fatalf("published auth policy must drop anonymous after anonymous pull is disabled: %v", doc.DefaultRepo.Pull)
+	}
+}
+
+// TestSettingsEmptyBatchStillEnqueuesAuthPolicy proves an empty resulting batch
+// does not silently leave the auth-policy change unpublished: the auth job is
+// still enqueued and policy_pending is set, the (now meaningless) stamp job is
+// removed, and the update lands and clears pending through the outbox.
+func TestSettingsEmptyBatchStillEnqueuesAuthPolicy(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, true, ""); err != nil {
+		t.Fatalf("settings change to empty batch: %v", err)
+	}
+	if !w.reloadRegistry(t).PolicyPending {
+		t.Fatal("empty-batch settings change must set policy_pending")
+	}
+	for _, kind := range []string{PublicationKindAuth, PublicationKindStamp} {
+		var state string
+		var n int
+		if err := w.store.DB.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, kind).Scan(&n); err != nil {
+			t.Fatalf("count %s jobs: %v", kind, err)
+		}
+		if kind == PublicationKindStamp {
+			if n != 0 {
+				t.Fatalf("empty batch must remove the stamp job, found %d", n)
+			}
+			continue
+		}
+		if n != 1 {
+			t.Fatalf("auth job must still be enqueued, got %d", n)
+		}
+		if err := w.store.DB.QueryRowContext(ctx, `select state from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, kind).Scan(&state); err != nil {
+			t.Fatalf("read %s job: %v", kind, err)
+		}
+		if state != PublicationStatePending {
+			t.Fatalf("auth job state = %q, want pending", state)
+		}
+	}
+
+	w.reconcile(t)
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("policy_pending must clear once the required auth job is verified")
+	}
+}
+
+// TestReadyPolicyUpdateRetriesBeyondMaxAttempts proves a READY registry's policy
+// update remains durably retryable past the reconciler's bounded terminal rule:
+// bootstrap jobs still reach terminal failure, but a ready registry's policy
+// jobs never become terminal-failed and policy_pending is never stranded.
+func TestReadyPolicyUpdateRetriesBeyondMaxAttempts(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	bob := w.addMember(t, "bob@example.com", RoleWriter)
+	w.reconcile(t)
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("precondition: policy must be current")
+	}
+
+	const maxAttempts = 2
+	w.uploader.failPut = true
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); err != nil {
+		t.Fatalf("demote bob: %v", err)
+	}
+
+	base := time.Now().UTC()
+	// Drive well past the configured attempt threshold.
+	for i := 0; i < maxAttempts+3; i++ {
+		w.reconcileWithAttempts(t, maxAttempts, base.Add(time.Duration(i+1)*time.Hour))
+	}
+
+	if reg := w.reloadRegistry(t); reg.ProvisioningState != ProvisioningStateReady {
+		t.Fatalf("a ready registry must stay ready, got %q", reg.ProvisioningState)
+	}
+	if !w.reloadRegistry(t).PolicyPending {
+		t.Fatal("policy_pending must remain set past the attempt threshold")
+	}
+	for _, kind := range []string{PublicationKindAuth, PublicationKindStamp} {
+		var state string
+		var attempts int
+		if err := w.store.DB.QueryRowContext(ctx, `select state, attempts from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, kind).Scan(&state, &attempts); err != nil {
+			t.Fatalf("read %s job: %v", kind, err)
+		}
+		if state != PublicationStatePending {
+			t.Fatalf("%s job state = %q, want pending (ready policy updates are never terminal)", kind, state)
+		}
+		if attempts == 0 {
+			t.Fatalf("%s job must record attempts, got 0", kind)
+		}
+	}
+
+	w.uploader.failPut = false
+	w.reconcileAt(t, base.Add(48*time.Hour))
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("policy_pending must clear once the retry eventually lands")
+	}
+	doc := w.publishedAuthPolicy(t)
+	if containsActor(doc.DefaultRepo.Push, ActorForUserID(bob.ID)) {
+		t.Fatalf("demoted user must be denied after the retry lands: %v", doc.DefaultRepo.Push)
+	}
+}
+
+// TestPolicyMutationRejectedBeforeFeedFence proves the durable publication
+// claim excludes a newer role mutation before the worker enters its feed-write
+// boundary. The rejected mutation rolls back and succeeds after publication.
+func TestPolicyMutationRejectedBeforeFeedFence(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	bob := w.addMember(t, "bob@example.com", RoleWriter)
+	w.reconcile(t)
+	before := w.publishedAuthPolicy(t)
+	if !containsActor(before.DefaultRepo.Pull, auth.AnonymousSubject) || !containsActor(before.DefaultRepo.Push, ActorForUserID(bob.ID)) {
+		t.Fatalf("precondition: unexpected published policy: %+v", before.DefaultRepo)
+	}
+
+	// Generation A: turn anonymous pull off (auth+stamp jobs become pending).
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, false, w.registry.DefaultStampBatchID); err != nil {
+		t.Fatalf("generation A settings change: %v", err)
+	}
+
+	fired := false
+	rec, err := w.service.NewReconciler()
+	if err != nil {
+		t.Fatalf("new reconciler: %v", err)
+	}
+	rec.now = func() time.Time { return time.Now().UTC() }
+	var supersedeErr error
+	rec.PolicyBeforeFence = func(job PublicationJob) {
+		if fired {
+			return
+		}
+		fired = true
+		_, supersedeErr = w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader)
+	}
+	if err := rec.RunOnce(ctx); err != nil {
+		t.Fatalf("fenced reconcile: %v", err)
+	}
+	if !errors.Is(supersedeErr, errPolicyPublicationInFlight) {
+		t.Fatalf("mutation while claimed error = %v, want errPolicyPublicationInFlight", supersedeErr)
+	}
+	member, err := w.store.FindMembership(ctx, w.registry.ID, bob.ID)
+	if err != nil {
+		t.Fatalf("reload bob: %v", err)
+	}
+	if member.Role != RoleWriter {
+		t.Fatalf("rejected mutation committed role %q, want %q", member.Role, RoleWriter)
+	}
+
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); err != nil {
+		t.Fatalf("retry demotion: %v", err)
+	}
+	w.reconcile(t)
+	after := w.publishedAuthPolicy(t)
+	if containsActor(after.DefaultRepo.Push, ActorForUserID(bob.ID)) {
+		t.Fatalf("replacement must deny the demoted user: %v", after.DefaultRepo.Push)
+	}
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("policy_pending must clear once the replacement lands")
+	}
+}
+
+// TestPolicyMutationRejectedAfterFeedWrite proves the durable claim remains the
+// exclusion boundary after the external write until verified completion. A
+// newer mutation cannot commit in that residual window and succeeds afterward.
+func TestPolicyMutationRejectedAfterFeedWrite(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	bob := w.addMember(t, "bob@example.com", RoleWriter)
+	w.reconcile(t)
+
+	// Generation A: turn anonymous pull off.
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, false, w.registry.DefaultStampBatchID); err != nil {
+		t.Fatalf("generation A settings change: %v", err)
+	}
+
+	fired := false
+	rec, err := w.service.NewReconciler()
+	if err != nil {
+		t.Fatalf("new reconciler: %v", err)
+	}
+	rec.now = func() time.Time { return time.Now().UTC() }
+	var supersedeErr error
+	rec.PolicyAfterFeedWrite = func(job PublicationJob) {
+		if fired {
+			return
+		}
+		fired = true
+		_, supersedeErr = w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader)
+	}
+	if err := rec.RunOnce(ctx); err != nil {
+		t.Fatalf("post-write reconcile: %v", err)
+	}
+	if !errors.Is(supersedeErr, errPolicyPublicationInFlight) {
+		t.Fatalf("mutation after feed write but before completion error = %v, want errPolicyPublicationInFlight", supersedeErr)
+	}
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("the first policy must complete while the newer mutation is rejected")
+	}
+
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); err != nil {
+		t.Fatalf("retry demotion: %v", err)
+	}
+	w.reconcile(t)
+	if w.reloadRegistry(t).PolicyPending {
+		t.Fatal("the newest policy must eventually land and clear pending")
+	}
+	after := w.publishedAuthPolicy(t)
+	if containsActor(after.DefaultRepo.Push, ActorForUserID(bob.ID)) {
+		t.Fatalf("superseded generation must not remain authoritative: %v", after.DefaultRepo.Push)
+	}
+}
+
+func TestPolicyMutationCannotCommitDuringExternalFeedWrite(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+
+	bob := w.addMember(t, "bob@example.com", RoleWriter)
+	w.reconcile(t)
+	if _, err := w.service.UpdateRegistrySettings(ctx, w.ownerID, w.registry.ID, false, w.registry.DefaultStampBatchID); err != nil {
+		t.Fatalf("enqueue first policy: %v", err)
+	}
+
+	blocked := &blockingPolicyFeedStore{
+		base: w.feeds, target: authPolicyFeedRef(w.registry),
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	w.service.Publisher.Feeds = blocked
+	w.service.Publisher.FeedsReader = blocked
+
+	reconcileErr := make(chan error, 1)
+	go func() {
+		rec, err := w.service.NewReconciler()
+		if err == nil {
+			err = rec.RunOnce(ctx)
+		}
+		reconcileErr <- err
+	}()
+	select {
+	case <-blocked.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("policy feed write did not start")
+	}
+
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); !errors.Is(err, errPolicyPublicationInFlight) {
+		t.Fatalf("mutation during feed write error = %v, want errPolicyPublicationInFlight", err)
+	}
+	member, err := w.store.FindMembership(ctx, w.registry.ID, bob.ID)
+	if err != nil {
+		t.Fatalf("reload bob membership: %v", err)
+	}
+	if member.Role != RoleWriter {
+		t.Fatalf("rejected mutation committed role %q, want %q", member.Role, RoleWriter)
+	}
+
+	close(blocked.release)
+	if err := <-reconcileErr; err != nil {
+		t.Fatalf("finish first policy: %v", err)
+	}
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); err != nil {
+		t.Fatalf("retry mutation after publication: %v", err)
+	}
+	w.reconcile(t)
+	if containsActor(w.publishedAuthPolicy(t).DefaultRepo.Push, ActorForUserID(bob.ID)) {
+		t.Fatal("retried demotion did not become authoritative")
 	}
 }

@@ -1,18 +1,21 @@
 package controlplane
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
-// TestCapabilitiesForRole pins the exact capability matrix: admin all five,
-// maintainer pull/push/create-repo, writer pull/push, reader pull, and every
-// unknown/legacy role fails closed with zero capabilities.
+// TestCapabilitiesForRole pins the exact capability matrix: admin all six,
+// maintainer pull/push/manage-repositories, writer pull/push, reader pull, and
+// every unknown/legacy role fails closed with zero capabilities.
 func TestCapabilitiesForRole(t *testing.T) {
 	cases := []struct {
 		role string
 		want Capabilities
 		ok   bool
 	}{
-		{RoleAdmin, Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true, CanManageMembers: true, CanTopUp: true}, true},
-		{RoleMaintainer, Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true}, true},
+		{RoleAdmin, Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true}, true},
+		{RoleMaintainer, Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true}, true},
 		{RoleWriter, Capabilities{CanPull: true, CanPush: true}, true},
 		{RoleReader, Capabilities{CanPull: true}, true},
 		{"owner", Capabilities{}, false},
@@ -29,6 +32,37 @@ func TestCapabilitiesForRole(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("CapabilitiesForRole(%q) = %+v, want %+v", tc.role, got, tc.want)
 		}
+	}
+}
+
+// TestCapabilitiesFrozenJSONContract pins the exact frozen-contract JSON names
+// and shape of Capabilities. The wire vocabulary is canPull, canPush,
+// canManageRepositories, canManageStorage, canManageMembers, canManageSettings;
+// a renamed, missing, or extra field is a contract break.
+func TestCapabilitiesFrozenJSONContract(t *testing.T) {
+	t.Parallel()
+
+	raw, err := json.Marshal(Capabilities{
+		CanPull: true, CanPush: true, CanManageRepositories: true,
+		CanManageStorage: true, CanManageMembers: true, CanManageSettings: true,
+	})
+	if err != nil {
+		t.Fatalf("marshal capabilities: %v", err)
+	}
+	want := `{"canPull":true,"canPush":true,"canManageRepositories":true,"canManageStorage":true,"canManageMembers":true,"canManageSettings":true}`
+	if string(raw) != want {
+		t.Fatalf("capabilities JSON = %s, want %s", raw, want)
+	}
+
+	// The zero value serializes every capability explicitly (no omitempty), so a
+	// consumer never has to treat an absent field as false.
+	zero, err := json.Marshal(Capabilities{})
+	if err != nil {
+		t.Fatalf("marshal zero capabilities: %v", err)
+	}
+	wantZero := `{"canPull":false,"canPush":false,"canManageRepositories":false,"canManageStorage":false,"canManageMembers":false,"canManageSettings":false}`
+	if string(zero) != wantZero {
+		t.Fatalf("zero capabilities JSON = %s, want %s", zero, wantZero)
 	}
 }
 

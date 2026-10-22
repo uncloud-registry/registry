@@ -48,6 +48,16 @@ type Reconciler struct {
 	// now is an injectable clock for determinism in tests. Zero means
 	// time.Now().UTC().
 	now func() time.Time
+
+	// PolicyBeforeFence is a TEST-ONLY hook invoked after stage 1 and
+	// immediately before the generation fence check, so a deterministic
+	// cross-worker race can supersede a policy job's generation exactly at that
+	// boundary. Production code never sets it.
+	PolicyBeforeFence func(job PublicationJob)
+	// PolicyAfterFeedWrite is a TEST-ONLY hook invoked immediately after the
+	// external feed write and before the post-write supersede settle. Production
+	// code never sets it.
+	PolicyAfterFeedWrite func(job PublicationJob)
 }
 
 // Default reconciler tuning (bounded, worker-friendly, crash-safe).
@@ -237,6 +247,9 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 			return r.failRetryable(ctx, job, worker, now, "upload failed")
 		}
 		if err := r.Store.SetPublicationObjectRef(ctx, job.ID, worker, ref); err != nil {
+			if errors.Is(err, errLostClaim) {
+				return r.settleSuperseded(ctx, job, now)
+			}
 			return fmt.Errorf("reconcile: persist object ref: %w", err)
 		}
 		job.ObjectRef = ref
@@ -256,6 +269,23 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 		return nil
 	}
 
+	// Generation fence — the durable claim/generation check that MUST precede
+	// the external feed write. A coalesced policy enqueue bumps the job's
+	// generation and revokes its claim, so a worker holding an older generation
+	// can never publish stale authorization after a replacement was enqueued:
+	// it settles the job (re-enqueuing the CURRENT payload) and stops before any
+	// feed write.
+	if r.PolicyBeforeFence != nil {
+		r.PolicyBeforeFence(job)
+	}
+	fenced, err := r.Store.PublicationJobFenced(ctx, job.ID, worker, job.Generation)
+	if err != nil {
+		return fmt.Errorf("reconcile: fence publication job: %w", err)
+	}
+	if !fenced {
+		return r.settleSuperseded(ctx, job, now)
+	}
+
 	// Stage 2 — publish the feed pointing at the uploaded object. Skip when
 	// the feed ref is already persisted. The registry's default stamp batch is
 	// the exact postage batch that also stamped the uploaded object.
@@ -268,9 +298,25 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 			return r.failRetryable(ctx, job, worker, now, "feed update failed")
 		}
 		if err := r.Store.SetPublicationFeedRef(ctx, job.ID, worker, feed); err != nil {
+			if errors.Is(err, errLostClaim) {
+				return r.settleSuperseded(ctx, job, now)
+			}
 			return fmt.Errorf("reconcile: persist feed ref: %w", err)
 		}
 		job.FeedRef = feed
+	}
+
+	// Post-write settle: if a coalesce superseded this generation during the
+	// feed write, re-enqueue the CURRENT payload (repairing any stale write) and
+	// stop; the outbox republishes the newest policy. A no-op when the
+	// generation is unchanged.
+	if r.PolicyAfterFeedWrite != nil {
+		r.PolicyAfterFeedWrite(job)
+	}
+	if reset, err := r.Store.SettleSupersededPublicationJob(ctx, job.ID, job.Generation, now); err != nil {
+		return fmt.Errorf("reconcile: settle superseded: %w", err)
+	} else if reset {
+		return nil
 	}
 
 	// Revalidate immediately before the verified read-back/completion path. The
@@ -385,6 +431,17 @@ func (r *Reconciler) stillEligible(ctx context.Context, registryID int64) (bool,
 		return false, fmt.Errorf("reconcile: reload registry %d: %w", registryID, err)
 	}
 	return registryJobEligible(reg), nil
+}
+
+// settleSuperseded re-enqueues the current payload of a job whose generation
+// was superseded (or whose claim was lost) during an external write, so the
+// newest policy is republished by a later pass. It never returns a fatal error
+// for a legitimate lost claim.
+func (r *Reconciler) settleSuperseded(ctx context.Context, job PublicationJob, now time.Time) error {
+	if _, err := r.Store.SettleSupersededPublicationJob(ctx, job.ID, job.Generation, now); err != nil {
+		return fmt.Errorf("reconcile: settle superseded: %w", err)
+	}
+	return nil
 }
 
 // failRetryable records a retryable failure with a sanitized LastError (a

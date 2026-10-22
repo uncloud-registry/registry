@@ -21,22 +21,29 @@ const (
 
 // Capabilities is the pure, derived authorization view of a role. It is not
 // persisted: the role is the single durable authority, and capabilities are
-// always recomputed from it so the two can never drift.
+// always recomputed from it so the two can never drift. Its JSON shape is the
+// frozen-contract vocabulary, so it never renames or omits a field.
 type Capabilities struct {
-	CanPull, CanPush, CanCreateRepo, CanManageMembers, CanTopUp bool
+	CanPull               bool `json:"canPull"`
+	CanPush               bool `json:"canPush"`
+	CanManageRepositories bool `json:"canManageRepositories"`
+	CanManageStorage      bool `json:"canManageStorage"`
+	CanManageMembers      bool `json:"canManageMembers"`
+	CanManageSettings     bool `json:"canManageSettings"`
 }
 
-// Capability names one of the five registry capabilities. It exists so
-// service authorization is expressed as a capability check against a role,
-// never as a raw role-string comparison scattered through the handlers.
+// Capability names one of the six registry capabilities. It exists so service
+// authorization is expressed as a capability check against a role, never as a
+// raw role-string comparison scattered through the handlers.
 type Capability int
 
 const (
 	CapPull Capability = iota
 	CapPush
-	CapCreateRepo
+	CapManageRepositories
+	CapManageStorage
 	CapManageMembers
-	CapTopUp
+	CapManageSettings
 )
 
 // Has reports whether this capability set grants cap.
@@ -46,12 +53,14 @@ func (c Capabilities) Has(cap Capability) bool {
 		return c.CanPull
 	case CapPush:
 		return c.CanPush
-	case CapCreateRepo:
-		return c.CanCreateRepo
+	case CapManageRepositories:
+		return c.CanManageRepositories
+	case CapManageStorage:
+		return c.CanManageStorage
 	case CapManageMembers:
 		return c.CanManageMembers
-	case CapTopUp:
-		return c.CanTopUp
+	case CapManageSettings:
+		return c.CanManageSettings
 	default:
 		return false
 	}
@@ -118,9 +127,9 @@ func policyActors(actors []memberActor, anonymousPull bool) (pull, push []string
 func CapabilitiesForRole(role string) (Capabilities, bool) {
 	switch role {
 	case RoleAdmin:
-		return Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true, CanManageMembers: true, CanTopUp: true}, true
+		return Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true, CanManageStorage: true, CanManageMembers: true, CanManageSettings: true}, true
 	case RoleMaintainer:
-		return Capabilities{CanPull: true, CanPush: true, CanCreateRepo: true}, true
+		return Capabilities{CanPull: true, CanPush: true, CanManageRepositories: true}, true
 	case RoleWriter:
 		return Capabilities{CanPull: true, CanPush: true}, true
 	case RoleReader:

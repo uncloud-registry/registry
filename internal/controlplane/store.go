@@ -20,6 +20,8 @@ import (
 // never sets it, so with a nil gate behaviour is unchanged.
 var writeGateTestOverride sync.Locker
 
+var errPolicyPublicationInFlight = errors.New("controlplane: policy publication in flight")
+
 type Store struct {
 	DB *sql.DB
 	// WriteGate, when non-nil, serialises EVERY write transaction on this
@@ -52,6 +54,13 @@ type Store struct {
 	// prove a committed owner/plaintext change is observed transactionally.
 	// Production code never sets it.
 	migrateRowHook func(id int64)
+	// settingsEnqueueHook is a TEST-ONLY deterministic hook invoked INSIDE the
+	// settings-mutation transaction, after the settings UPDATE and before the
+	// coalesced policy enqueue. A non-nil error rolls the whole transaction
+	// back, so a test can prove the settings mutation and its policy jobs share
+	// one atomic transaction (no settings-committed-without-work gap).
+	// Production code never sets it.
+	settingsEnqueueHook func() error
 	// now is a TEST-ONLY injectable clock used by every invite-expiry and
 	// revocation timestamp decision (nowUTC). Production code never sets it,
 	// so time.Now().UTC() applies everywhere.
@@ -828,19 +837,24 @@ func (s *Store) FindRegistryByHost(ctx context.Context, host string) (Registry, 
 	return registry, nil
 }
 
-// UpdateRegistrySettings mutates anonymous_pull / default_stamp_batch_id ONLY
-// when the registry is fully provisioned (provisioning_state == ready). The
-// guard is a conditional UPDATE inside a BEGIN IMMEDIATE write transaction, so
-// it is race-safe relative to the reconciler's final provisioning→ready
-// transition: the two coordinators serialize on the SQLite write lock, and if
-// the registry is still 'provisioning' (or the reconciler has not yet
-// committed ready) the settings row is left untouched — the whole point of
-// the gate is that a stale provisioning jobs pass must never later overwrite
-// a newer policy published from settings. On rejection nothing is mutated and
-// the typed errRegistryNotReady is returned so the caller can map it to a
-// clear, safe API/UI response (and its publisher is never invoked). A
-// nonexistent registry still returns sql.ErrNoRows exactly as before.
-func (s *Store) UpdateRegistrySettings(ctx context.Context, registryID int64, anonymousPull bool, defaultStampBatchID string) (Registry, error) {
+// UpdateRegistrySettingsAndEnqueuePolicy mutates anonymous_pull /
+// default_stamp_batch_id ONLY when the registry is fully provisioned
+// (provisioning_state == ready) AND, in the SAME transaction, coalesces the
+// auth+stamp policy update and sets policy_pending. The guard is a conditional
+// UPDATE inside a BEGIN IMMEDIATE write transaction, so it is race-safe
+// relative to the reconciler's final provisioning→ready transition: the two
+// coordinators serialize on the SQLite write lock, and if the registry is still
+// 'provisioning' (or the reconciler has not yet committed ready) the settings
+// row is left untouched — the whole point of the gate is that a stale
+// provisioning jobs pass must never later overwrite a newer policy published
+// from settings. On rejection nothing is mutated and the typed errRegistryNotReady
+// is returned so the caller can map it to a clear, safe API/UI response (and
+// its publisher is never invoked). A nonexistent registry still returns
+// sql.ErrNoRows exactly as before. Because the mutation and its policy jobs
+// share one transaction, a crash or enqueue failure can never commit a settings
+// change with no outstanding policy work.
+func (s *Store) UpdateRegistrySettingsAndEnqueuePolicy(ctx context.Context, registryID int64, anonymousPull bool, defaultStampBatchID string) (Registry, error) {
+	now := s.nowUTC()
 	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `update registries set anonymous_pull = ?, default_stamp_batch_id = ? where id = ? and provisioning_state = 'ready'`,
 			boolToInt(anonymousPull), defaultStampBatchID, registryID)
@@ -851,19 +865,27 @@ func (s *Store) UpdateRegistrySettings(ctx context.Context, registryID int64, an
 		if err != nil {
 			return err
 		}
-		if n == 1 {
-			return nil
+		if n != 1 {
+			// Nothing changed: either the registry does not exist or it is not
+			// ready yet. Distinguish so the two callers get the right story.
+			var exists int
+			if err := c.QueryRowContext(ctx, `select count(*) from registries where id = ?`, registryID).Scan(&exists); err != nil {
+				return err
+			}
+			if exists == 0 {
+				return sql.ErrNoRows
+			}
+			return errRegistryNotReady
 		}
-		// Nothing changed: either the registry does not exist or it is not
-		// ready yet. Distinguish so the two callers get the right story.
-		var exists int
-		if err := c.QueryRowContext(ctx, `select count(*) from registries where id = ?`, registryID).Scan(&exists); err != nil {
-			return err
+		if s.settingsEnqueueHook != nil {
+			if err := s.settingsEnqueueHook(); err != nil {
+				return err
+			}
 		}
-		if exists == 0 {
-			return sql.ErrNoRows
-		}
-		return errRegistryNotReady
+		// The settings mutation and its coalesced policy update commit or roll
+		// back together: there is never a committed settings change with no
+		// outstanding policy work.
+		return s.enqueuePolicyUpdateTx(ctx, c, registryID, now)
 	})
 	if err != nil {
 		return Registry{}, err
@@ -1125,11 +1147,12 @@ func (s *Store) mergeMembershipTx(ctx context.Context, q execQuerier, registryID
 		return err
 	default:
 		// Senior memberships (admin/maintainer) are never downgraded by an
-		// invite acceptance. Otherwise the merged grant is the OR of the
-		// existing and invited capabilities, and the role is re-derived from
-		// that OR so the role/flag projection always holds (an existing writer
-		// accepting a read invite stays a writer).
-		if existingRole == RoleAdmin || existingRole == RoleMaintainer {
+		// invite acceptance: any role that grants CapManageRepositories is
+		// preserved. Otherwise the merged grant is the OR of the existing and
+		// invited capabilities, and the role is re-derived from that OR so the
+		// role/flag projection always holds (an existing writer accepting a
+		// read invite stays a writer).
+		if existingCaps, _ := CapabilitiesForRole(existingRole); existingCaps.Has(CapManageRepositories) {
 			return nil
 		}
 		mergedPull := existingPull == 1 || canPull
@@ -1228,23 +1251,37 @@ func listMembershipSubjectsTx(ctx context.Context, q execQuerier, registryID int
 	return subjects, rows.Err()
 }
 
-// enqueuePolicyUpdateTx coalesces the auth and stamp policy documents for a
-// registry into its two canonical publication rows and marks policy_pending.
-// It MUST run inside the write transaction that performed the membership or
-// settings change, so the durable role and the outstanding policy update are
+// enqueuePolicyUpdateTx coalesces the required policy documents for a registry
+// into their canonical publication rows and marks policy_pending. It MUST run
+// inside the write transaction that performed the membership or settings
+// change, so the durable role/settings and the outstanding policy update are
 // never inconsistent. The unique(registry_id, kind) row is the coalescing
 // point: the previous verified refs are cleared and the latest canonical
 // payload is staged for the outbox. Nothing is published here.
+//
+// The AUTH job is always required. The STAMP job is required only when the
+// registry has a management batch: an empty resulting batch has no stamp policy
+// to publish (the document schema requires a non-empty batchID), so any stale
+// stamp row is removed and the auth update still lands. policy_pending is set
+// so the outbox publishes and clears it once every REQUIRED job is verified.
 func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registryID int64, now time.Time) error {
 	var reg Registry
 	if err := scanRegistryRow(c.QueryRowContext(ctx, `select `+registryColumns+` from registries where id = ?`, registryID), &reg); err != nil {
 		return err
 	}
-	// A registry with no purchased management batch has no stamp policy to
-	// publish yet: the bootstrap publication performed at purchase time loads
-	// the current memberships, so there is nothing to enqueue here.
-	if reg.DefaultStampBatchID == "" {
-		return nil
+	// A claimed policy row is the durable exclusion around its external feed
+	// write. Do not commit a newer role/settings mutation while that older
+	// writer can still land: rolling this transaction back preserves the exact
+	// policy inputs currently being published. The caller may retry once the
+	// claimed publication completes or returns to pending.
+	var claimed int
+	if err := c.QueryRowContext(ctx, `select count(*) from registry_publication_jobs
+		where registry_id = ? and kind in (?, ?) and state = 'claimed'`,
+		registryID, PublicationKindAuth, PublicationKindStamp).Scan(&claimed); err != nil {
+		return err
+	}
+	if claimed != 0 {
+		return errPolicyPublicationInFlight
 	}
 	subjects, err := listMembershipSubjectsTx(ctx, c, registryID)
 	if err != nil {
@@ -1254,18 +1291,30 @@ func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registry
 	if err != nil {
 		return err
 	}
-	stampPayload, err := canonicalJSON(buildStampPolicyDocument(reg, subjects))
-	if err != nil {
-		return err
-	}
-	nowNanos := timeToNanos(now.UTC())
-	for _, job := range []struct {
+	jobs := []struct {
 		kind    string
 		payload []byte
 	}{
 		{PublicationKindAuth, authPayload},
-		{PublicationKindStamp, stampPayload},
-	} {
+	}
+	if reg.DefaultStampBatchID != "" {
+		stampPayload, err := canonicalJSON(buildStampPolicyDocument(reg, subjects))
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, struct {
+			kind    string
+			payload []byte
+		}{PublicationKindStamp, stampPayload})
+	} else {
+		// No management batch: there is no stamp policy to publish, so a stale
+		// stamp row must not linger and block or falsely satisfy verification.
+		if _, err := c.ExecContext(ctx, `delete from registry_publication_jobs where registry_id = ? and kind = ?`, registryID, PublicationKindStamp); err != nil {
+			return err
+		}
+	}
+	nowNanos := timeToNanos(now.UTC())
+	for _, job := range jobs {
 		if _, err := c.ExecContext(ctx, `insert into registry_publication_jobs
 			(registry_id, kind, state, payload_json, object_ref, feed_ref, attempts, next_attempt_at, claimed_by, claimed_until, last_error, created_at, completed_at)
 			values (?, ?, ?, ?, '', '', 0, ?, '', null, '', ?, null)
@@ -1279,7 +1328,8 @@ func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registry
 				claimed_by = '',
 				claimed_until = null,
 				last_error = '',
-				completed_at = null`,
+				completed_at = null,
+				generation = generation + 1`,
 			registryID, job.kind, PublicationStatePending, string(job.payload), nowNanos, nowNanos); err != nil {
 			return err
 		}
@@ -1395,10 +1445,26 @@ func (s *Store) UpdateMembershipPermissionsAndEnqueuePolicy(ctx context.Context,
 	})
 }
 
-// RegistryPolicyJobsVerified reports whether BOTH canonical policy jobs (auth
-// and stamp) for a registry are in the verified succeeded state.
+// RegistryPolicyJobsVerified reports whether every REQUIRED canonical policy
+// job for a registry is in the verified succeeded state. The auth job is always
+// required; the stamp job is required only when the registry has a management
+// batch. An extra stamp row on a batch-less registry never counts.
 func (s *Store) RegistryPolicyJobsVerified(ctx context.Context, registryID int64) (bool, error) {
+	var batch string
+	if err := s.DB.QueryRowContext(ctx, `select default_stamp_batch_id from registries where id = ?`, registryID).Scan(&batch); err != nil {
+		return false, err
+	}
 	var total, succeeded int
+	if batch == "" {
+		if err := s.DB.QueryRowContext(ctx, `select count(*),
+				coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
+			from registry_publication_jobs
+			where registry_id = ? and kind = ?`,
+			registryID, PublicationKindAuth).Scan(&total, &succeeded); err != nil {
+			return false, err
+		}
+		return total == 1 && succeeded == 1, nil
+	}
 	if err := s.DB.QueryRowContext(ctx, `select count(*),
 			coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
 		from registry_publication_jobs
@@ -1409,14 +1475,27 @@ func (s *Store) RegistryPolicyJobsVerified(ctx context.Context, registryID int64
 	return total == 2 && succeeded == 2, nil
 }
 
-// ClearRegistryPolicyPending clears policy_pending only when BOTH policy jobs
-// are verified succeeded, so the flag can never clear early.
+// ClearRegistryPolicyPending clears policy_pending only when every REQUIRED
+// policy job is verified succeeded, so the flag can never clear early. The
+// required set is auth plus stamp-iff-a-management-batch, evaluated atomically
+// against the registry's own current batch inside the UPDATE.
 func (s *Store) ClearRegistryPolicyPending(ctx context.Context, registryID int64) error {
 	_, err := s.DB.ExecContext(ctx, `update registries set policy_pending = 0
-		where id = ? and (
-			select count(*) from registry_publication_jobs
-			where registry_id = ? and kind in (?, ?) and state = 'succeeded'
-		) = 2`, registryID, registryID, PublicationKindAuth, PublicationKindStamp)
+		where id = ? and policy_pending = 1 and (
+			(default_stamp_batch_id = ''
+				and (select count(*) from registry_publication_jobs
+					where registry_id = registries.id and kind = ? and state = 'succeeded') = 1
+				and (select count(*) from registry_publication_jobs
+					where registry_id = registries.id and kind in (?, ?)) = 1)
+			or
+			(default_stamp_batch_id <> ''
+				and (select count(*) from registry_publication_jobs
+					where registry_id = registries.id and kind in (?, ?) and state = 'succeeded') = 2
+				and (select count(*) from registry_publication_jobs
+					where registry_id = registries.id and kind in (?, ?)) = 2)
+		)`, registryID,
+		PublicationKindAuth, PublicationKindAuth, PublicationKindStamp,
+		PublicationKindAuth, PublicationKindStamp, PublicationKindAuth, PublicationKindStamp)
 	return err
 }
 

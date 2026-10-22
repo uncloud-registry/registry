@@ -153,12 +153,17 @@ type PublicationJob struct {
 	LastError    string
 	CreatedAt    time.Time
 	CompletedAt  *time.Time
+	// Generation is the coalescing fence: it starts at 0 for a bootstrap job
+	// and is bumped by every coalesced policy enqueue. A worker that claimed
+	// generation g must verify the job still carries g before its external feed
+	// update, and must re-enqueue the CURRENT payload if it does not.
+	Generation int64
 }
 
 // publicationJobColumns is the canonical read column list for
 // registry_publication_jobs.
 const publicationJobColumns = `id, registry_id, kind, state, payload_json, object_ref, feed_ref,
-	attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at`
+	attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at, generation`
 
 // Timestamps in registry_publication_jobs are stored as bounded INTEGER Unix
 // NANOSECONDS (migration 8), because SQLite cannot robustly validate a
@@ -215,7 +220,7 @@ func scanPublicationJob(s scanRow, job *PublicationJob) error {
 	var payload []byte
 	if err := s.Scan(&job.ID, &job.RegistryID, &job.Kind, &job.State, &payload,
 		&job.ObjectRef, &job.FeedRef, &job.Attempts, &nextAttemptNanos, &claimedUntil,
-		&job.ClaimedBy, &job.LastError, &createdAtNanos, &completedAt); err != nil {
+		&job.ClaimedBy, &job.LastError, &createdAtNanos, &completedAt, &job.Generation); err != nil {
 		return err
 	}
 	job.PayloadJSON = payload
@@ -439,6 +444,55 @@ func (s *Store) CompletePublicationJob(ctx context.Context, jobID int64, worker 
 		 where id = ? and state = 'claimed' and claimed_by = ?`, timeToNanos(now))
 }
 
+// PublicationJobFenced reports whether worker still owns generation generation
+// of the job. It is the durable generation/claim fence that MUST be checked
+// immediately before a job's external feed write: a coalesced policy enqueue
+// bumps the job's generation and revokes the claim, so a worker holding an
+// older generation can never publish stale authorization after a replacement
+// was enqueued.
+func (s *Store) PublicationJobFenced(ctx context.Context, jobID int64, worker string, generation int64) (bool, error) {
+	var n int
+	if err := s.DB.QueryRowContext(ctx, `select count(*) from registry_publication_jobs
+		where id = ? and state = 'claimed' and claimed_by = ? and generation = ?`,
+		jobID, worker, generation).Scan(&n); err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// SettleSupersededPublicationJob is the post-write half of the generation
+// fence. If the job's generation advanced past staleGeneration (or its claim
+// was lost) while an external feed write was in flight, it atomically bumps the
+// generation and resets the job to pending with cleared refs so the outbox
+// republishes the CURRENT payload — repairing any stale write and guaranteeing
+// the newest policy becomes authoritative. It is a no-op (returns false) when
+// the job still carries staleGeneration. The payload_json is never changed
+// here: only the coalescing enqueue may replace it.
+func (s *Store) SettleSupersededPublicationJob(ctx context.Context, jobID int64, staleGeneration int64, now time.Time) (bool, error) {
+	var reset bool
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		res, err := c.ExecContext(ctx, `update registry_publication_jobs
+			set generation = generation + 1, state = 'pending', object_ref = '', feed_ref = '',
+				attempts = 0, next_attempt_at = ?, claimed_by = '', claimed_until = null,
+				last_error = '', completed_at = null
+			where id = ? and generation <> ?`,
+			timeToNanos(now.UTC()), jobID, staleGeneration)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		reset = n == 1
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return reset, nil
+}
+
 // CompleteRepoIndexPublicationJob atomically confirms the bootstrap
 // repo-index head and completes that exact claimed job in one write
 // transaction. Every identity is checked inside the transaction: job id,
@@ -527,9 +581,23 @@ func (s *Store) FailPublicationJob(ctx context.Context, jobID int64, worker stri
 			}
 			return err
 		}
+		// The bounded terminal rule applies to BOOTSTRAP publication only: a
+		// registry still in 'publishing' that exhausts attempts is terminally
+		// failed and its siblings cancelled. A READY registry's coalesced policy
+		// update must remain durably retryable forever — it can never be allowed
+		// to strand policy_pending with automatic retries stopped.
+		var registryState string
+		if err := c.QueryRowContext(ctx, `select provisioning_state from registries where id = ?`, registryID).Scan(&registryState); err != nil {
+			return err
+		}
 		newAttempts := attempts + 1
+		// The jobs CHECK bounds attempts at 1024; a durably retryable policy job
+		// saturates there rather than ever violating the schema.
+		if newAttempts > 1024 {
+			newAttempts = 1024
+		}
 		state := PublicationStatePending
-		if maxAttempts > 0 && newAttempts >= maxAttempts {
+		if maxAttempts > 0 && newAttempts >= maxAttempts && registryState == ProvisioningStateProvisioning {
 			state = PublicationStateFailed
 			terminal = true
 		}

@@ -324,7 +324,7 @@ func (s *Service) GetRegistryDashboard(ctx context.Context, userID int64, regist
 }
 
 func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, registryID int64, anonymousPull bool, defaultStampBatchID string) (RegistryDashboard, error) {
-	if _, err := s.requireRegistryAdmin(ctx, userID, registryID); err != nil {
+	if _, err := s.requireCapability(ctx, userID, registryID, CapManageSettings); err != nil {
 		return RegistryDashboard{}, err
 	}
 	// A postage batch may only be set by the registry that owns it. The check
@@ -335,16 +335,15 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 			return RegistryDashboard{}, errBatchNotOwned
 		}
 	}
-	if _, err := s.Store.UpdateRegistrySettings(ctx, registryID, anonymousPull, defaultStampBatchID); err != nil {
+	if _, err := s.Store.UpdateRegistrySettingsAndEnqueuePolicy(ctx, registryID, anonymousPull, defaultStampBatchID); err != nil {
 		return RegistryDashboard{}, err
 	}
 	// Settings change the auth/stamp policy inputs (anonymous pull, default
 	// batch). Publication is NEVER performed inline from the request: the
-	// coalesced policy update is enqueued transactionally and published by the
-	// verified outbox, keeping the request path free of network writes.
-	if err := s.Store.EnqueueRegistryPolicyUpdate(ctx, registryID); err != nil {
-		return RegistryDashboard{}, err
-	}
+	// settings mutation and its coalesced policy update commit in ONE store
+	// transaction and are published by the verified outbox, keeping the request
+	// path free of network writes and free of a committed-settings-without-work
+	// gap.
 	return s.GetRegistryDashboard(ctx, userID, registryID)
 }
 
@@ -437,8 +436,8 @@ func (s *Service) RevokeInvite(ctx context.Context, callerUserID int64, registry
 	return s.Store.RevokeInvite(ctx, registryID, inviteID)
 }
 
-func (s *Service) requireRegistryAdmin(ctx context.Context, userID int64, registryID int64) (Registry, error) {
-	ok, err := s.AuthorizeCapability(ctx, userID, registryID, CapManageMembers)
+func (s *Service) requireCapability(ctx context.Context, userID int64, registryID int64, cap Capability) (Registry, error) {
+	ok, err := s.AuthorizeCapability(ctx, userID, registryID, cap)
 	if err != nil {
 		return Registry{}, err
 	}
@@ -506,7 +505,7 @@ func (s *Service) RemoveMember(ctx context.Context, callerUserID int64, registry
 }
 
 func (s *Service) UpdateCollaboratorPermissions(ctx context.Context, userID int64, registryID int64, updates []Membership) (RegistryDashboard, error) {
-	if _, err := s.requireRegistryAdmin(ctx, userID, registryID); err != nil {
+	if _, err := s.requireCapability(ctx, userID, registryID, CapManageMembers); err != nil {
 		return RegistryDashboard{}, err
 	}
 	current, err := s.Store.ListMembershipsForRegistry(ctx, registryID)
@@ -524,7 +523,7 @@ func (s *Service) UpdateCollaboratorPermissions(ctx context.Context, userID int6
 		if !ok {
 			return RegistryDashboard{}, fmt.Errorf("unknown collaborator %d", update.UserID)
 		}
-		if existing.Role == RoleAdmin {
+		if existingCaps, _ := CapabilitiesForRole(existing.Role); existingCaps.Has(CapManageMembers) {
 			continue
 		}
 		update.RegistryID = registryID
@@ -701,7 +700,10 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 		if !errors.Is(err, sql.ErrNoRows) {
 			return "", &classifiedFailure{cause: causeDatastore, class: tokenClassBackend}
 		}
-		// No membership: only anonymous pull is possible.
+		// No membership: push is always forbidden and pull is allowed only when
+		// anonymous pull is enabled. The subject is STILL the authenticated
+		// user identity — an authenticated caller is never issued the
+		// anonymous actor; only the separate unauthenticated path may.
 		for _, a := range actions {
 			if a == auth.ActionPush {
 				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
@@ -710,7 +712,7 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
 			}
 		}
-		return s.classifiedIssue(host, "anonymous", repository, actions)
+		return s.classifiedIssue(host, ActorForUserID(user.ID), repository, actions)
 	}
 
 	// Capabilities are the SOLE authorization source: the token subject is the

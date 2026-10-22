@@ -1690,6 +1690,11 @@ const hardenedV8PublicationJobsTableSQL = `CREATE TABLE %s (
 func hardenedV22PublicationJobsTableSQL(name string) string {
 	sql := fmt.Sprintf(hardenedV8PublicationJobsTableSQL, name)
 	sql = strings.Replace(sql, "kind in ('auth','stamp')", "kind in ('auth','stamp','repo-index')", 1)
+	// A monotonic generation fences coalesced policy updates: each enqueue bumps
+	// it, so a worker that claimed an older generation can prove (before and
+	// after its external feed write) that its payload has been superseded.
+	sql = strings.Replace(sql, "unique (registry_id, kind),",
+		"generation integer not null default 0 check (typeof(generation) = 'integer' and generation >= 0),\n\tunique (registry_id, kind),", 1)
 	repoArm := `(kind = 'repo-index'
 					and json_type(payload_json, '$.version') IS 'integer'
 					and json_extract(payload_json, '$.version') = 1
@@ -2799,9 +2804,9 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 	}
 	if _, err := tx.ExecContext(ctx, `insert into registry_publication_jobs_new
 		(id, registry_id, kind, state, payload_json, object_ref, feed_ref,
-		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at)
+		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at, generation)
 		select id, registry_id, kind, state, payload_json, object_ref, feed_ref,
-		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at
+		 attempts, next_attempt_at, claimed_until, claimed_by, last_error, created_at, completed_at, 0
 		from registry_publication_jobs order by id asc`); err != nil {
 		return fmt.Errorf("migration 22: copy v21 jobs: %w", err)
 	}

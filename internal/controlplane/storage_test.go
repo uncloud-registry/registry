@@ -517,7 +517,11 @@ func TestCreateDedicatedRepositoryRenewsNameClaimDuringSlowPurchase(t *testing.T
 	svc.StorageNow = now
 	svc.RepoIndex.Now = now
 	svc.repoNameClaimLease = 60 * time.Millisecond
-	svc.repoNameClaimRenewInterval = 10 * time.Millisecond
+	// Keep the real-time heartbeat comfortably outside the duration of the
+	// competing DB probe. The injected clock advances the lease boundary; a
+	// rapid ticker would only create unrelated SQLite writer contention under
+	// race instrumentation.
+	svc.repoNameClaimRenewInterval = 2 * time.Second
 	renewed := make(chan struct{}, 1)
 	svc.StorageAfterRepoClaimRenew = func() {
 		select {
@@ -546,7 +550,7 @@ func TestCreateDedicatedRepositoryRenewsNameClaimDuringSlowPurchase(t *testing.T
 	advance(40 * time.Millisecond)
 	select {
 	case <-renewed:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("repository-name claim was not renewed")
 	}
 	advance(30 * time.Millisecond)
