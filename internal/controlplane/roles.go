@@ -1,5 +1,12 @@
 package controlplane
 
+import (
+	"sort"
+	"strconv"
+
+	"github.com/uncloud-registry/registry/internal/auth"
+)
+
 // Role vocabulary. The canonical roles are the ONLY role values persisted
 // after migration 22; every legacy role string ("owner", "member", ...) is
 // projected onto one of these at the write boundary and by the migration
@@ -17,6 +24,93 @@ const (
 // always recomputed from it so the two can never drift.
 type Capabilities struct {
 	CanPull, CanPush, CanCreateRepo, CanManageMembers, CanTopUp bool
+}
+
+// Capability names one of the five registry capabilities. It exists so
+// service authorization is expressed as a capability check against a role,
+// never as a raw role-string comparison scattered through the handlers.
+type Capability int
+
+const (
+	CapPull Capability = iota
+	CapPush
+	CapCreateRepo
+	CapManageMembers
+	CapTopUp
+)
+
+// Has reports whether this capability set grants cap.
+func (c Capabilities) Has(cap Capability) bool {
+	switch cap {
+	case CapPull:
+		return c.CanPull
+	case CapPush:
+		return c.CanPush
+	case CapCreateRepo:
+		return c.CanCreateRepo
+	case CapManageMembers:
+		return c.CanManageMembers
+	case CapTopUp:
+		return c.CanTopUp
+	default:
+		return false
+	}
+}
+
+// ActorForUserID is the stable policy actor identity for a user. Registry
+// tokens and policy documents use exactly this form; no role-derived actor is
+// ever emitted.
+func ActorForUserID(id int64) string {
+	return "user:" + strconv.FormatInt(id, 10)
+}
+
+// PolicyActors derives the auth-policy pull and push actor lists from the
+// registry's memberships. Actors are emitted in stable user-ID order so a
+// recomputed policy document is deterministic. Only members whose role grants
+// the capability appear; an unknown/legacy role fails closed (omitted). The
+// exact auth.AnonymousSubject is prepended to pull only when anonymous pull is
+// enabled.
+func PolicyActors(memberships []Membership, anonymousPull bool) (pull, push []string) {
+	actors := make([]memberActor, 0, len(memberships))
+	for _, membership := range memberships {
+		actors = append(actors, memberActor{userID: membership.UserID, role: membership.Role})
+	}
+	return policyActors(actors, anonymousPull)
+}
+
+// policyActorsForSubjects is the MembershipSubject projection used by the
+// publisher and the outbox payload builders.
+func policyActorsForSubjects(subjects []MembershipSubject, anonymousPull bool) (pull, push []string) {
+	actors := make([]memberActor, 0, len(subjects))
+	for _, subject := range subjects {
+		actors = append(actors, memberActor{userID: subject.UserID, role: subject.Role})
+	}
+	return policyActors(actors, anonymousPull)
+}
+
+type memberActor struct {
+	userID int64
+	role   string
+}
+
+func policyActors(actors []memberActor, anonymousPull bool) (pull, push []string) {
+	sort.Slice(actors, func(i, j int) bool { return actors[i].userID < actors[j].userID })
+	for _, actor := range actors {
+		caps, ok := CapabilitiesForRole(actor.role)
+		if !ok {
+			continue
+		}
+		if caps.CanPull {
+			pull = append(pull, ActorForUserID(actor.userID))
+		}
+		if caps.CanPush {
+			push = append(push, ActorForUserID(actor.userID))
+		}
+	}
+	if anonymousPull {
+		pull = append([]string{auth.AnonymousSubject}, pull...)
+	}
+	return pull, push
 }
 
 // CapabilitiesForRole maps a canonical role to its capability set. Unknown or

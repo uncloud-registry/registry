@@ -407,11 +407,15 @@ func ensureStampBatchRow(ctx context.Context, q execQuerier, registryID int64, c
 }
 
 func ensureBootstrapWork(ctx context.Context, q execQuerier, reg *Registry, now time.Time) error {
-	authPayload, err := canonicalJSON(buildAuthPolicyDocument(*reg, nil))
+	subjects, err := listMembershipSubjectsTx(ctx, q, reg.ID)
 	if err != nil {
 		return err
 	}
-	stampPayload, err := canonicalJSON(buildStampPolicyDocument(*reg, nil))
+	authPayload, err := canonicalJSON(buildAuthPolicyDocument(*reg, subjects))
+	if err != nil {
+		return err
+	}
+	stampPayload, err := canonicalJSON(buildStampPolicyDocument(*reg, subjects))
 	if err != nil {
 		return err
 	}

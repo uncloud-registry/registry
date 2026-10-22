@@ -350,14 +350,16 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 
 	var claimed []PublicationJob
 	err = s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
-		// Only jobs belonging to a registry that is STILL provisioning are
+		// Only jobs belonging to a registry that is STILL provisioning, or a
+		// ready registry with an outstanding coalesced policy update, are
 		// eligible. A registry whose provisioning failed has had its remaining
 		// jobs terminally cancelled by FailPublicationJob; the join here is the
 		// second line of defense so no non-provisioning registry's job is ever
 		// claimed or reclaimed, even if a stray pending/claimed row survives.
 		rows, err := c.QueryContext(ctx, `select j.id from registry_publication_jobs j
 			join registries r on r.id = j.registry_id
-			where r.provisioning_state = 'publishing'
+			where (r.provisioning_state = 'publishing'
+			    or (r.provisioning_state = 'ready' and r.policy_pending = 1))
 			  and ((j.state = 'pending' and j.next_attempt_at <= ?)
 			    or (j.state = 'claimed' and j.claimed_until <= ?))
 			order by j.id asc limit ?`, nowText, nowText, limit)
@@ -382,7 +384,9 @@ func (s *Store) ClaimStalePublicationJobs(ctx context.Context, now time.Time, le
 			res, err := c.ExecContext(ctx, `update registry_publication_jobs
 				set state = 'claimed', claimed_by = ?, claimed_until = ?, last_error = ''
 				where id = ?
-				  and registry_id in (select id from registries where provisioning_state = 'publishing')
+				  and registry_id in (select id from registries
+					where provisioning_state = 'publishing'
+					   or (provisioning_state = 'ready' and policy_pending = 1))
 				  and ((state = 'pending' and next_attempt_at <= ?)
 				    or (state = 'claimed' and claimed_until <= ?))`,
 				worker, untilText, id, nowText, nowText)

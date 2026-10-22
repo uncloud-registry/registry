@@ -174,21 +174,7 @@ func (p Publisher) PublishRawStampPolicy(ctx context.Context, registry Registry,
 }
 
 func (p Publisher) publishAuthPolicy(ctx context.Context, registry Registry, memberships []MembershipSubject) (string, error) {
-	pushActors := []string{"role:write"}
-	pullActors := []string{"role:read", "role:write"}
-	if registry.AnonymousPull {
-		pullActors = append([]string{"anonymous"}, pullActors...)
-	}
-
-	doc := spec.AuthPolicyDocument{
-		Version:       1,
-		DefaultAccess: "deny",
-		DefaultRepo: &spec.RepoAuthPolicyEntry{
-			Pull: pullActors,
-			Push: pushActors,
-		},
-		Repos: map[string]spec.RepoAuthPolicyEntry{},
-	}
+	doc := buildAuthPolicyDocument(registry, memberships)
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return "", fmt.Errorf("marshal auth policy document: %w", err)
@@ -205,14 +191,7 @@ func (p Publisher) publishAuthPolicy(ctx context.Context, registry Registry, mem
 }
 
 func (p Publisher) publishStampPolicy(ctx context.Context, registry Registry, memberships []MembershipSubject) (string, error) {
-	doc := spec.StampPolicyDocument{
-		Version: 1,
-		DefaultPolicy: spec.StampAccessPolicy{
-			BatchID:      registry.DefaultStampBatchID,
-			AllowPushFor: []string{"role:write"},
-		},
-		Repos: map[string]spec.StampAccessPolicy{},
-	}
+	doc := buildStampPolicyDocument(registry, memberships)
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return "", fmt.Errorf("marshal stamp policy document: %w", err)

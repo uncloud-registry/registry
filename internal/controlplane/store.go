@@ -37,8 +37,8 @@ type Store struct {
 	// short and rely on SQLite's busy_timeout; they are not rewritten by the
 	// stamper endpoint task.
 	//
-	// Four of them (CreateRegistry, UpdateMembershipPermissions, the legacy
-	// feed-key migration migrateLegacyFeedKey, and the key re-encryption
+	// Three of them (CreateRegistry, the legacy feed-key migration
+	// migrateLegacyFeedKey, and the key re-encryption
 	// ReencryptRegistryFeedKey) run explicit deferred transactions
 	// (s.DB.BeginTx), so they can hold SQLite's write lock while the stamper
 	// waits in BEGIN IMMEDIATE already holding the gate: a convoy risk
@@ -270,6 +270,7 @@ func waitBackoff(ctx context.Context, attempt int, base, max time.Duration) erro
 type execQuerier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 type User struct {
@@ -1066,6 +1067,12 @@ func (s *Store) AcceptInvite(ctx context.Context, rawToken string, accepting Use
 			if err := s.mergeMembershipTx(ctx, c, invite.RegistryID, invite.Role, invite.CanPull, invite.CanPush, accepting.ID, now); err != nil {
 				return err
 			}
+			// A new membership changes the policy actor set: coalesce the
+			// auth+stamp policy update in the SAME transaction. Nothing is
+			// published inline; the verified outbox does that.
+			if err := s.enqueuePolicyUpdateTx(ctx, c, invite.RegistryID, now); err != nil {
+				return err
+			}
 			invite.Status = "accepted"
 			invite.AcceptedByUserID = &accepting.ID
 			result = invite
@@ -1202,30 +1209,215 @@ func (s *Store) FindInviteByDigest(ctx context.Context, digest []byte) (Invite, 
 	return invite, nil
 }
 
-func (s *Store) UpdateMembershipPermissions(ctx context.Context, registryID int64, updates []Membership) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
+// listMembershipSubjectsTx loads the actor inputs for a registry's policy
+// documents inside an existing transaction, in stable user-ID order.
+func listMembershipSubjectsTx(ctx context.Context, q execQuerier, registryID int64) ([]MembershipSubject, error) {
+	rows, err := q.QueryContext(ctx, `select user_id, role from registry_memberships where registry_id = ? order by user_id asc`, registryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var subjects []MembershipSubject
+	for rows.Next() {
+		var subject MembershipSubject
+		if err := rows.Scan(&subject.UserID, &subject.Role); err != nil {
+			return nil, err
+		}
+		subjects = append(subjects, subject)
+	}
+	return subjects, rows.Err()
+}
+
+// enqueuePolicyUpdateTx coalesces the auth and stamp policy documents for a
+// registry into its two canonical publication rows and marks policy_pending.
+// It MUST run inside the write transaction that performed the membership or
+// settings change, so the durable role and the outstanding policy update are
+// never inconsistent. The unique(registry_id, kind) row is the coalescing
+// point: the previous verified refs are cleared and the latest canonical
+// payload is staged for the outbox. Nothing is published here.
+func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registryID int64, now time.Time) error {
+	var reg Registry
+	if err := scanRegistryRow(c.QueryRowContext(ctx, `select `+registryColumns+` from registries where id = ?`, registryID), &reg); err != nil {
+		return err
+	}
+	// A registry with no purchased management batch has no stamp policy to
+	// publish yet: the bootstrap publication performed at purchase time loads
+	// the current memberships, so there is nothing to enqueue here.
+	if reg.DefaultStampBatchID == "" {
+		return nil
+	}
+	subjects, err := listMembershipSubjectsTx(ctx, c, registryID)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	for _, membership := range updates {
-		// Derive the canonical role from the requested capabilities so the
-		// role/flag projection holds: push => writer (pull+push), otherwise
-		// reader (pull only). The owner/admin rows are filtered out by the
-		// caller; the schema owner-lock trigger is the backstop.
-		role := RoleReader
-		canPull := true
-		canPush := membership.CanPush
-		if canPush {
-			role = RoleWriter
-		}
-		if _, err := tx.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where registry_id = ? and user_id = ?`,
-			role, boolToInt(canPull), boolToInt(canPush), registryID, membership.UserID); err != nil {
+	authPayload, err := canonicalJSON(buildAuthPolicyDocument(reg, subjects))
+	if err != nil {
+		return err
+	}
+	stampPayload, err := canonicalJSON(buildStampPolicyDocument(reg, subjects))
+	if err != nil {
+		return err
+	}
+	nowNanos := timeToNanos(now.UTC())
+	for _, job := range []struct {
+		kind    string
+		payload []byte
+	}{
+		{PublicationKindAuth, authPayload},
+		{PublicationKindStamp, stampPayload},
+	} {
+		if _, err := c.ExecContext(ctx, `insert into registry_publication_jobs
+			(registry_id, kind, state, payload_json, object_ref, feed_ref, attempts, next_attempt_at, claimed_by, claimed_until, last_error, created_at, completed_at)
+			values (?, ?, ?, ?, '', '', 0, ?, '', null, '', ?, null)
+			on conflict(registry_id, kind) do update set
+				state = excluded.state,
+				payload_json = excluded.payload_json,
+				object_ref = '',
+				feed_ref = '',
+				attempts = 0,
+				next_attempt_at = excluded.next_attempt_at,
+				claimed_by = '',
+				claimed_until = null,
+				last_error = '',
+				completed_at = null`,
+			registryID, job.kind, PublicationStatePending, string(job.payload), nowNanos, nowNanos); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	_, err = c.ExecContext(ctx, `update registries set policy_pending = 1 where id = ?`, registryID)
+	return err
+}
+
+// EnqueueRegistryPolicyUpdate coalesces and enqueues the auth+stamp policy
+// update for a registry in one write transaction (used after a settings
+// change). It never publishes inline.
+func (s *Store) EnqueueRegistryPolicyUpdate(ctx context.Context, registryID int64) error {
+	now := s.nowUTC()
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		return s.enqueuePolicyUpdateTx(ctx, c, registryID, now)
+	})
+}
+
+// SetMembershipRoleAndEnqueuePolicy changes a non-owner member's role and
+// coalesces the auth+stamp policy update in the SAME transaction. The owner
+// membership is immutable. Nothing is published inline; the outbox does that.
+func (s *Store) SetMembershipRoleAndEnqueuePolicy(ctx context.Context, registryID int64, targetUserID int64, role string) (Membership, error) {
+	canPull, canPush, ok := legacyFlagProjectionForRole(role)
+	if !ok {
+		return Membership{}, errInvalidRole
+	}
+	now := s.nowUTC()
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var ownerID int64
+		if err := c.QueryRowContext(ctx, `select owner_user_id from registries where id = ?`, registryID).Scan(&ownerID); err != nil {
+			return err
+		}
+		if targetUserID == ownerID {
+			return errOwnerMembershipImmutable
+		}
+		res, err := c.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where registry_id = ? and user_id = ?`,
+			role, boolToInt(canPull), boolToInt(canPush), registryID, targetUserID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return sql.ErrNoRows
+		}
+		return s.enqueuePolicyUpdateTx(ctx, c, registryID, now)
+	})
+	if err != nil {
+		return Membership{}, err
+	}
+	return s.FindMembership(ctx, registryID, targetUserID)
+}
+
+// RemoveMembershipAndEnqueuePolicy deletes a non-owner member and coalesces the
+// auth+stamp policy update in the SAME transaction. The owner membership can
+// never be removed. Nothing is published inline.
+func (s *Store) RemoveMembershipAndEnqueuePolicy(ctx context.Context, registryID int64, targetUserID int64) error {
+	now := s.nowUTC()
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var ownerID int64
+		if err := c.QueryRowContext(ctx, `select owner_user_id from registries where id = ?`, registryID).Scan(&ownerID); err != nil {
+			return err
+		}
+		if targetUserID == ownerID {
+			return errOwnerMembershipImmutable
+		}
+		res, err := c.ExecContext(ctx, `delete from registry_memberships where registry_id = ? and user_id = ?`, registryID, targetUserID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return sql.ErrNoRows
+		}
+		return s.enqueuePolicyUpdateTx(ctx, c, registryID, now)
+	})
+}
+
+// UpdateMembershipPermissionsAndEnqueuePolicy applies legacy permission updates
+// and coalesces the auth+stamp policy update in the SAME transaction. The
+// owner row is skipped (schema trigger is the backstop). Nothing is published
+// inline.
+func (s *Store) UpdateMembershipPermissionsAndEnqueuePolicy(ctx context.Context, registryID int64, updates []Membership) error {
+	now := s.nowUTC()
+	return s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		var ownerID int64
+		if err := c.QueryRowContext(ctx, `select owner_user_id from registries where id = ?`, registryID).Scan(&ownerID); err != nil {
+			return err
+		}
+		for _, membership := range updates {
+			if membership.UserID == ownerID {
+				continue
+			}
+			// Derive the canonical role from the requested capabilities so the
+			// role/flag projection holds: push => writer (pull+push), otherwise
+			// reader (pull only).
+			role := RoleReader
+			canPush := membership.CanPush
+			if canPush {
+				role = RoleWriter
+			}
+			if _, err := c.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where registry_id = ? and user_id = ?`,
+				role, 1, boolToInt(canPush), registryID, membership.UserID); err != nil {
+				return err
+			}
+		}
+		return s.enqueuePolicyUpdateTx(ctx, c, registryID, now)
+	})
+}
+
+// RegistryPolicyJobsVerified reports whether BOTH canonical policy jobs (auth
+// and stamp) for a registry are in the verified succeeded state.
+func (s *Store) RegistryPolicyJobsVerified(ctx context.Context, registryID int64) (bool, error) {
+	var total, succeeded int
+	if err := s.DB.QueryRowContext(ctx, `select count(*),
+			coalesce(sum(case when state = 'succeeded' then 1 else 0 end), 0)
+		from registry_publication_jobs
+		where registry_id = ? and kind in (?, ?)`,
+		registryID, PublicationKindAuth, PublicationKindStamp).Scan(&total, &succeeded); err != nil {
+		return false, err
+	}
+	return total == 2 && succeeded == 2, nil
+}
+
+// ClearRegistryPolicyPending clears policy_pending only when BOTH policy jobs
+// are verified succeeded, so the flag can never clear early.
+func (s *Store) ClearRegistryPolicyPending(ctx context.Context, registryID int64) error {
+	_, err := s.DB.ExecContext(ctx, `update registries set policy_pending = 0
+		where id = ? and (
+			select count(*) from registry_publication_jobs
+			where registry_id = ? and kind in (?, ?) and state = 'succeeded'
+		) = 2`, registryID, registryID, PublicationKindAuth, PublicationKindStamp)
+	return err
 }
 
 // ListLegacyFeedKeyIDs enumerates ONLY the registry IDs eligible for the

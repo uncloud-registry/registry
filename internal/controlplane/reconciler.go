@@ -195,11 +195,12 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 
 	// Lifecycle revalidation: this job may have been claimed BEFORE its registry
 	// failed (e.g. a sibling job hit the bounded terminal rule and atomically
-	// failed the registry). A registry that is no longer provisioning must never
+	// failed the registry). A registry that is no longer eligible must never
 	// bootstrap, publish, or complete on behalf of this job: perform no network
 	// write and stop. Its job is terminally cancelled by the same atomic step
-	// (FailPublicationJob), so it is never reclaimed either.
-	if reg.ProvisioningState != ProvisioningStateProvisioning {
+	// (FailPublicationJob), so it is never reclaimed either. A ready registry
+	// remains eligible while it has an outstanding coalesced policy update.
+	if !registryJobEligible(reg) {
 		return nil
 	}
 
@@ -247,7 +248,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// left provisioning must not perform the feed-publication write either —
 	// the guard is placed BEFORE stage 2, so a failure observed after the
 	// upload/ref persistence still produces zero further network writes.
-	still, err := r.stillProvisioning(ctx, job.RegistryID)
+	still, err := r.stillEligible(ctx, job.RegistryID)
 	if err != nil {
 		return err
 	}
@@ -276,7 +277,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 	// registry may have failed while stages 1-2 were in flight (a sibling's
 	// terminal failure atomically fails the registry and cancels this job). A
 	// non-provisioning registry must not verify or complete a job.
-	ok, err := r.stillProvisioning(ctx, job.RegistryID)
+	ok, err := r.stillEligible(ctx, job.RegistryID)
 	if err != nil {
 		return err
 	}
@@ -313,7 +314,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 
 	// Final revalidation immediately before completion: never complete a job
 	// whose registry has since left provisioning.
-	ok, err = r.stillProvisioning(ctx, job.RegistryID)
+	ok, err = r.stillEligible(ctx, job.RegistryID)
 	if err != nil {
 		return err
 	}
@@ -351,17 +352,39 @@ func (r *Reconciler) reconcileJob(ctx context.Context, job PublicationJob, worke
 			return err
 		}
 	}
+	// A ready registry's coalesced policy update clears policy_pending only
+	// once BOTH policy jobs (auth and stamp) are verified succeeded. This is
+	// the durable signal the API exposes as policyUpdatePending.
+	verified, err := r.Store.RegistryPolicyJobsVerified(ctx, job.RegistryID)
+	if err != nil {
+		return fmt.Errorf("reconcile: check policy jobs verified: %w", err)
+	}
+	if verified {
+		if err := r.Store.ClearRegistryPolicyPending(ctx, job.RegistryID); err != nil {
+			return fmt.Errorf("reconcile: clear policy pending: %w", err)
+		}
+	}
 	return nil
 }
 
-// stillProvisioning reports whether the registry is still in the provisioning
-// state, re-reading it fresh so a registry that failed mid-flight is observed.
-func (r *Reconciler) stillProvisioning(ctx context.Context, registryID int64) (bool, error) {
+// registryJobEligible reports whether a publication job may still be advanced
+// for a registry: it is either still provisioning (bootstrap) or a ready
+// registry with an outstanding coalesced policy update.
+func registryJobEligible(reg Registry) bool {
+	if reg.ProvisioningState == ProvisioningStateProvisioning {
+		return true
+	}
+	return reg.ProvisioningState == ProvisioningStateReady && reg.PolicyPending
+}
+
+// stillEligible reports whether the registry is still eligible for its claimed
+// job, re-reading it fresh so a registry that failed mid-flight is observed.
+func (r *Reconciler) stillEligible(ctx context.Context, registryID int64) (bool, error) {
 	reg, err := r.Store.FindRegistryByID(ctx, registryID)
 	if err != nil {
 		return false, fmt.Errorf("reconcile: reload registry %d: %w", registryID, err)
 	}
-	return reg.ProvisioningState == ProvisioningStateProvisioning, nil
+	return registryJobEligible(reg), nil
 }
 
 // failRetryable records a retryable failure with a sanitized LastError (a

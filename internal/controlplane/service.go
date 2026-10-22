@@ -107,6 +107,14 @@ type Service struct {
 // enumeration).
 var errInvalidCredentials = errors.New("invalid email or password")
 
+// Member-management authorization sentinels. They are stable and data-free so
+// the API/UI can map them to a clear response without leaking internals.
+var (
+	errMemberManagementForbidden = errors.New("user is not allowed to manage registry members")
+	errOwnerMembershipImmutable  = errors.New("registry owner membership is immutable")
+	errInvalidRole               = errors.New("invalid registry role")
+)
+
 // authCause is a safe, coarse internal cause classification for correlated
 // logging. Values never carry credentials, tokens, scope, or PII, so they can
 // be logged verbatim.
@@ -316,12 +324,8 @@ func (s *Service) GetRegistryDashboard(ctx context.Context, userID int64, regist
 }
 
 func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, registryID int64, anonymousPull bool, defaultStampBatchID string) (RegistryDashboard, error) {
-	membership, err := s.Store.FindMembership(ctx, registryID, userID)
-	if err != nil {
+	if _, err := s.requireRegistryAdmin(ctx, userID, registryID); err != nil {
 		return RegistryDashboard{}, err
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return RegistryDashboard{}, fmt.Errorf("user is not allowed to update registry settings")
 	}
 	// A postage batch may only be set by the registry that owns it. The check
 	// runs BEFORE the store write so a foreign or unknown batch can never be
@@ -331,22 +335,15 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 			return RegistryDashboard{}, errBatchNotOwned
 		}
 	}
-	registry, err := s.Store.UpdateRegistrySettings(ctx, registryID, anonymousPull, defaultStampBatchID)
-	if err != nil {
+	if _, err := s.Store.UpdateRegistrySettings(ctx, registryID, anonymousPull, defaultStampBatchID); err != nil {
 		return RegistryDashboard{}, err
 	}
-	memberships, err := s.Store.ListMembershipsForRegistry(ctx, registryID)
-	if err != nil {
+	// Settings change the auth/stamp policy inputs (anonymous pull, default
+	// batch). Publication is NEVER performed inline from the request: the
+	// coalesced policy update is enqueued transactionally and published by the
+	// verified outbox, keeping the request path free of network writes.
+	if err := s.Store.EnqueueRegistryPolicyUpdate(ctx, registryID); err != nil {
 		return RegistryDashboard{}, err
-	}
-	if s.Publisher != nil {
-		subjects := membershipSubjects(memberships)
-		if _, err := s.Publisher.PublishAuthPolicy(ctx, registry, subjects); err != nil {
-			return RegistryDashboard{}, err
-		}
-		if _, err := s.Publisher.PublishStampPolicy(ctx, registry, subjects); err != nil {
-			return RegistryDashboard{}, err
-		}
 	}
 	return s.GetRegistryDashboard(ctx, userID, registryID)
 }
@@ -360,12 +357,12 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 // returned exactly once — to this caller (API create response or the UI
 // flash) — and can never be recovered from storage afterwards.
 func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUserID int64, email string, canPull bool, canPush bool) (Invite, string, error) {
-	membership, err := s.Store.FindMembership(ctx, registryID, inviterUserID)
+	ok, err := s.AuthorizeCapability(ctx, inviterUserID, registryID, CapManageMembers)
 	if err != nil {
 		return Invite{}, "", err
 	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return Invite{}, "", fmt.Errorf("user is not allowed to invite collaborators")
+	if !ok {
+		return Invite{}, "", errMemberManagementForbidden
 	}
 	email = NormalizeEmail(email)
 	if email == "" {
@@ -430,25 +427,82 @@ func (s *Service) GetInvite(ctx context.Context, token string) (Invite, Registry
 // accepted invite cannot be revoked, and an already-revoked invite is an
 // idempotent success for the same authorized request.
 func (s *Service) RevokeInvite(ctx context.Context, callerUserID int64, registryID int64, inviteID int64) (Invite, error) {
-	membership, err := s.Store.FindMembership(ctx, registryID, callerUserID)
+	ok, err := s.AuthorizeCapability(ctx, callerUserID, registryID, CapManageMembers)
 	if err != nil {
-		return Invite{}, errInviteNotFound
+		return Invite{}, err
 	}
-	if membership.Role != "owner" && membership.Role != "admin" {
+	if !ok {
 		return Invite{}, errInviteNotFound
 	}
 	return s.Store.RevokeInvite(ctx, registryID, inviteID)
 }
 
 func (s *Service) requireRegistryAdmin(ctx context.Context, userID int64, registryID int64) (Registry, error) {
-	membership, err := s.Store.FindMembership(ctx, registryID, userID)
+	ok, err := s.AuthorizeCapability(ctx, userID, registryID, CapManageMembers)
 	if err != nil {
 		return Registry{}, err
 	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return Registry{}, fmt.Errorf("user is not allowed to update registry settings")
+	if !ok {
+		return Registry{}, errMemberManagementForbidden
 	}
 	return s.Store.FindRegistryByID(ctx, registryID)
+}
+
+// RegistryCapabilities returns the capabilities of userID within registryID.
+// Capabilities are the ONLY service authorization source and are always
+// recomputed from the durable role. A non-member (or unknown registry) yields
+// the zero Capabilities — fail closed, never an error.
+func (s *Service) RegistryCapabilities(ctx context.Context, userID int64, registryID int64) (Capabilities, error) {
+	membership, err := s.Store.FindMembership(ctx, registryID, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Capabilities{}, nil
+		}
+		return Capabilities{}, err
+	}
+	capabilities, _ := CapabilitiesForRole(membership.Role)
+	return capabilities, nil
+}
+
+// AuthorizeCapability reports whether userID holds cap in registryID. It is the
+// single authorization primitive every role-gated service method consults.
+func (s *Service) AuthorizeCapability(ctx context.Context, userID int64, registryID int64, cap Capability) (bool, error) {
+	capabilities, err := s.RegistryCapabilities(ctx, userID, registryID)
+	if err != nil {
+		return false, err
+	}
+	return capabilities.Has(cap), nil
+}
+
+// UpdateMemberRole sets a non-owner member's canonical role. The caller must
+// hold CapManageMembers (admin/owner). The owner membership is immutable, and
+// the store write and the coalesced auth+stamp policy enqueue happen in ONE
+// transaction; nothing is published inline.
+func (s *Service) UpdateMemberRole(ctx context.Context, callerUserID int64, registryID int64, targetUserID int64, role string) (Membership, error) {
+	ok, err := s.AuthorizeCapability(ctx, callerUserID, registryID, CapManageMembers)
+	if err != nil {
+		return Membership{}, err
+	}
+	if !ok {
+		return Membership{}, errMemberManagementForbidden
+	}
+	if _, valid := CapabilitiesForRole(role); !valid {
+		return Membership{}, errInvalidRole
+	}
+	return s.Store.SetMembershipRoleAndEnqueuePolicy(ctx, registryID, targetUserID, role)
+}
+
+// RemoveMember removes a non-owner member. The caller must hold
+// CapManageMembers; the owner membership can never be removed.
+func (s *Service) RemoveMember(ctx context.Context, callerUserID int64, registryID int64, targetUserID int64) error {
+	ok, err := s.AuthorizeCapability(ctx, callerUserID, registryID, CapManageMembers)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errMemberManagementForbidden
+	}
+	return s.Store.RemoveMembershipAndEnqueuePolicy(ctx, registryID, targetUserID)
 }
 
 func (s *Service) UpdateCollaboratorPermissions(ctx context.Context, userID int64, registryID int64, updates []Membership) (RegistryDashboard, error) {
@@ -470,7 +524,7 @@ func (s *Service) UpdateCollaboratorPermissions(ctx context.Context, userID int6
 		if !ok {
 			return RegistryDashboard{}, fmt.Errorf("unknown collaborator %d", update.UserID)
 		}
-		if existing.Role == "owner" || existing.Role == "admin" {
+		if existing.Role == RoleAdmin {
 			continue
 		}
 		update.RegistryID = registryID
@@ -482,7 +536,7 @@ func (s *Service) UpdateCollaboratorPermissions(ctx context.Context, userID int6
 		allowed = append(allowed, update)
 	}
 
-	if err := s.Store.UpdateMembershipPermissions(ctx, registryID, allowed); err != nil {
+	if err := s.Store.UpdateMembershipPermissionsAndEnqueuePolicy(ctx, registryID, allowed); err != nil {
 		return RegistryDashboard{}, err
 	}
 	return s.GetRegistryDashboard(ctx, userID, registryID)
@@ -659,24 +713,24 @@ func (s *Service) IssueRegistryToken(ctx context.Context, host string, scope str
 		return s.classifiedIssue(host, "anonymous", repository, actions)
 	}
 
+	// Capabilities are the SOLE authorization source: the token subject is the
+	// stable user:<id> actor, and the scope check is a capability check derived
+	// from the membership role.
+	capabilities, _ := CapabilitiesForRole(membership.Role)
 	for _, a := range actions {
 		switch a {
 		case auth.ActionPush:
-			if !membership.CanPush {
+			if !capabilities.CanPush {
 				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
 			}
 		case auth.ActionPull:
-			if !membership.CanPull && !registry.AnonymousPull {
+			if !capabilities.CanPull && !registry.AnonymousPull {
 				return "", &classifiedFailure{cause: causeForbidden, class: tokenClassForbidden}
 			}
 		}
 	}
 
-	subject := "role:read"
-	if membership.CanPush {
-		subject = "role:write"
-	}
-	return s.classifiedIssue(host, subject, repository, actions)
+	return s.classifiedIssue(host, ActorForUserID(user.ID), repository, actions)
 }
 
 // IssueAnonymousRegistryToken answers a /token request that carries no
@@ -757,12 +811,8 @@ func membershipSubjects(memberships []Membership) []MembershipSubject {
 	return subjects
 }
 
-func buildAuthPolicyDocument(registry Registry, _ []MembershipSubject) spec.AuthPolicyDocument {
-	pushActors := []string{"role:write"}
-	pullActors := []string{"role:read", "role:write"}
-	if registry.AnonymousPull {
-		pullActors = append([]string{"anonymous"}, pullActors...)
-	}
+func buildAuthPolicyDocument(registry Registry, subjects []MembershipSubject) spec.AuthPolicyDocument {
+	pullActors, pushActors := policyActorsForSubjects(subjects, registry.AnonymousPull)
 	return spec.AuthPolicyDocument{
 		Version:       1,
 		DefaultAccess: "deny",
@@ -774,12 +824,13 @@ func buildAuthPolicyDocument(registry Registry, _ []MembershipSubject) spec.Auth
 	}
 }
 
-func buildStampPolicyDocument(registry Registry, _ []MembershipSubject) spec.StampPolicyDocument {
+func buildStampPolicyDocument(registry Registry, subjects []MembershipSubject) spec.StampPolicyDocument {
+	_, pushActors := policyActorsForSubjects(subjects, registry.AnonymousPull)
 	return spec.StampPolicyDocument{
 		Version: 1,
 		DefaultPolicy: spec.StampAccessPolicy{
 			BatchID:      registry.DefaultStampBatchID,
-			AllowPushFor: []string{"role:write"},
+			AllowPushFor: pushActors,
 		},
 		Repos: map[string]spec.StampAccessPolicy{},
 	}

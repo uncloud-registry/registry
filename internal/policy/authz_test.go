@@ -198,6 +198,51 @@ func TestPolicyErrorsPropagate(t *testing.T) {
 	}
 }
 
+// TestPullAuthorizationOnUserSubjectActors pins the production actor
+// vocabulary: the policy lists stable user:<id> subjects, so a listed user
+// pulls, an unlisted user is denied, and anonymous pull is the exact
+// "anonymous" actor only.
+func TestPullAuthorizationOnUserSubjectActors(t *testing.T) {
+	t.Parallel()
+	owner := "0xusersubject"
+	docs := resolve.NewMemoryDocumentStore()
+	authData, err := json.Marshal(spec.AuthPolicyDocument{
+		Version:       1,
+		DefaultAccess: "deny",
+		DefaultRepo: &spec.RepoAuthPolicyEntry{
+			Pull: []string{"anonymous", "user:7"},
+			Push: []string{"user:7"},
+		},
+		Repos: map[string]spec.RepoAuthPolicyEntry{},
+	})
+	if err != nil {
+		t.Fatalf("marshal auth policy: %v", err)
+	}
+	docs.Documents[spec.AuthPolicyFeedRef(owner)] = authData
+	registry := resolve.RegistryIdentity{Host: "usersubject.example.test", Owner: owner}
+	pull := PullAuthorizer{Policies: AuthPolicyResolver{Docs: docs, Feeds: nil}}
+
+	cases := []struct {
+		name   string
+		p      auth.Principal
+		expect bool
+	}{
+		{"listed user pulls", principal("user:7"), true},
+		{"anonymous pulls when listed", principal(auth.AnonymousSubject), true},
+		{"unlisted user denied", principal("user:8"), false},
+		{"empty subject denied", principal(""), false},
+	}
+	for _, tc := range cases {
+		ok, err := pull.Authorize(context.Background(), registry, "backend/api", tc.p)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if ok != tc.expect {
+			t.Errorf("%s: got %v, want %v", tc.name, ok, tc.expect)
+		}
+	}
+}
+
 // --- Fix round 1 RED: anonymous pull requires an EXPLICIT PullSubjects grant ---
 
 // TestPullAnonymousNeverImplicitlyAllowed pins the fail-closed anonymous rule:

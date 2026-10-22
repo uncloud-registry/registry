@@ -145,11 +145,12 @@ func TestBootstrapPublishesRoleBasedAuthPolicy(t *testing.T) {
 	if doc.DefaultRepo == nil {
 		t.Fatal("expected default repo policy")
 	}
-	if len(doc.DefaultRepo.Push) != 1 || doc.DefaultRepo.Push[0] != "role:write" {
-		t.Fatalf("expected role-based write policy, got %+v", doc.DefaultRepo.Push)
+	wantOwnerActor := ActorForUserID(alice.ID)
+	if len(doc.DefaultRepo.Push) != 1 || doc.DefaultRepo.Push[0] != wantOwnerActor {
+		t.Fatalf("expected owner user push policy, got %+v", doc.DefaultRepo.Push)
 	}
-	if len(doc.DefaultRepo.Pull) != 3 {
-		t.Fatalf("expected anonymous + read/write pull policy, got %+v", doc.DefaultRepo.Pull)
+	if len(doc.DefaultRepo.Pull) != 2 {
+		t.Fatalf("expected anonymous + owner pull policy, got %+v", doc.DefaultRepo.Pull)
 	}
 
 	// All jobs complete verified read-back → the registry is 'ready'.
@@ -365,20 +366,26 @@ func TestUpdateCollaboratorPermissionsAffectsIssuedTokenScopes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify registry token: %v", err)
 	}
-	if principal.Subject != "role:read" {
-		t.Fatalf("expected read role subject, got %q", principal.Subject)
+	if principal.Subject != ActorForUserID(bob.ID) {
+		t.Fatalf("expected user subject for pull-only member, got %q", principal.Subject)
 	}
 }
 
 type memoryUploader struct {
 	refs  map[string][]byte
 	order int
-	mu    sync.Mutex
+	// failPut, when set, makes Put return an error so tests can exercise
+	// retryable publication failure through the outbox.
+	failPut bool
+	mu      sync.Mutex
 }
 
 func (m *memoryUploader) Put(_ context.Context, data []byte, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failPut {
+		return "", fmt.Errorf("memory store: upload failed")
+	}
 	m.order++
 	ref := fmt.Sprintf("ref-%d", m.order)
 	copyData := make([]byte, len(data))
@@ -513,8 +520,8 @@ func TestAnonymousPullNeverBroadensMemberPush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify bob pull token: %v", err)
 	}
-	if principal.Subject != "role:read" {
-		t.Fatalf("expected read subject for pull-only member, got %q", principal.Subject)
+	if principal.Subject != ActorForUserID(bob.ID) {
+		t.Fatalf("expected user subject for pull-only member, got %q", principal.Subject)
 	}
 }
 
