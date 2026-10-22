@@ -112,7 +112,7 @@ func TestInviteTokenSyntaxRejectedBeforeQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestInviteLifecycleRecipientBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestInviteRevocationAuthorizationAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -429,7 +429,7 @@ func TestInviteConcurrentAcceptanceExactlyOneTransition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -543,7 +543,7 @@ func TestInviteConcurrentAcceptanceAndRevocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("register alice: %v", err)
 		}
-		created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+		created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 		if err != nil {
 			t.Fatalf("create registry: %v", err)
 		}
@@ -618,7 +618,7 @@ func TestInviteDigestNeverReconstructed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -3617,7 +3617,7 @@ func TestNormalizeEmailASCIIWhitespaceOnlyAcrossIdentityPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -3669,7 +3669,7 @@ func TestAPIInviteAcceptGenericFailures(t *testing.T) {
 	ctx := context.Background()
 
 	alice, _ := mustRegisterAndLogin(t, service, "alice@example.com")
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -3755,7 +3755,7 @@ func TestUIRevokeAndPendingList(t *testing.T) {
 		u, s := mustRegisterAndLogin(t, service, "alice@example.com")
 		return u.ID, s
 	}()
-	created, err := service.CreateRegistry(ctx, aliceID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, aliceID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -3862,7 +3862,7 @@ func TestUIInviteAcceptRejectsWhitespacePaddedToken(t *testing.T) {
 	ctx := context.Background()
 
 	alice, _ := mustRegisterAndLogin(t, service, "alice@example.com")
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -3956,7 +3956,7 @@ func TestJSONEnsureInviteTokenDigestNotInResponses(t *testing.T) {
 	ctx := context.Background()
 
 	alice, aliceSession := mustRegisterAndLogin(t, service, "alice@example.com")
-	created, err := service.CreateRegistry(ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, ctx, alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}

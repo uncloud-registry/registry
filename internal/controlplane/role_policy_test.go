@@ -724,6 +724,30 @@ func TestSettingsEmptyBatchRejected(t *testing.T) {
 	}
 }
 
+func TestReadyRegistryWithoutBatchRejectsPolicyMutation(t *testing.T) {
+	w := newRolePolicyWorld(t)
+	ctx := context.Background()
+	bob := w.addMember(t, "bob@example.com", RoleWriter)
+	w.reconcile(t)
+
+	if _, err := w.store.DB.ExecContext(ctx, `update registries set default_stamp_batch_id = '' where id = ?`, w.registry.ID); err != nil {
+		t.Fatalf("craft batch-less ready registry: %v", err)
+	}
+	if _, err := w.store.DB.ExecContext(ctx, `delete from registry_publication_jobs where registry_id = ? and kind = ?`, w.registry.ID, PublicationKindStamp); err != nil {
+		t.Fatalf("craft absent stamp row: %v", err)
+	}
+	if _, err := w.service.UpdateMemberRole(ctx, w.ownerID, w.registry.ID, bob.ID, RoleReader); !errors.Is(err, errDefaultStampBatchRequired) {
+		t.Fatalf("batch-less ready mutation = %v, want errDefaultStampBatchRequired", err)
+	}
+	membership, err := w.store.FindMembership(ctx, w.registry.ID, bob.ID)
+	if err != nil {
+		t.Fatalf("reload bob: %v", err)
+	}
+	if membership.Role != RoleWriter {
+		t.Fatalf("rejected batch-less mutation changed role to %q", membership.Role)
+	}
+}
+
 // TestReadyPolicyUpdateRetriesBeyondMaxAttempts proves a READY registry's policy
 // update remains durably retryable past the reconciler's bounded terminal rule:
 // bootstrap jobs still reach terminal failure, but a ready registry's policy

@@ -101,7 +101,7 @@ func TestUIInviteAcceptanceFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register owner: %v", err)
 	}
-	created, err := service.CreateRegistry(context.Background(), owner.ID, "alice", "alice.registry.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, context.Background(), owner.ID, "alice", "alice.registry.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestUIRegistryDetailShowsAcceptedUserEmails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register owner: %v", err)
 	}
-	created, err := service.CreateRegistry(context.Background(), owner.ID, "alice", "alice.registry.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, context.Background(), owner.ID, "alice", "alice.registry.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}

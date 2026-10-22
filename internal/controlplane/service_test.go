@@ -44,7 +44,7 @@ func TestServiceRegisterLoginCreateRegistryAndInvite(t *testing.T) {
 		t.Fatalf("login: %v", err)
 	}
 
-	created, err := service.CreateRegistry(context.Background(), user.ID, "alice", "alice.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, context.Background(), user.ID, "alice", "alice.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestAcceptInviteIsIdempotentForExistingMembership(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(context.Background(), alice.ID, "alice", "alice.eth", true, "batch-1")
+	created, err := createReadyTestRegistry(t, service, context.Background(), alice.ID, "alice", "alice.eth", true, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestUpdateCollaboratorPermissionsAffectsIssuedTokenScopes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	created, err := service.CreateRegistry(context.Background(), alice.ID, "alice", "alice.eth", false, "batch-1")
+	created, err := createReadyTestRegistry(t, service, context.Background(), alice.ID, "alice", "alice.eth", false, "batch-1")
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}

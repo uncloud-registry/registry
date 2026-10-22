@@ -1265,14 +1265,16 @@ func listMembershipSubjectsTx(ctx context.Context, q execQuerier, registryID int
 // point: the previous verified refs are cleared and the latest canonical
 // payload is staged for the outbox. Nothing is published here.
 //
-// AUTH is always required. STAMP is required whenever the registry has a
-// management batch. Legacy ready fixtures with no batch and no prior stamp row
-// may still publish auth-only updates; an empty batch with an existing stamp row
-// is rejected because deleting that row would leave old external authority live.
+// Both AUTH and STAMP jobs are required. A ready registry must retain a
+// non-empty management batch; without one there is no valid stamp-policy
+// document to publish and policy_pending must not clear.
 func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registryID int64, now time.Time) error {
 	var reg Registry
 	if err := scanRegistryRow(c.QueryRowContext(ctx, `select `+registryColumns+` from registries where id = ?`, registryID), &reg); err != nil {
 		return err
+	}
+	if reg.DefaultStampBatchID == "" {
+		return errDefaultStampBatchRequired
 	}
 	// A claimed policy row is the durable exclusion around its external feed
 	// write. Do not commit a newer role/settings mutation while that older
@@ -1296,29 +1298,16 @@ func (s *Store) enqueuePolicyUpdateTx(ctx context.Context, c *sql.Conn, registry
 	if err != nil {
 		return err
 	}
+	stampPayload, err := canonicalJSON(buildStampPolicyDocument(reg, subjects))
+	if err != nil {
+		return err
+	}
 	jobs := []struct {
 		kind    string
 		payload []byte
 	}{
 		{PublicationKindAuth, authPayload},
-	}
-	if reg.DefaultStampBatchID != "" {
-		stampPayload, err := canonicalJSON(buildStampPolicyDocument(reg, subjects))
-		if err != nil {
-			return err
-		}
-		jobs = append(jobs, struct {
-			kind    string
-			payload []byte
-		}{PublicationKindStamp, stampPayload})
-	} else {
-		var stampRows int
-		if err := c.QueryRowContext(ctx, `select count(*) from registry_publication_jobs where registry_id = ? and kind = ?`, registryID, PublicationKindStamp).Scan(&stampRows); err != nil {
-			return err
-		}
-		if stampRows != 0 {
-			return errDefaultStampBatchRequired
-		}
+		{PublicationKindStamp, stampPayload},
 	}
 	nowNanos := timeToNanos(now.UTC())
 	for _, job := range jobs {
