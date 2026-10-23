@@ -373,6 +373,7 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
     .evaluate((element) => Number.parseFloat(getComputedStyle(element).transitionDuration));
   expect(transitionSeconds).toBeLessThan(0.05);
 
+  await page.setViewportSize({ width: 640, height: 720 });
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
   });

@@ -38,6 +38,14 @@ export class AuthRequestError extends Error {
   }
 }
 
+/** The credential request succeeded, but the resulting session could not be checked. */
+export class AuthSessionVerificationError extends Error {
+  constructor() {
+    super("authentication session verification failed");
+    this.name = "AuthSessionVerificationError";
+  }
+}
+
 export interface AuthGateway {
   authenticate(mode: AuthMode, credentials: Credentials, signal?: AbortSignal): Promise<void>;
   logout(signal?: AbortSignal): Promise<void>;

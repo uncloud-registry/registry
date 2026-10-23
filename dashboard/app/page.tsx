@@ -6,7 +6,7 @@ import type { AuthMode, Credentials } from "../components/auth/AuthForm";
 import { RegistryList } from "../components/registries/RegistryList";
 import { Button } from "../components/ui/Button";
 import { Callout } from "../components/ui/Callout";
-import { getDefaultAuthGateway } from "../lib/auth";
+import { AuthSessionVerificationError, getDefaultAuthGateway } from "../lib/auth";
 import { parseRoute } from "../lib/routing";
 import type { Route } from "../lib/routing";
 import { serializeSessionTransition } from "../lib/session-transitions";
@@ -20,6 +20,8 @@ const SESSION_UNAVAILABLE_NOTICE =
 const DEFAULT_RETURN_PATH = "/registries";
 const LOGOUT_FAILURE_MESSAGE =
   "We couldn't sign you out. You are still signed in. Please try again.";
+const LOGOUT_UNKNOWN_MESSAGE =
+  "We couldn't confirm whether you were signed out. Check your connection and try logging out again.";
 
 const PROTECTED_ROUTE_KINDS = new Set<Route["kind"]>([
   "registries",
@@ -147,6 +149,9 @@ export default function Home() {
           return;
         }
         if (useSessionStore.getState().status !== "authenticated") {
+          if (useSessionStore.getState().endReason === "unavailable") {
+            throw new AuthSessionVerificationError();
+          }
           throw new Error("authentication did not establish a session");
         }
         setNotice(null);
@@ -180,8 +185,10 @@ export default function Home() {
           await getDefaultAuthGateway().logout();
         } catch {
           await useSessionStore.getState().bootstrap();
-          if (mounted.current && useSessionStore.getState().status === "authenticated") {
-            setLogoutError(LOGOUT_FAILURE_MESSAGE);
+          const session = useSessionStore.getState();
+          if (mounted.current) {
+            if (session.status === "authenticated") setLogoutError(LOGOUT_FAILURE_MESSAGE);
+            else if (session.endReason === "unavailable") setLogoutError(LOGOUT_UNKNOWN_MESSAGE);
           }
           return;
         }
@@ -291,7 +298,7 @@ export default function Home() {
           ) : (
             <span data-testid="session-anonymous">anonymous</span>
           )}
-          {status === "authenticated" ? (
+          {status === "authenticated" || logoutError === LOGOUT_UNKNOWN_MESSAGE ? (
             <Button
               variant="link"
               data-testid="session-logout"
@@ -299,7 +306,11 @@ export default function Home() {
               disabled={logoutPending}
               aria-busy={logoutPending}
             >
-              {logoutPending ? "Signing out…" : "Log out"}
+              {logoutPending
+                ? "Signing out…"
+                : logoutError === LOGOUT_UNKNOWN_MESSAGE
+                  ? "Try logging out again"
+                  : "Log out"}
             </Button>
           ) : null}
         </section>

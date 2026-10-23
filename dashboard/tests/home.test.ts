@@ -245,6 +245,38 @@ describe("Home authentication flows", () => {
     expect(notice).not.toContain("expired");
   });
 
+  it("does not report successful authentication as bad credentials when session verification fails", async () => {
+    let authenticated = false;
+    setDefaultClient({
+      call: vi.fn(async (operation: string) => {
+        if (operation !== "getSession") throw new Error(`unexpected operation: ${operation}`);
+        if (!authenticated) throw new ApiError("unauthenticated", 401, false);
+        throw new ApiNetworkError();
+      }),
+    } as unknown as ApiClient);
+    setDefaultAuthGateway(
+      gateway({
+        authenticate: vi.fn(async () => {
+          authenticated = true;
+        }),
+      }),
+    );
+    window.history.replaceState({}, "", "/register");
+    const view = mount();
+    await flush();
+    setInputValue(query<HTMLInputElement>(view.container, "#register-email"), "new@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#register-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+
+    const error = query(view.container, '[data-testid="auth-error-summary"]').textContent ?? "";
+    expect(error).toContain("couldn't verify the session");
+    expect(error).not.toContain("create your account");
+  });
+
   it("serializes superseding credential requests so the latest session wins", async () => {
     const first = deferred<void>();
     const second = deferred<void>();
@@ -611,5 +643,35 @@ describe("Home authentication flows", () => {
 
     expect(useSessionStore.getState().status).toBe("anonymous");
     expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
+  });
+
+  it("keeps logout retryable when neither logout nor reconciliation can be verified", async () => {
+    let calls = 0;
+    setDefaultClient({
+      call: vi.fn(async (operation: string) => {
+        if (operation !== "getSession") throw new Error(`unexpected operation: ${operation}`);
+        calls += 1;
+        if (calls === 1) return authenticatedSession;
+        throw new ApiNetworkError();
+      }),
+    } as unknown as ApiClient);
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          throw new AuthRequestError("network");
+        }),
+      }),
+    );
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+
+    await clickLogout(view);
+
+    expect(useSessionStore.getState().endReason).toBe("unavailable");
+    expect(query(view.container, '[data-testid="logout-error"]').textContent).toContain(
+      "couldn't confirm whether you were signed out",
+    );
+    expect(query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]')).toBeTruthy();
   });
 });

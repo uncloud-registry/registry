@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { AuthSessionVerificationError } from "../../lib/auth";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { ErrorSummary } from "../ui/ErrorSummary";
@@ -18,6 +19,8 @@ export type AuthMode = "login" | "register";
 export const GENERIC_CREDENTIAL_ERROR = "Email or password is incorrect.";
 export const GENERIC_REGISTER_ERROR =
   "We couldn't create your account. Check your details and try again.";
+export const SESSION_VERIFICATION_ERROR =
+  "Your account request succeeded, but we couldn't verify the session. Check your connection before trying again.";
 const FIELD_ERROR_MESSAGE = "Check the highlighted fields and try again.";
 
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -85,8 +88,14 @@ export function AuthForm({ mode, onSubmit, onNavigate, notice }: AuthFormProps) 
     setPending(true);
     try {
       await onSubmit({ email, password });
-    } catch {
-      setFormError(isLogin ? GENERIC_CREDENTIAL_ERROR : GENERIC_REGISTER_ERROR);
+    } catch (error) {
+      setFormError(
+        error instanceof AuthSessionVerificationError
+          ? SESSION_VERIFICATION_ERROR
+          : isLogin
+            ? GENERIC_CREDENTIAL_ERROR
+            : GENERIC_REGISTER_ERROR,
+      );
       setFocusKey((key) => key + 1);
     } finally {
       setPending(false);
