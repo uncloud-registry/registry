@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { AuthSessionVerificationError } from "../../lib/auth";
+import { AuthRequestError, AuthSessionVerificationError } from "../../lib/auth";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { ErrorSummary } from "../ui/ErrorSummary";
@@ -21,6 +21,8 @@ export const GENERIC_REGISTER_ERROR =
   "We couldn't create your account. Check your details and try again.";
 export const SESSION_VERIFICATION_ERROR =
   "Your account request succeeded, but we couldn't verify the session. Check your connection before trying again.";
+export const AUTH_CONNECTION_ERROR =
+  "We couldn't reach the service. Check your connection and try again.";
 const FIELD_ERROR_MESSAGE = "Check the highlighted fields and try again.";
 
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -92,6 +94,8 @@ export function AuthForm({ mode, onSubmit, onNavigate, notice }: AuthFormProps) 
       setFormError(
         error instanceof AuthSessionVerificationError
           ? SESSION_VERIFICATION_ERROR
+          : error instanceof AuthRequestError && error.kind === "network"
+            ? AUTH_CONNECTION_ERROR
           : isLogin
             ? GENERIC_CREDENTIAL_ERROR
             : GENERIC_REGISTER_ERROR,

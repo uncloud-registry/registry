@@ -392,6 +392,21 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   expect(zoomLayout.right).toBeLessThanOrEqual(zoomLayout.viewportWidth);
   expect(zoomLayout.documentWidth).toBeLessThanOrEqual(zoomLayout.viewportWidth);
 
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "";
+  });
+  await page.setViewportSize({ width: 640, height: 720 });
+  const browserZoom = await page.context().newCDPSession(page);
+  await browserZoom.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+  await expect
+    .poll(() => page.evaluate(() => window.visualViewport?.scale ?? 1))
+    .toBeGreaterThanOrEqual(2);
+  expect(await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth)).toBeLessThanOrEqual(
+    320,
+  );
+  await browserZoom.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  await browserZoom.detach();
+
   await page.getByLabel("Email").focus();
   await page.keyboard.type("alice@example.com");
   await page.keyboard.press("Tab");

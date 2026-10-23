@@ -1,8 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AuthForm, GENERIC_CREDENTIAL_ERROR } from "../components/auth/AuthForm";
+import {
+  AuthForm,
+  GENERIC_CREDENTIAL_ERROR,
+} from "../components/auth/AuthForm";
 import type { Credentials } from "../components/auth/AuthForm";
+import { AuthRequestError } from "../lib/auth";
 import {
   act,
   deferred,
@@ -154,6 +158,27 @@ describe("AuthForm interaction", () => {
     expect(summary.textContent).toContain(GENERIC_CREDENTIAL_ERROR);
     expect(summary.textContent?.toLowerCase()).not.toContain("not found");
     expect(document.activeElement).toBe(summary);
+  });
+
+  it("distinguishes a retryable connection failure from rejected credentials", async () => {
+    const view = render(
+      createElement(AuthForm, {
+        mode: "login",
+        onSubmit: async () => {
+          throw new AuthRequestError("network");
+        },
+        onNavigate: () => undefined,
+      }),
+    );
+    cleanups.push(view.unmount);
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#login-password"), "correct-horse-battery");
+
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+
+    const summary = query<HTMLElement>(view.container, '[data-testid="auth-error-summary"]');
+    expect(summary.textContent).toContain("couldn't reach the service");
+    expect(summary.textContent).not.toContain(GENERIC_CREDENTIAL_ERROR);
   });
 
   it("navigates to the other auth route with safe client routing", async () => {
