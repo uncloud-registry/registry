@@ -49,6 +49,7 @@ export default function Home() {
   const user = useSessionStore((state) => state.user);
   const bootstrap = useSessionStore((state) => state.bootstrap);
   const previousStatus = useRef<SessionStatus>(status);
+  const authenticatedSinceMount = useRef(status === "authenticated");
   const logoutInFlight = useRef(false);
   const authAttempt = useRef(0);
   const mounted = useRef(false);
@@ -104,10 +105,12 @@ export default function Home() {
 
   useEffect(() => {
     const previous = previousStatus.current;
+    if (status === "authenticated") authenticatedSinceMount.current = true;
     previousStatus.current = status;
     if (!initialSessionReady || route === null) return;
     if (status !== "anonymous" || !isProtectedRoute(route)) return;
-    const expired = previous === "authenticated";
+    const expired = previous === "authenticated" || authenticatedSinceMount.current;
+    authenticatedSinceMount.current = false;
     const target = `${window.location.pathname}${window.location.search}`;
     queueMicrotask(() => {
       if (expired) setNotice(SESSION_EXPIRED_NOTICE);
@@ -204,6 +207,7 @@ export default function Home() {
         return (
           <div data-testid="route-login">
             <AuthForm
+              key="login"
               mode="login"
               onSubmit={(credentials) => handleAuth("login", credentials)}
               onNavigate={handleAuthNavigate}
@@ -218,6 +222,7 @@ export default function Home() {
         return (
           <div data-testid="route-register">
             <AuthForm
+              key="register"
               mode="register"
               onSubmit={(credentials) => handleAuth("register", credentials)}
               onNavigate={handleAuthNavigate}

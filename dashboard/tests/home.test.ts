@@ -190,6 +190,11 @@ describe("Home authentication flows", () => {
       query<HTMLAnchorElement>(view.container, '[data-testid="auth-switch"]').click();
     });
     expect(window.location.pathname).toBe("/register");
+    expect(query<HTMLInputElement>(view.container, "#register-email").value).toBe("");
+    expect(query<HTMLInputElement>(view.container, "#register-password").value).toBe("");
+    expect(query<HTMLButtonElement>(view.container, '[data-testid="auth-submit"]').disabled).toBe(
+      false,
+    );
 
     await act(async () => {
       pending.resolve();
@@ -201,6 +206,23 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="route-register"]')).toBeTruthy();
     expect(useSessionStore.getState().status).toBe("authenticated");
     expect(useSessionStore.getState().user?.email).toBe(authenticatedSession.user.email);
+  });
+
+  it("explains session expiry when a remount bootstrap rejects an existing session", async () => {
+    setDefaultClient(fakeClient(() => true));
+    await useSessionStore.getState().bootstrap();
+    expect(useSessionStore.getState().status).toBe("authenticated");
+
+    setDefaultClient(fakeClient(() => false));
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    await flush();
+
+    expect(window.location.pathname).toBe("/login");
+    expect(query(view.container, '[data-testid="auth-notice"]').textContent).toContain(
+      "Your session expired",
+    );
   });
 
   it("serializes superseding credential requests so the latest session wins", async () => {
