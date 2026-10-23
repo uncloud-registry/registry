@@ -149,12 +149,10 @@ export default function Home() {
           return;
         }
         if (useSessionStore.getState().status !== "authenticated") {
-          if (useSessionStore.getState().endReason === "unavailable") {
-            throw new AuthSessionVerificationError();
-          }
-          throw new Error("authentication did not establish a session");
+          throw new AuthSessionVerificationError();
         }
         setNotice(null);
+        setLogoutError(null);
         const requested = safeReturnPath(
           new URLSearchParams(window.location.search).get("returnTo"),
         );
@@ -181,6 +179,25 @@ export default function Home() {
     setLogoutError(null);
     try {
       await serializeSessionTransition(async () => {
+        const currentSession = useSessionStore.getState();
+        if (currentSession.status === "anonymous" && currentSession.endReason === "unavailable") {
+          await currentSession.bootstrap();
+          const verifiedSession = useSessionStore.getState();
+          if (verifiedSession.endReason === "unavailable") {
+            if (mounted.current) setLogoutError(LOGOUT_UNKNOWN_MESSAGE);
+            return;
+          }
+          if (verifiedSession.status === "anonymous") {
+            if (mounted.current) {
+              setNotice(null);
+              const currentRoute = parseRoute(window.location.pathname);
+              if (currentRoute.kind !== "login" && currentRoute.kind !== "register") {
+                navigate("/login");
+              }
+            }
+            return;
+          }
+        }
         try {
           await getDefaultAuthGateway().logout();
         } catch {

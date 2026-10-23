@@ -36,6 +36,7 @@ describe("FetchAuthGateway", () => {
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("same-origin");
     expect((init.headers as Record<string, string>)["content-type"]).toBe("application/json");
+    expect((init.headers as Record<string, string>)["x-csrf-token"]).toBe("a".repeat(64));
     expect(JSON.parse(String(init.body))).toEqual({ email: EMAIL, password: PASSWORD });
   });
 

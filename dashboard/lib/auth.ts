@@ -82,11 +82,16 @@ export class FetchAuthGateway implements AuthGateway {
     signal?: AbortSignal,
   ): Promise<void> {
     const path = mode === "login" ? AUTH_ENDPOINTS.login : AUTH_ENDPOINTS.register;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const token = this.getCsrfToken();
+    if (typeof token === "string" && token.length > 0) {
+      headers["x-csrf-token"] = token;
+    }
     let response: Response;
     try {
       response = await this.fetchImpl(path, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({ email: credentials.email, password: credentials.password }),
         credentials: "same-origin",
         signal,

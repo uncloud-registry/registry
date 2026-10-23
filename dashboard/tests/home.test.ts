@@ -277,6 +277,25 @@ describe("Home authentication flows", () => {
     expect(error).not.toContain("create your account");
   });
 
+  it("reports a post-authentication 401 as session establishment failure", async () => {
+    setDefaultClient(fakeClient(() => false));
+    setDefaultAuthGateway(gateway());
+    window.history.replaceState({}, "", "/login");
+    const view = mount();
+    await flush();
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#login-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+
+    const error = query(view.container, '[data-testid="auth-error-summary"]').textContent ?? "";
+    expect(error).toContain("couldn't verify the session");
+    expect(error).not.toContain("password is incorrect");
+  });
+
   it("serializes superseding credential requests so the latest session wins", async () => {
     const first = deferred<void>();
     const second = deferred<void>();
@@ -647,18 +666,21 @@ describe("Home authentication flows", () => {
 
   it("keeps logout retryable when neither logout nor reconciliation can be verified", async () => {
     let calls = 0;
+    let logoutCalls = 0;
     setDefaultClient({
       call: vi.fn(async (operation: string) => {
         if (operation !== "getSession") throw new Error(`unexpected operation: ${operation}`);
         calls += 1;
-        if (calls === 1) return authenticatedSession;
-        throw new ApiNetworkError();
+        if (calls === 2) throw new ApiNetworkError();
+        return authenticatedSession;
       }),
     } as unknown as ApiClient);
     setDefaultAuthGateway(
       gateway({
         logout: vi.fn(async () => {
-          throw new AuthRequestError("network");
+          logoutCalls += 1;
+          if (logoutCalls === 1) throw new AuthRequestError("network");
+          expect(useSessionStore.getState().csrfToken).toBe(authenticatedSession.csrfToken);
         }),
       }),
     );
@@ -672,6 +694,51 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="logout-error"]').textContent).toContain(
       "couldn't confirm whether you were signed out",
     );
-    expect(query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]')).toBeTruthy();
+    const retry = query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]');
+    await act(async () => {
+      retry.click();
+    });
+    await flush();
+
+    expect(calls).toBe(3);
+    expect(logoutCalls).toBe(2);
+    expect(useSessionStore.getState().status).toBe("anonymous");
+    expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
+  });
+
+  it("clears an uncertain logout warning after successful authentication", async () => {
+    let calls = 0;
+    setDefaultClient({
+      call: vi.fn(async (operation: string) => {
+        if (operation !== "getSession") throw new Error(`unexpected operation: ${operation}`);
+        calls += 1;
+        if (calls === 2) throw new ApiNetworkError();
+        return authenticatedSession;
+      }),
+    } as unknown as ApiClient);
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          throw new AuthRequestError("network");
+        }),
+      }),
+    );
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    await clickLogout(view);
+    expect(query(view.container, '[data-testid="logout-error"]')).toBeTruthy();
+
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#login-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
+    expect(query(view.container, '[data-testid="session-logout"]').textContent).toBe("Log out");
   });
 });
