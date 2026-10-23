@@ -104,6 +104,32 @@ test("signs in with a safe return target, lists registries, and logs out", async
   expect(externalRequests(observed.requests)).toEqual([]);
 });
 
+test("registers, establishes the mocked session, and lists registries", async ({ page }) => {
+  const observed = observe(page);
+  let authenticated = false;
+
+  await page.route("**/api/v1/session", (route) =>
+    authenticated ? json(route, 200, sessionFixture.authenticatedSession) : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/users/register", (route) => {
+    authenticated = true;
+    return json(route, 201, { user: sessionFixture.sessionUser, token: "session-token" });
+  });
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+
+  await page.goto("/");
+  await navigate(page, "/register");
+  await page.getByLabel("Email").fill("new@example.com");
+  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByTestId("auth-submit").click();
+
+  await expect(page.getByTestId("session-user")).toBeVisible();
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/registries");
+  expect(observed.consoleErrors).toEqual([]);
+  expect(observed.pageErrors).toEqual([]);
+});
+
 test("shows one generic credential failure, focuses the summary, blocks duplicate submits, and leaks no secrets", async ({
   page,
 }) => {
@@ -214,6 +240,25 @@ test("renders loading, empty, error, and list registry states", async ({ page })
   mode = "list";
   await page.getByTestId("registries-retry").click();
   await expect(page.getByTestId("registry-list")).toBeVisible();
+});
+
+test("registry cards reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+
+  await page.goto("/");
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+
+  const dimensions = await page.evaluate(() => ({
+    viewport: window.innerWidth,
+    document: document.documentElement.scrollWidth,
+    list: document.querySelector<HTMLElement>(".registry-list")?.getBoundingClientRect().width ?? 0,
+    card: document.querySelector<HTMLElement>(".registry-card")?.getBoundingClientRect().width ?? 0,
+  }));
+  expect(dimensions.document).toBeLessThanOrEqual(dimensions.viewport);
+  expect(dimensions.card).toBeLessThanOrEqual(dimensions.list);
 });
 
 test("refuses an unsafe return target and falls back to /registries", async ({ page }) => {

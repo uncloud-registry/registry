@@ -42,10 +42,13 @@ export default function Home() {
   const [route, setRoute] = useState<Route | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [initialSessionReady, setInitialSessionReady] = useState(false);
+  const [logoutPending, setLogoutPending] = useState(false);
   const status = useSessionStore((state) => state.status);
   const user = useSessionStore((state) => state.user);
   const bootstrap = useSessionStore((state) => state.bootstrap);
   const previousStatus = useRef<SessionStatus>(status);
+  const logoutInFlight = useRef(false);
 
   const navigate = useCallback((path: string) => {
     window.history.pushState({}, "", path);
@@ -60,7 +63,13 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    void bootstrap();
+    let active = true;
+    void bootstrap().finally(() => {
+      if (active) setInitialSessionReady(true);
+    });
+    return () => {
+      active = false;
+    };
   }, [bootstrap]);
 
   useEffect(() => {
@@ -81,7 +90,7 @@ export default function Home() {
   useEffect(() => {
     const previous = previousStatus.current;
     previousStatus.current = status;
-    if (route === null) return;
+    if (!initialSessionReady || route === null) return;
     if (status !== "anonymous" || !isProtectedRoute(route)) return;
     const expired = previous === "authenticated";
     const target = `${window.location.pathname}${window.location.search}`;
@@ -89,7 +98,7 @@ export default function Home() {
       if (expired) setNotice(SESSION_EXPIRED_NOTICE);
       navigate(`/login?returnTo=${encodeURIComponent(target)}`);
     });
-  }, [status, route, navigate]);
+  }, [status, route, navigate, initialSessionReady]);
 
   const handleAuth = useCallback(
     async (mode: AuthMode, credentials: Credentials) => {
@@ -118,14 +127,23 @@ export default function Home() {
   );
 
   const handleLogout = useCallback(async () => {
+    if (logoutInFlight.current) return;
+    logoutInFlight.current = true;
+    setLogoutPending(true);
+    setLogoutError(null);
+    let succeeded = false;
     try {
       await getDefaultAuthGateway().logout();
+      succeeded = true;
     } catch {
       // A rejected logout may leave the cookie valid, so never pretend the user
       // is signed out: keep the session and surface a bounded failure.
       setLogoutError(LOGOUT_FAILURE_MESSAGE);
-      return;
+    } finally {
+      logoutInFlight.current = false;
+      setLogoutPending(false);
     }
+    if (!succeeded) return;
     setLogoutError(null);
     useSessionStore.getState().reset();
     setNotice(null);
@@ -136,6 +154,9 @@ export default function Home() {
     if (route === null) return null;
     switch (route.kind) {
       case "login":
+        if (!initialSessionReady) {
+          return <p data-testid="auth-bootstrap-loading" role="status">Checking session…</p>;
+        }
         return (
           <div data-testid="route-login">
             <AuthForm
@@ -147,6 +168,9 @@ export default function Home() {
           </div>
         );
       case "register":
+        if (!initialSessionReady) {
+          return <p data-testid="auth-bootstrap-loading" role="status">Checking session…</p>;
+        }
         return (
           <div data-testid="route-register">
             <AuthForm
@@ -217,8 +241,10 @@ export default function Home() {
               variant="link"
               data-testid="session-logout"
               onClick={handleLogout}
+              disabled={logoutPending}
+              aria-busy={logoutPending}
             >
-              Log out
+              {logoutPending ? "Signing out…" : "Log out"}
             </Button>
           ) : null}
         </section>

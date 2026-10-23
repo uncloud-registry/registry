@@ -8,7 +8,7 @@ import type { AuthGateway } from "../lib/auth";
 import { setDefaultClient, useSessionStore } from "../lib/stores/session";
 import { useRegistryStore } from "../lib/stores/registry";
 import type { ApiClient } from "../lib/api/client";
-import { act, query, render, setInputValue, submitForm } from "./support/react";
+import { act, deferred, query, render, setInputValue, submitForm } from "./support/react";
 import type { Rendered } from "./support/react";
 
 const LOGOUT_FAILURE_MESSAGE =
@@ -75,6 +75,33 @@ afterEach(() => {
 });
 
 describe("Home authentication flows", () => {
+  it("withholds authentication controls until the initial session bootstrap settles", async () => {
+    const initial = deferred<typeof authenticatedSession>();
+    const client = {
+      call: vi.fn(async (operation: string) => {
+        if (operation === "getSession") return initial.promise;
+        if (operation === "listRegistries") return registryList;
+        throw new Error(`unexpected operation: ${operation}`);
+      }),
+    } as unknown as ApiClient;
+    setDefaultClient(client);
+    window.history.replaceState({}, "", "/login");
+
+    const view = mount();
+    await flush();
+
+    expect(query(view.container, '[data-testid="session-loading"]')).toBeTruthy();
+    expect(view.container.querySelector('[data-testid="auth-form"]')).toBeNull();
+
+    await act(async () => {
+      initial.resolve(authenticatedSession);
+      await initial.promise;
+    });
+    await flush();
+
+    expect(query(view.container, '[data-testid="auth-form"]')).toBeTruthy();
+  });
+
   it("submits registration, establishes the mocked session, and navigates to /registries", async () => {
     let established = false;
     setDefaultClient(fakeClient(() => established));
@@ -205,5 +232,32 @@ describe("Home authentication flows", () => {
     expect(useSessionStore.getState().status).toBe("anonymous");
     expect(window.location.pathname).toBe("/login");
     expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
+  });
+
+  it("serializes immediate logout activations", async () => {
+    const pending = deferred<void>();
+    const logout = vi.fn(() => pending.promise);
+    setDefaultClient(fakeClient(() => true));
+    setDefaultAuthGateway(gateway({ logout }));
+
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+
+    const button = query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]');
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(button.disabled).toBe(true);
+
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    await flush();
+    expect(useSessionStore.getState().status).toBe("anonymous");
   });
 });
