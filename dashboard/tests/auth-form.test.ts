@@ -181,6 +181,27 @@ describe("AuthForm interaction", () => {
     expect(summary.textContent).not.toContain(GENERIC_CREDENTIAL_ERROR);
   });
 
+  it("distinguishes rate limiting from rejected credentials", async () => {
+    const view = render(
+      createElement(AuthForm, {
+        mode: "login",
+        onSubmit: async () => {
+          throw new AuthRequestError("rate_limited");
+        },
+        onNavigate: () => undefined,
+      }),
+    );
+    cleanups.push(view.unmount);
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#login-password"), "correct-horse-battery");
+
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+
+    const summary = query<HTMLElement>(view.container, '[data-testid="auth-error-summary"]');
+    expect(summary.textContent).toContain("Too many attempts");
+    expect(summary.textContent).not.toContain(GENERIC_CREDENTIAL_ERROR);
+  });
+
   it("navigates to the other auth route with safe client routing", async () => {
     const onNavigate = vi.fn();
     const view = render(

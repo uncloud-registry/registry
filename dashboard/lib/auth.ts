@@ -23,6 +23,7 @@ export type AuthFailureKind =
   | "invalid_credentials"
   | "validation"
   | "conflict"
+  | "rate_limited"
   | "network"
   | "aborted"
   | "unexpected";
@@ -108,6 +109,8 @@ export class FetchAuthGateway implements AuthGateway {
         throw new AuthRequestError("invalid_credentials");
       case 409:
         throw new AuthRequestError("conflict");
+      case 429:
+        throw new AuthRequestError("rate_limited");
       default:
         throw new AuthRequestError("unexpected");
     }

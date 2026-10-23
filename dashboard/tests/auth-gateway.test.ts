@@ -85,6 +85,14 @@ describe("FetchAuthGateway", () => {
     ).rejects.toMatchObject({ kind: "network" });
   });
 
+  it("classifies rate limiting without reporting rejected credentials", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => responseLike(429)));
+
+    await expect(
+      gateway().authenticate("login", { email: EMAIL, password: PASSWORD }),
+    ).rejects.toMatchObject({ kind: "rate_limited" });
+  });
+
   it("posts logout with the in-memory CSRF token and no body secret", async () => {
     const fetchMock = vi.fn(async () => responseLike(204));
     vi.stubGlobal("fetch", fetchMock);

@@ -404,6 +404,28 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   expect(await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth)).toBeLessThanOrEqual(
     320,
   );
+  const browserZoomLayout = await page.getByTestId("auth-form").evaluate((form) => {
+    const bounds = form.getBoundingClientRect();
+    const controls = [...form.querySelectorAll("input, button")].map((element) => {
+      const control = element.getBoundingClientRect();
+      return { width: control.width, height: control.height };
+    });
+    return {
+      left: bounds.left,
+      right: bounds.right,
+      viewportWidth: window.innerWidth,
+      documentWidth: document.documentElement.scrollWidth,
+      controls,
+    };
+  });
+  expect(browserZoomLayout.left).toBeGreaterThanOrEqual(0);
+  expect(browserZoomLayout.right).toBeLessThanOrEqual(browserZoomLayout.viewportWidth);
+  expect(browserZoomLayout.documentWidth).toBeLessThanOrEqual(browserZoomLayout.viewportWidth);
+  expect(browserZoomLayout.controls.every((control) => control.width > 0 && control.height > 0)).toBe(
+    true,
+  );
+  await page.getByLabel("Email").focus();
+  await expect(page.getByLabel("Email")).toBeFocused();
   await browserZoom.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
   await browserZoom.detach();
 
