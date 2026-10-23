@@ -1,0 +1,209 @@
+import { createElement } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import Home from "../app/page";
+import { ApiError } from "../lib/api/errors";
+import { authenticatedSession, registryList } from "../lib/api/fixtures";
+import { AuthRequestError, setDefaultAuthGateway } from "../lib/auth";
+import type { AuthGateway } from "../lib/auth";
+import { setDefaultClient, useSessionStore } from "../lib/stores/session";
+import { useRegistryStore } from "../lib/stores/registry";
+import type { ApiClient } from "../lib/api/client";
+import { act, query, render, setInputValue, submitForm } from "./support/react";
+import type { Rendered } from "./support/react";
+
+const LOGOUT_FAILURE_MESSAGE =
+  "We couldn't sign you out. You are still signed in. Please try again.";
+
+const cleanups: Array<() => void> = [];
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function fakeClient(isEstablished: () => boolean): ApiClient {
+  return {
+    call: vi.fn(async (operation: string) => {
+      if (operation === "getSession") {
+        if (!isEstablished()) throw new ApiError("unauthenticated", 401, false);
+        return authenticatedSession;
+      }
+      if (operation === "listRegistries") return registryList;
+      throw new Error(`unexpected operation: ${operation}`);
+    }),
+  } as unknown as ApiClient;
+}
+
+function mount(): Rendered {
+  const view = render(createElement(Home));
+  cleanups.push(view.unmount);
+  return view;
+}
+
+function gateway(overrides: Partial<AuthGateway> = {}): AuthGateway {
+  return {
+    authenticate: vi.fn(async () => undefined),
+    logout: vi.fn(async () => undefined),
+    ...overrides,
+  };
+}
+
+async function clickLogout(view: Rendered): Promise<void> {
+  const button = query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]');
+  await act(async () => {
+    button.click();
+  });
+  await flush();
+}
+
+beforeEach(() => {
+  setDefaultAuthGateway(null);
+  setDefaultClient(null);
+  useSessionStore.getState().reset();
+  useRegistryStore.getState().stop();
+});
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.();
+  document.body.innerHTML = "";
+  setDefaultAuthGateway(null);
+  setDefaultClient(null);
+  useSessionStore.getState().reset();
+  useRegistryStore.getState().stop();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("Home authentication flows", () => {
+  it("submits registration, establishes the mocked session, and navigates to /registries", async () => {
+    let established = false;
+    setDefaultClient(fakeClient(() => established));
+    const auth = gateway({
+      authenticate: vi.fn(async () => {
+        established = true;
+      }),
+    });
+    setDefaultAuthGateway(auth);
+
+    window.history.replaceState({}, "", "/register");
+    const view = mount();
+    await flush();
+    expect(query(view.container, '[data-testid="route-register"]')).toBeTruthy();
+
+    setInputValue(query<HTMLInputElement>(view.container, "#register-email"), "new@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#register-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+
+    expect(auth.authenticate).toHaveBeenCalledWith("register", {
+      email: "new@example.com",
+      password: "correct-horse-battery",
+    });
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(useSessionStore.getState().user?.email).toBe(authenticatedSession.user.email);
+    expect(window.location.pathname).toBe("/registries");
+  });
+
+  it.each([
+    ["https://evil.example.com/steal", "absolute external origin"],
+    ["//evil.example.com", "protocol-relative"],
+    ["/api/v1/session", "service prefix"],
+    ["/not-a-dashboard-route", "unknown route"],
+  ])("cannot escape to an unsafe returnTo (%s) and falls back to /registries", async (target) => {
+    let established = false;
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(
+      gateway({
+        authenticate: vi.fn(async () => {
+          established = true;
+        }),
+      }),
+    );
+
+    window.history.replaceState({}, "", `/login?returnTo=${encodeURIComponent(target)}`);
+    const view = mount();
+    await flush();
+    const origin = window.location.origin;
+    expect(query(view.container, '[data-testid="route-login"]')).toBeTruthy();
+
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#login-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(window.location.pathname).toBe("/registries");
+    expect(window.location.origin).toBe(origin);
+    expect(window.location.href).not.toContain("evil.example.com");
+  });
+
+  it("retains the authenticated session and shows an accessible failure when logout is rejected", async () => {
+    setDefaultClient(fakeClient(() => true));
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          throw new AuthRequestError("unexpected");
+        }),
+      }),
+    );
+
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    expect(query(view.container, '[data-testid="session-user"]')).toBeTruthy();
+
+    await clickLogout(view);
+
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(query(view.container, '[data-testid="session-user"]')).toBeTruthy();
+    expect(window.location.pathname).toBe("/registries");
+
+    const failure = query<HTMLElement>(view.container, '[data-testid="logout-error"]');
+    expect(failure.getAttribute("role")).toBe("alert");
+    expect(failure.textContent).toContain(LOGOUT_FAILURE_MESSAGE);
+  });
+
+  it("retains the authenticated session and shows the failure when logout has a transport error", async () => {
+    setDefaultClient(fakeClient(() => true));
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          throw new AuthRequestError("network");
+        }),
+      }),
+    );
+
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+
+    await clickLogout(view);
+
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(window.location.pathname).toBe("/registries");
+    expect(
+      query<HTMLElement>(view.container, '[data-testid="logout-error"]').textContent,
+    ).toContain(LOGOUT_FAILURE_MESSAGE);
+  });
+
+  it("clears the session and navigates to /login on successful logout", async () => {
+    setDefaultClient(fakeClient(() => true));
+    setDefaultAuthGateway(gateway());
+
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+
+    await clickLogout(view);
+
+    expect(useSessionStore.getState().status).toBe("anonymous");
+    expect(window.location.pathname).toBe("/login");
+    expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
+  });
+});

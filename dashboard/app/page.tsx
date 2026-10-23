@@ -5,6 +5,7 @@ import { AuthForm } from "../components/auth/AuthForm";
 import type { AuthMode, Credentials } from "../components/auth/AuthForm";
 import { RegistryList } from "../components/registries/RegistryList";
 import { Button } from "../components/ui/Button";
+import { Callout } from "../components/ui/Callout";
 import { getDefaultAuthGateway } from "../lib/auth";
 import { parseRoute } from "../lib/routing";
 import type { Route } from "../lib/routing";
@@ -15,6 +16,8 @@ import type { SessionStatus } from "../lib/stores/session";
 
 const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
 const DEFAULT_RETURN_PATH = "/registries";
+const LOGOUT_FAILURE_MESSAGE =
+  "We couldn't sign you out. You are still signed in. Please try again.";
 
 const PROTECTED_ROUTE_KINDS = new Set<Route["kind"]>([
   "registries",
@@ -38,6 +41,7 @@ function safeReturnPath(candidate: string | null): string | null {
 export default function Home() {
   const [route, setRoute] = useState<Route | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const status = useSessionStore((state) => state.status);
   const user = useSessionStore((state) => state.user);
   const bootstrap = useSessionStore((state) => state.bootstrap);
@@ -117,8 +121,12 @@ export default function Home() {
     try {
       await getDefaultAuthGateway().logout();
     } catch {
-      // Clear the in-memory session regardless of transport outcome.
+      // A rejected logout may leave the cookie valid, so never pretend the user
+      // is signed out: keep the session and surface a bounded failure.
+      setLogoutError(LOGOUT_FAILURE_MESSAGE);
+      return;
     }
+    setLogoutError(null);
     useSessionStore.getState().reset();
     setNotice(null);
     navigate("/login");
@@ -196,9 +204,6 @@ export default function Home() {
       </a>
       <main id="main-content">
         <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>
-        <p data-testid="smoke-status">
-          Static export shell. No live network requests are made.
-        </p>
         <section data-testid="session-state" data-session-status={status}>
           {status === "authenticated" && user ? (
             <span data-testid="session-user">{user.email}</span>
@@ -217,6 +222,11 @@ export default function Home() {
             </Button>
           ) : null}
         </section>
+        {logoutError ? (
+          <Callout tone="danger" testId="logout-error">
+            {logoutError}
+          </Callout>
+        ) : null}
         <section data-testid="route">{renderRoute()}</section>
       </main>
     </>

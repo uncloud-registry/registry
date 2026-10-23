@@ -106,8 +106,9 @@ export class FetchAuthGateway implements AuthGateway {
     if (typeof token === "string" && token.length > 0) {
       headers["x-csrf-token"] = token;
     }
+    let response: Response;
     try {
-      await this.fetchImpl(AUTH_ENDPOINTS.logout, {
+      response = await this.fetchImpl(AUTH_ENDPOINTS.logout, {
         method: "POST",
         headers,
         credentials: "same-origin",
@@ -117,6 +118,10 @@ export class FetchAuthGateway implements AuthGateway {
       if (signal?.aborted || isAbortName(error)) throw new AuthRequestError("aborted");
       throw new AuthRequestError("network");
     }
+    // A rejected logout must never look successful: the session cookie may
+    // still be valid. Reject with a bounded, data-free error and never read the
+    // response body, so no server detail can leak through the UI.
+    if (!response.ok) throw new AuthRequestError("unexpected");
   }
 }
 

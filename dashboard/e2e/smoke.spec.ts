@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 const origin = "http://127.0.0.1:4318";
 
-test("static export boots with no console errors and no live network requests", async ({
+test("static export boots with no console errors and no external network requests", async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -28,9 +28,7 @@ test("static export boots with no console errors and no live network requests", 
 
   await page.goto("/");
   await expect(page.getByTestId("smoke-heading")).toBeVisible();
-  await expect(page.getByTestId("smoke-status")).toContainText(
-    "No live network requests",
-  );
+  await expect(page.getByTestId("session-user")).toHaveText("smoke@example.com");
 
   const external = requests.filter((url) => {
     if (url.startsWith("data:") || url.startsWith("blob:")) return false;

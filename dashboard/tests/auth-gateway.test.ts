@@ -97,6 +97,26 @@ describe("FetchAuthGateway", () => {
     expect((init.headers as Record<string, string>)["x-csrf-token"]).toBe("a".repeat(64));
     expect(init.body).toBeUndefined();
   });
+
+  it("rejects a non-success logout with a bounded error that never leaks the response body", async () => {
+    const bodySecret = "logout-response-body-SECRET";
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      text: async () => bodySecret,
+      json: async () => ({ error: { message: bodySecret } }),
+      headers: { get: () => null },
+    } as unknown as Response));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const error = await gateway().logout().catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(AuthRequestError);
+    expect((error as AuthRequestError).kind).toBe("unexpected");
+    expect((error as Error).message).toBe("authentication request failed");
+    expect((error as Error).message).not.toContain(bodySecret);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("default auth gateway injection", () => {

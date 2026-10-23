@@ -216,6 +216,60 @@ test("renders loading, empty, error, and list registry states", async ({ page })
   await expect(page.getByTestId("registry-list")).toBeVisible();
 });
 
+test("refuses an unsafe return target and falls back to /registries", async ({ page }) => {
+  const observed = observe(page);
+  let authenticated = false;
+
+  await page.route("**/api/v1/session", (route) =>
+    authenticated ? json(route, 200, sessionFixture.authenticatedSession) : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/auth/login", (route) => {
+    authenticated = true;
+    return json(route, 200, { user: sessionFixture.sessionUser, token: "session-token" });
+  });
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+
+  await page.goto("/");
+  await navigate(page, "/login?returnTo=https%3A%2F%2Fevil.example.com%2Fsteal");
+  await page.getByLabel("Email").fill("alice@example.com");
+  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByTestId("auth-submit").click();
+
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  const url = new URL(page.url());
+  expect(url.pathname).toBe("/registries");
+  expect(url.origin).toBe(origin);
+  expect(page.url()).not.toContain("evil.example.com");
+  expect(externalRequests(observed.requests)).toEqual([]);
+  expect(observed.consoleErrors).toEqual([]);
+  expect(observed.pageErrors).toEqual([]);
+});
+
+test("retains the session and shows an accessible failure when logout is rejected", async ({ page }) => {
+  const observed = observe(page);
+
+  await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+  await page.route("**/ui/logout", (route) =>
+    json(route, 500, { error: { code: "internal", message: "down", retryable: true } }),
+  );
+
+  await page.goto("/");
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+
+  await page.getByTestId("session-logout").click();
+
+  const failure = page.getByTestId("logout-error");
+  await expect(failure).toBeVisible();
+  await expect(failure).toHaveAttribute("role", "alert");
+  await expect(failure).toContainText("still signed in");
+  await expect(page.getByTestId("session-user")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/registries");
+  expect(observed.pageErrors).toEqual([]);
+});
+
 test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secrets", async ({ page }) => {
   const observed = observe(page);
   let authenticated = false;
