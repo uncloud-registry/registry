@@ -324,6 +324,8 @@ type controlPlaneDeps struct {
 	loadInternalTLSKeyPair func(certFile, keyFile string) (tls.Certificate, error)
 	openStore              func(dbPath, lockRoot string) (*controlplane.Store, error)
 	loadInternalSecret     func(path string) ([]byte, error)
+	readSMTPPasswordFile   func(path string) (string, error)
+	newSMTPSender          func(host, port, username, password, from string) (*controlplane.SMTPSender, error)
 }
 
 func defaultDeps() controlPlaneDeps {
@@ -338,6 +340,8 @@ func defaultDeps() controlPlaneDeps {
 		loadInternalTLSKeyPair: credential.LoadTLSKeyPair,
 		openStore:              controlplane.OpenSQLiteWithLockRoot,
 		loadInternalSecret:     credential.LoadSecretFile,
+		readSMTPPasswordFile:   config.ReadSMTPPasswordFile,
+		newSMTPSender:          controlplane.NewSMTPSender,
 	}
 }
 
@@ -443,7 +447,8 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) (*controlPlaneComponents, error) {
 	if deps.newSessionManager == nil || deps.loadMasterKey == nil || deps.parseRegistrySeed == nil ||
 		deps.newRegistryIssuer == nil || deps.loadTLSKeyPair == nil || deps.loadInternalTLSKeyPair == nil ||
-		deps.openStore == nil || deps.loadInternalSecret == nil {
+		deps.openStore == nil || deps.loadInternalSecret == nil || deps.readSMTPPasswordFile == nil ||
+		deps.newSMTPSender == nil {
 		return nil, errors.New("startup dependencies must be fully supplied")
 	}
 
@@ -509,6 +514,40 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		tlsCert = &cert
 	}
 
+	// SMTP invite delivery is resolved strictly BEFORE the database opens so a
+	// bad password file or a sender construction failure causes zero persistent
+	// side effects, and a configured email mode can never silently degrade to
+	// manual delivery. The emailed accept link requires a canonical external
+	// origin, so a configured SMTP block without one fails closed here. The
+	// external origin is derived from the already-validated canonical origin
+	// (scheme+host only), so no trailing slash or path is ever concatenated.
+	var mailer controlplane.InviteMailer
+	var externalOrigin *url.URL
+	if cfg.SMTPConfigured() {
+		origin := cfg.ExternalOrigin()
+		if origin == "" {
+			return nil, errors.New("SMTP invite delivery requires a canonical external origin (set CONTROLPLANE_EXTERNAL_URL)")
+		}
+		externalOrigin, err = url.Parse(origin)
+		if err != nil {
+			return nil, errors.New("SMTP invite delivery requires a canonical external origin")
+		}
+		password := cfg.SMTPPass
+		if cfg.SMTPPassFile != "" {
+			password, err = deps.readSMTPPasswordFile(cfg.SMTPPassFile)
+			if err != nil {
+				// Data-free: never echo the password-file path or content.
+				return nil, errors.New("failed to read the SMTP password file")
+			}
+		}
+		var sender *controlplane.SMTPSender
+		sender, err = deps.newSMTPSender(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, password, cfg.SMTPFrom)
+		if err != nil {
+			return nil, err
+		}
+		mailer = sender
+	}
+
 	store, err := deps.openStore(cfg.DBPath, cfg.DBLockRoot)
 	if err != nil {
 		return nil, err
@@ -531,6 +570,8 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 		RegistryDomain: cfg.RegistryDomain,
 		FeedKeys:       feedKeyCipher,
 		SessionTTL:     cfg.SessionTTL,
+		Mailer:         mailer,
+		ExternalURL:    externalOrigin,
 	}
 
 	// Construction-only chain execution wiring: when the postage-chain block is
