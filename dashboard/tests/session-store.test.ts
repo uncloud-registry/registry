@@ -171,4 +171,24 @@ describe("default client global session reset", () => {
     expect(state.csrfToken).toBeNull();
     expect(storage.calls).toEqual([]);
   });
+
+  it("ignores a stale 401 from a request started before a newer bootstrap", async () => {
+    await useSessionStore.getState().bootstrap(successClient());
+    const response = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => response.promise));
+
+    const staleRequest = getDefaultClient().call("listRegistries");
+    await useSessionStore.getState().bootstrap(successClient());
+    response.resolve(
+      jsonResponseLike(
+        { error: { code: "unauthenticated", message: "old session", retryable: false } },
+        401,
+      ),
+    );
+
+    await expect(staleRequest).rejects.toBeInstanceOf(ApiError);
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(useSessionStore.getState().user).toEqual(sessionUser);
+    expect(useSessionStore.getState().csrfToken).toBe(authenticatedSession.csrfToken);
+  });
 });

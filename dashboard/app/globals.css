@@ -297,6 +297,7 @@ a:hover {
 .registry-card__title {
   margin: 0;
   font-size: 1.15rem;
+  overflow-wrap: anywhere;
 }
 
 .registry-card__title a {

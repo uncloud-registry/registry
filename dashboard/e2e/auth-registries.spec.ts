@@ -261,9 +261,13 @@ test("renders loading, empty, error, and list registry states", async ({ page })
 });
 
 test("registry cards reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
+  const list = structuredClone(registriesFixture.registryList) as {
+    registries: Array<{ slug: string }>;
+  };
+  list.registries[0].slug = "r".repeat(63);
   await page.setViewportSize({ width: 320, height: 800 });
   await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
-  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+  await page.route("**/api/v1/registries", (route) => json(route, 200, list));
 
   await page.goto("/");
   await navigate(page, "/registries");
@@ -274,9 +278,12 @@ test("registry cards reflow without horizontal overflow at 320 CSS pixels", asyn
     document: document.documentElement.scrollWidth,
     list: document.querySelector<HTMLElement>(".registry-list")?.getBoundingClientRect().width ?? 0,
     card: document.querySelector<HTMLElement>(".registry-card")?.getBoundingClientRect().width ?? 0,
+    titleClient: document.querySelector<HTMLElement>(".registry-card__title")?.clientWidth ?? 0,
+    titleScroll: document.querySelector<HTMLElement>(".registry-card__title")?.scrollWidth ?? 0,
   }));
   expect(dimensions.document).toBeLessThanOrEqual(dimensions.viewport);
   expect(dimensions.card).toBeLessThanOrEqual(dimensions.list);
+  expect(dimensions.titleScroll).toBeLessThanOrEqual(dimensions.titleClient);
 });
 
 test("refuses an unsafe return target and falls back to /registries", async ({ page }) => {

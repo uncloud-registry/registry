@@ -1,9 +1,9 @@
 import { create } from "zustand";
 import { FetchApiClient } from "../api/client";
-import type { ApiClient } from "../api/client";
+import type { ApiClient, RequestOptions } from "../api/client";
 import { ApiError } from "../api/errors";
 import { ERROR_STATUS } from "../api/types";
-import type { User } from "../api/types";
+import type { OperationId, OperationResponseMap, User } from "../api/types";
 
 export type SessionStatus = "anonymous" | "loading" | "authenticated";
 
@@ -20,12 +20,35 @@ const UNAUTHENTICATED_STATUS = ERROR_STATUS.unauthenticated;
 let defaultClient: ApiClient | null = null;
 let sessionGeneration = 0;
 
+class SessionAwareApiClient implements ApiClient {
+  constructor(private readonly inner: ApiClient) {}
+
+  async call<K extends OperationId>(
+    operationId: K,
+    options?: RequestOptions<K>,
+  ): Promise<OperationResponseMap[K]> {
+    const generation = sessionGeneration;
+    try {
+      return await this.inner.call(operationId, options);
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.status === UNAUTHENTICATED_STATUS &&
+        generation === sessionGeneration
+      ) {
+        useSessionStore.getState().reset();
+      }
+      throw error;
+    }
+  }
+}
+
 export function getDefaultClient(): ApiClient {
   if (defaultClient === null) {
-    defaultClient = new FetchApiClient({
+    const transport = new FetchApiClient({
       getCsrfToken: () => useSessionStore.getState().csrfToken,
-      onUnauthorized: () => useSessionStore.getState().reset(),
     });
+    defaultClient = new SessionAwareApiClient(transport);
   }
   return defaultClient;
 }
