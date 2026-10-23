@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Home from "../app/page";
 import type { Credentials } from "../components/auth/AuthForm";
-import { ApiError } from "../lib/api/errors";
+import { ApiError, ApiNetworkError } from "../lib/api/errors";
 import { authenticatedSession, registryList } from "../lib/api/fixtures";
 import { AuthRequestError, setDefaultAuthGateway } from "../lib/auth";
 import type { AuthGateway } from "../lib/auth";
@@ -223,6 +223,26 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="auth-notice"]').textContent).toContain(
       "Your session expired",
     );
+  });
+
+  it("distinguishes a remount session-check failure from expiry", async () => {
+    setDefaultClient(fakeClient(() => true));
+    await useSessionStore.getState().bootstrap();
+    setDefaultClient({
+      call: vi.fn(async () => {
+        throw new ApiNetworkError();
+      }),
+    } as unknown as ApiClient);
+    window.history.replaceState({}, "", "/registries");
+
+    const view = mount();
+    await flush();
+    await flush();
+
+    expect(window.location.pathname).toBe("/login");
+    const notice = query(view.container, '[data-testid="auth-notice"]').textContent ?? "";
+    expect(notice).toContain("couldn't verify your session");
+    expect(notice).not.toContain("expired");
   });
 
   it("serializes superseding credential requests so the latest session wins", async () => {
@@ -521,5 +541,75 @@ describe("Home authentication flows", () => {
     expect(authenticate).toHaveBeenCalledTimes(1);
     expect(useSessionStore.getState().status).toBe("authenticated");
     expect(window.location.pathname).toBe("/registries");
+  });
+
+  it("does not report intentional logout as expiry after Home remount", async () => {
+    let established = true;
+    const pending = deferred<void>();
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          await pending.promise;
+          established = false;
+        }),
+      }),
+    );
+    window.history.replaceState({}, "", "/registries");
+    const firstView = render(createElement(Home));
+    await flush();
+    await act(async () => {
+      query<HTMLButtonElement>(firstView.container, '[data-testid="session-logout"]').click();
+    });
+    firstView.unmount();
+
+    const secondView = mount();
+    await flush();
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    await flush();
+
+    expect(window.location.pathname).toBe("/login");
+    expect(window.location.search).toBe("");
+    expect(secondView.container.querySelector('[data-testid="auth-notice"]')).toBeNull();
+  });
+
+  it("does not claim logout failed while the session is still signed in after expiry", async () => {
+    const pending = deferred<void>();
+    let established = true;
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(
+      gateway({
+        logout: vi.fn(async () => {
+          await pending.promise;
+          throw new AuthRequestError("unexpected");
+        }),
+      }),
+    );
+    useSessionStore.setState({
+      status: "authenticated",
+      user: authenticatedSession.user,
+      csrfToken: authenticatedSession.csrfToken,
+    });
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    await act(async () => {
+      query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]').click();
+    });
+    established = false;
+    await act(async () => {
+      useSessionStore.getState().reset("unauthenticated");
+    });
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    await flush();
+
+    expect(useSessionStore.getState().status).toBe("anonymous");
+    expect(view.container.querySelector('[data-testid="logout-error"]')).toBeNull();
   });
 });

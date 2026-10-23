@@ -378,6 +378,18 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   });
   await expect(page.getByLabel("Email")).toBeVisible();
   await expect(page.getByTestId("auth-submit")).toBeVisible();
+  const zoomLayout = await page.getByTestId("auth-form").evaluate((form) => {
+    const bounds = form.getBoundingClientRect();
+    return {
+      left: bounds.left,
+      right: bounds.right,
+      viewportWidth: window.innerWidth,
+      documentWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(zoomLayout.left).toBeGreaterThanOrEqual(0);
+  expect(zoomLayout.right).toBeLessThanOrEqual(zoomLayout.viewportWidth);
+  expect(zoomLayout.documentWidth).toBeLessThanOrEqual(zoomLayout.viewportWidth);
 
   await page.getByLabel("Email").focus();
   await page.keyboard.type("alice@example.com");

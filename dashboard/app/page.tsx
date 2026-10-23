@@ -13,9 +13,10 @@ import { serializeSessionTransition } from "../lib/session-transitions";
 import { attachRegistryPoller } from "../lib/stores/registry-lifecycle";
 import { useRegistryStore } from "../lib/stores/registry";
 import { useSessionStore } from "../lib/stores/session";
-import type { SessionStatus } from "../lib/stores/session";
 
 const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
+const SESSION_UNAVAILABLE_NOTICE =
+  "We couldn't verify your session. Check your connection and sign in again.";
 const DEFAULT_RETURN_PATH = "/registries";
 const LOGOUT_FAILURE_MESSAGE =
   "We couldn't sign you out. You are still signed in. Please try again.";
@@ -48,8 +49,7 @@ export default function Home() {
   const status = useSessionStore((state) => state.status);
   const user = useSessionStore((state) => state.user);
   const bootstrap = useSessionStore((state) => state.bootstrap);
-  const previousStatus = useRef<SessionStatus>(status);
-  const authenticatedSinceMount = useRef(status === "authenticated");
+  const endReason = useSessionStore((state) => state.endReason);
   const logoutInFlight = useRef(false);
   const authAttempt = useRef(0);
   const mounted = useRef(false);
@@ -104,19 +104,21 @@ export default function Home() {
   }, [route, status]);
 
   useEffect(() => {
-    const previous = previousStatus.current;
-    if (status === "authenticated") authenticatedSinceMount.current = true;
-    previousStatus.current = status;
     if (!initialSessionReady || route === null) return;
     if (status !== "anonymous" || !isProtectedRoute(route)) return;
-    const expired = previous === "authenticated" || authenticatedSinceMount.current;
-    authenticatedSinceMount.current = false;
     const target = `${window.location.pathname}${window.location.search}`;
     queueMicrotask(() => {
-      if (expired) setNotice(SESSION_EXPIRED_NOTICE);
+      if (endReason === "logout") {
+        setNotice(null);
+        navigate("/login");
+        return;
+      }
+      setNotice(
+        endReason === "unavailable" ? SESSION_UNAVAILABLE_NOTICE : SESSION_EXPIRED_NOTICE,
+      );
       navigate(`/login?returnTo=${encodeURIComponent(target)}`);
     });
-  }, [status, route, navigate, initialSessionReady]);
+  }, [status, endReason, route, navigate, initialSessionReady]);
 
   const handleAuth = useCallback(
     async (mode: AuthMode, credentials: Credentials) => {
@@ -174,8 +176,16 @@ export default function Home() {
     setLogoutError(null);
     try {
       await serializeSessionTransition(async () => {
-        await getDefaultAuthGateway().logout();
-        useSessionStore.getState().reset();
+        try {
+          await getDefaultAuthGateway().logout();
+        } catch {
+          await useSessionStore.getState().bootstrap();
+          if (mounted.current && useSessionStore.getState().status === "authenticated") {
+            setLogoutError(LOGOUT_FAILURE_MESSAGE);
+          }
+          return;
+        }
+        useSessionStore.getState().reset("logout");
         if (!mounted.current) return;
         setLogoutError(null);
         setNotice(null);
@@ -184,10 +194,6 @@ export default function Home() {
           navigate("/login");
         }
       });
-    } catch {
-      // A rejected logout may leave the cookie valid, so never pretend the user
-      // is signed out: keep the session and surface a bounded failure.
-      if (mounted.current) setLogoutError(LOGOUT_FAILURE_MESSAGE);
     } finally {
       logoutInFlight.current = false;
       if (mounted.current) setLogoutPending(false);

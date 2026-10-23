@@ -6,13 +6,15 @@ import { ERROR_STATUS } from "../api/types";
 import type { OperationId, OperationResponseMap, User } from "../api/types";
 
 export type SessionStatus = "anonymous" | "loading" | "authenticated";
+export type SessionEndReason = "unauthenticated" | "logout" | "unavailable" | null;
 
 export interface SessionState {
   readonly status: SessionStatus;
   readonly user: User | null;
   readonly csrfToken: string | null;
+  readonly endReason: SessionEndReason;
   bootstrap(client?: ApiClient): Promise<void>;
-  reset(): void;
+  reset(reason?: Exclude<SessionEndReason, null>): void;
 }
 
 const UNAUTHENTICATED_STATUS = ERROR_STATUS.unauthenticated;
@@ -36,7 +38,7 @@ class SessionAwareApiClient implements ApiClient {
         error.status === UNAUTHENTICATED_STATUS &&
         generation === sessionGeneration
       ) {
-        useSessionStore.getState().reset();
+        useSessionStore.getState().reset("unauthenticated");
       }
       throw error;
     }
@@ -67,6 +69,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
   status: "anonymous",
   user: null,
   csrfToken: null,
+  endReason: null,
   async bootstrap(client = getDefaultClient()) {
     const generation = ++sessionGeneration;
     set({ status: "loading" });
@@ -77,18 +80,19 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
         status: "authenticated",
         user: session.user,
         csrfToken: session.csrfToken,
+        endReason: null,
       });
     } catch (error) {
       if (generation !== sessionGeneration) return;
       if (error instanceof ApiError && error.status === UNAUTHENTICATED_STATUS) {
-        get().reset();
+        get().reset("unauthenticated");
         return;
       }
-      set({ ...ANONYMOUS });
+      set({ ...ANONYMOUS, endReason: "unavailable" });
     }
   },
-  reset() {
+  reset(reason = "logout") {
     sessionGeneration += 1;
-    set({ ...ANONYMOUS });
+    set({ ...ANONYMOUS, endReason: reason });
   },
 }));
