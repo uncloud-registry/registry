@@ -1,60 +1,52 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AuthForm } from "../components/auth/AuthForm";
+import type { AuthMode, Credentials } from "../components/auth/AuthForm";
+import { RegistryList } from "../components/registries/RegistryList";
+import { Button } from "../components/ui/Button";
+import { getDefaultAuthGateway } from "../lib/auth";
 import { parseRoute } from "../lib/routing";
 import type { Route } from "../lib/routing";
-import { useRegistryStore } from "../lib/stores/registry";
 import { attachRegistryPoller } from "../lib/stores/registry-lifecycle";
+import { useRegistryStore } from "../lib/stores/registry";
 import { useSessionStore } from "../lib/stores/session";
+import type { SessionStatus } from "../lib/stores/session";
 
-function RouteView({ route }: { route: Route | null }) {
-  if (route === null) return null;
-  switch (route.kind) {
-    case "login":
-      return <p data-testid="route-login">Sign in</p>;
-    case "register":
-      return <p data-testid="route-register">Create an account</p>;
-    case "registries":
-      return <p data-testid="route-registries">Registries</p>;
-    case "registries-new":
-      return <p data-testid="route-registries-new">New registry</p>;
-    case "registry-repositories":
-      return (
-        <p data-testid="route-registry-repositories">
-          Repositories for registry {route.registryId}
-        </p>
-      );
-    case "registry-members":
-      return (
-        <p data-testid="route-registry-members">
-          Members for registry {route.registryId}
-        </p>
-      );
-    case "registry-storage":
-      return (
-        <p data-testid="route-registry-storage">
-          Storage for registry {route.registryId}
-        </p>
-      );
-    case "registry-settings":
-      return (
-        <p data-testid="route-registry-settings">
-          Settings for registry {route.registryId}
-        </p>
-      );
-    case "accept":
-      return <p data-testid="route-accept">Accept invitation</p>;
-    case "not-found":
-    default:
-      return <p data-testid="route-not-found">Not Found</p>;
-  }
+const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
+const DEFAULT_RETURN_PATH = "/registries";
+
+const PROTECTED_ROUTE_KINDS = new Set<Route["kind"]>([
+  "registries",
+  "registries-new",
+  "registry-repositories",
+  "registry-members",
+  "registry-storage",
+  "registry-settings",
+]);
+
+function isProtectedRoute(route: Route): boolean {
+  return PROTECTED_ROUTE_KINDS.has(route.kind);
+}
+
+/** Only an approved dashboard route can be a post-auth return target. */
+function safeReturnPath(candidate: string | null): string | null {
+  if (candidate === null || candidate.length === 0) return null;
+  return isProtectedRoute(parseRoute(candidate)) ? candidate : null;
 }
 
 export default function Home() {
   const [route, setRoute] = useState<Route | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const status = useSessionStore((state) => state.status);
   const user = useSessionStore((state) => state.user);
   const bootstrap = useSessionStore((state) => state.bootstrap);
+  const previousStatus = useRef<SessionStatus>(status);
+
+  const navigate = useCallback((path: string) => {
+    window.history.pushState({}, "", path);
+    setRoute(parseRoute(window.location.pathname));
+  }, []);
 
   useEffect(() => {
     const sync = () => setRoute(parseRoute(window.location.pathname));
@@ -82,24 +74,151 @@ export default function Home() {
     return () => handle.dispose();
   }, [route, status]);
 
+  useEffect(() => {
+    const previous = previousStatus.current;
+    previousStatus.current = status;
+    if (route === null) return;
+    if (status !== "anonymous" || !isProtectedRoute(route)) return;
+    const expired = previous === "authenticated";
+    const target = `${window.location.pathname}${window.location.search}`;
+    queueMicrotask(() => {
+      if (expired) setNotice(SESSION_EXPIRED_NOTICE);
+      navigate(`/login?returnTo=${encodeURIComponent(target)}`);
+    });
+  }, [status, route, navigate]);
+
+  const handleAuth = useCallback(
+    async (mode: AuthMode, credentials: Credentials) => {
+      await getDefaultAuthGateway().authenticate(mode, credentials);
+      await useSessionStore.getState().bootstrap();
+      if (useSessionStore.getState().status !== "authenticated") {
+        throw new Error("authentication did not establish a session");
+      }
+      setNotice(null);
+      const requested = safeReturnPath(
+        new URLSearchParams(window.location.search).get("returnTo"),
+      );
+      navigate(requested ?? DEFAULT_RETURN_PATH);
+    },
+    [navigate],
+  );
+
+  const handleAuthNavigate = useCallback(
+    (path: string) => {
+      const requested = safeReturnPath(
+        new URLSearchParams(window.location.search).get("returnTo"),
+      );
+      navigate(requested ? `${path}?returnTo=${encodeURIComponent(requested)}` : path);
+    },
+    [navigate],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await getDefaultAuthGateway().logout();
+    } catch {
+      // Clear the in-memory session regardless of transport outcome.
+    }
+    useSessionStore.getState().reset();
+    setNotice(null);
+    navigate("/login");
+  }, [navigate]);
+
+  function renderRoute() {
+    if (route === null) return null;
+    switch (route.kind) {
+      case "login":
+        return (
+          <div data-testid="route-login">
+            <AuthForm
+              mode="login"
+              onSubmit={(credentials) => handleAuth("login", credentials)}
+              onNavigate={handleAuthNavigate}
+              notice={notice}
+            />
+          </div>
+        );
+      case "register":
+        return (
+          <div data-testid="route-register">
+            <AuthForm
+              mode="register"
+              onSubmit={(credentials) => handleAuth("register", credentials)}
+              onNavigate={handleAuthNavigate}
+              notice={notice}
+            />
+          </div>
+        );
+      case "registries":
+        return (
+          <div data-testid="route-registries">
+            <RegistryList onNavigate={navigate} />
+          </div>
+        );
+      case "registries-new":
+        return <p data-testid="route-registries-new">New registry</p>;
+      case "registry-repositories":
+        return (
+          <p data-testid="route-registry-repositories">
+            Repositories for registry {route.registryId}
+          </p>
+        );
+      case "registry-members":
+        return (
+          <p data-testid="route-registry-members">
+            Members for registry {route.registryId}
+          </p>
+        );
+      case "registry-storage":
+        return (
+          <p data-testid="route-registry-storage">
+            Storage for registry {route.registryId}
+          </p>
+        );
+      case "registry-settings":
+        return (
+          <p data-testid="route-registry-settings">
+            Settings for registry {route.registryId}
+          </p>
+        );
+      case "accept":
+        return <p data-testid="route-accept">Accept invitation</p>;
+      case "not-found":
+      default:
+        return <p data-testid="route-not-found">Not Found</p>;
+    }
+  }
+
   return (
-    <main>
-      <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>
-      <p data-testid="smoke-status">
-        Static export shell. No live network requests are made.
-      </p>
-      <section data-testid="session-state" data-session-status={status}>
-        {status === "authenticated" && user ? (
-          <span data-testid="session-user">{user.email}</span>
-        ) : status === "loading" ? (
-          <span data-testid="session-loading">loading session</span>
-        ) : (
-          <span data-testid="session-anonymous">anonymous</span>
-        )}
-      </section>
-      <section data-testid="route">
-        <RouteView route={route} />
-      </section>
-    </main>
+    <>
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      <main id="main-content">
+        <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>
+        <p data-testid="smoke-status">
+          Static export shell. No live network requests are made.
+        </p>
+        <section data-testid="session-state" data-session-status={status}>
+          {status === "authenticated" && user ? (
+            <span data-testid="session-user">{user.email}</span>
+          ) : status === "loading" ? (
+            <span data-testid="session-loading">loading session</span>
+          ) : (
+            <span data-testid="session-anonymous">anonymous</span>
+          )}
+          {status === "authenticated" ? (
+            <Button
+              variant="link"
+              data-testid="session-logout"
+              onClick={handleLogout}
+            >
+              Log out
+            </Button>
+          ) : null}
+        </section>
+        <section data-testid="route">{renderRoute()}</section>
+      </main>
+    </>
   );
 }

@@ -1,0 +1,260 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
+
+const origin = "http://127.0.0.1:4318";
+
+const sessionFixture = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL("../../api/fixtures/session-authenticated.json", import.meta.url)),
+    "utf8",
+  ),
+) as { authenticatedSession: unknown; sessionUser: unknown };
+
+const registriesFixture = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../api/fixtures/registries.json", import.meta.url)), "utf8"),
+) as { registryList: unknown };
+
+const GENERIC_CREDENTIAL_ERROR = "Email or password is incorrect.";
+
+interface Observed {
+  readonly requests: string[];
+  readonly consoleMessages: string[];
+  readonly consoleErrors: string[];
+  readonly pageErrors: string[];
+}
+
+function observe(page: Page): Observed {
+  const requests: string[] = [];
+  const consoleMessages: string[] = [];
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("request", (request) => requests.push(request.url()));
+  page.on("console", (message) => {
+    consoleMessages.push(message.text());
+    // The browser logs an error line for every non-2xx response; those are
+    // intentional mocked states here, not JavaScript errors. All console text
+    // is still retained above for secret scanning.
+    if (message.type() === "error" && !message.text().includes("Failed to load resource")) {
+      consoleErrors.push(message.text());
+    }
+  });
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  return { requests, consoleMessages, consoleErrors, pageErrors };
+}
+
+function externalRequests(requests: string[]): string[] {
+  return requests.filter((url) => {
+    if (url.startsWith("data:") || url.startsWith("blob:")) return false;
+    return new URL(url).origin !== origin;
+  });
+}
+
+function json(route: Route, status: number, body: unknown): Promise<void> {
+  return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+}
+
+const unauthorized = { error: { code: "unauthenticated", message: "no session", retryable: false } };
+
+async function navigate(page: Page, path: string): Promise<void> {
+  await page.evaluate((next) => {
+    window.history.pushState({}, "", next);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, path);
+}
+
+test("signs in with a safe return target, lists registries, and logs out", async ({ page }) => {
+  const observed = observe(page);
+  let authenticated = false;
+
+  await page.route("**/api/v1/session", (route) =>
+    authenticated ? json(route, 200, sessionFixture.authenticatedSession) : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/auth/login", (route) => {
+    authenticated = true;
+    return json(route, 200, { user: sessionFixture.sessionUser, token: "session-token" });
+  });
+  await page.route("**/ui/logout", (route) => {
+    authenticated = false;
+    return route.fulfill({ status: 204, body: "" });
+  });
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-anonymous")).toBeVisible();
+
+  await navigate(page, "/login?returnTo=%2Fregistries");
+  await expect(page.getByTestId("auth-form")).toBeVisible();
+  await page.getByLabel("Email").fill("alice@example.com");
+  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByTestId("auth-submit").click();
+
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/registries");
+  await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
+  await expect(page.getByTestId("lifecycle-state")).toContainText("Ready");
+
+  await page.getByTestId("session-logout").click();
+  await expect(page.getByTestId("session-anonymous")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/login");
+
+  expect(observed.consoleErrors).toEqual([]);
+  expect(observed.pageErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
+});
+
+test("shows one generic credential failure, focuses the summary, blocks duplicate submits, and leaks no secrets", async ({
+  page,
+}) => {
+  const observed = observe(page);
+  const secret = "correct-horse-SECRET-42";
+  let loginCalls = 0;
+
+  await page.route("**/api/v1/session", (route) => json(route, 401, unauthorized));
+  await page.route("**/api/auth/login", async (route) => {
+    loginCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return json(route, 401, { error: "invalid credentials" });
+  });
+
+  await page.goto("/");
+  await navigate(page, "/login");
+  await page.getByLabel("Email").fill("nobody@example.com");
+  await page.getByLabel("Password").fill(secret);
+
+  const submit = page.getByTestId("auth-submit");
+  await submit.click();
+  await expect(submit).toBeDisabled();
+
+  const summary = page.getByTestId("auth-error-summary");
+  await expect(summary).toBeVisible();
+  await expect(summary).toContainText(GENERIC_CREDENTIAL_ERROR);
+  await expect(summary).toBeFocused();
+  expect(loginCalls).toBe(1);
+
+  expect(await page.content()).not.toContain(secret);
+  const consoleText = observed.consoleMessages.join("\n");
+  expect(consoleText).not.toContain(secret);
+  expect(consoleText).not.toContain("nobody@example.com");
+  expect(observed.consoleErrors).toEqual([]);
+});
+
+test("redirects an expired session to login and returns to the requested route", async ({ page }) => {
+  const observed = observe(page);
+  let authenticated = true;
+  let registriesStatus = 401;
+
+  await page.route("**/api/v1/session", (route) =>
+    authenticated ? json(route, 200, sessionFixture.authenticatedSession) : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/v1/registries", (route) =>
+    registriesStatus === 200
+      ? json(route, 200, registriesFixture.registryList)
+      : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/auth/login", (route) => {
+    authenticated = true;
+    registriesStatus = 200;
+    return json(route, 200, { user: sessionFixture.sessionUser, token: "session-token" });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-user")).toBeVisible();
+
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("auth-notice")).toContainText("session expired");
+  expect(new URL(page.url()).pathname).toBe("/login");
+  expect(new URL(page.url()).searchParams.get("returnTo")).toBe("/registries");
+
+  await page.getByLabel("Email").fill("alice@example.com");
+  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByTestId("auth-submit").click();
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/registries");
+  expect(observed.consoleErrors).toEqual([]);
+});
+
+test("renders loading, empty, error, and list registry states", async ({ page }) => {
+  let mode: "hang" | "empty" | "error" | "list" = "hang";
+
+  await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
+  await page.route("**/api/v1/registries", async (route) => {
+    if (mode === "hang") {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return json(route, 200, registriesFixture.registryList);
+    }
+    if (mode === "empty") return json(route, 200, { registries: [] });
+    if (mode === "error") {
+      return json(route, 503, {
+        error: { code: "chain_unavailable", message: "down", retryable: true },
+      });
+    }
+    return json(route, 200, registriesFixture.registryList);
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("session-user")).toBeVisible();
+
+  mode = "hang";
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("registries-loading")).toBeVisible();
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+
+  mode = "empty";
+  await navigate(page, "/registries/new");
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("registries-empty")).toBeVisible();
+
+  mode = "error";
+  await navigate(page, "/registries/new");
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("registries-error")).toBeVisible();
+
+  mode = "list";
+  await page.getByTestId("registries-retry").click();
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+});
+
+test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secrets", async ({ page }) => {
+  const observed = observe(page);
+  let authenticated = false;
+  const secret = "correct-horse-SECRET-zoom";
+
+  await page.route("**/api/v1/session", (route) =>
+    authenticated ? json(route, 200, sessionFixture.authenticatedSession) : json(route, 401, unauthorized),
+  );
+  await page.route("**/api/auth/login", (route) => {
+    authenticated = true;
+    return json(route, 200, { user: sessionFixture.sessionUser, token: "session-token" });
+  });
+  await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await navigate(page, "/login");
+
+  const transitionSeconds = await page
+    .locator(".btn")
+    .first()
+    .evaluate((element) => Number.parseFloat(getComputedStyle(element).transitionDuration));
+  expect(transitionSeconds).toBeLessThan(0.05);
+
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+  });
+  await expect(page.getByLabel("Email")).toBeVisible();
+  await expect(page.getByTestId("auth-submit")).toBeVisible();
+
+  await page.getByLabel("Email").focus();
+  await page.keyboard.type("alice@example.com");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type(secret);
+  await page.keyboard.press("Enter");
+
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  expect(await page.content()).not.toContain(secret);
+  expect(observed.consoleMessages.join("\n")).not.toContain(secret);
+  expect(observed.consoleErrors).toEqual([]);
+  expect(observed.pageErrors).toEqual([]);
+});
