@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Home from "../app/page";
+import type { Credentials } from "../components/auth/AuthForm";
 import { ApiError } from "../lib/api/errors";
 import { authenticatedSession, registryList } from "../lib/api/fixtures";
 import { AuthRequestError, setDefaultAuthGateway } from "../lib/auth";
@@ -200,6 +201,68 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="route-register"]')).toBeTruthy();
   });
 
+  it("serializes superseding credential requests so the latest session wins", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    let activeEmail: string | null = null;
+    const authenticate = vi.fn(async (_mode: string, credentials: Credentials) => {
+      if (credentials.email === "alice@example.com") await first.promise;
+      else await second.promise;
+      activeEmail = credentials.email;
+    });
+    setDefaultAuthGateway(gateway({ authenticate }));
+    setDefaultClient({
+      call: vi.fn(async (operation: string) => {
+        if (operation === "getSession") {
+          if (activeEmail === null) throw new ApiError("unauthenticated", 401, false);
+          return {
+            ...authenticatedSession,
+            user: { ...authenticatedSession.user, email: activeEmail },
+          };
+        }
+        if (operation === "listRegistries") return registryList;
+        throw new Error(`unexpected operation: ${operation}`);
+      }),
+    } as unknown as ApiClient);
+
+    window.history.replaceState({}, "", "/login");
+    const view = mount();
+    await flush();
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#login-password"), "first-password");
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await act(async () => {
+      window.history.pushState({}, "", "/not-a-dashboard-route");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(query(view.container, '[data-testid="route-not-found"]')).toBeTruthy();
+    await act(async () => {
+      window.history.pushState({}, "", "/register");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    setInputValue(query<HTMLInputElement>(view.container, "#register-email"), "bob@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#register-password"), "second-password");
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      first.resolve();
+      await first.promise;
+    });
+    await flush();
+    expect(authenticate).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      second.resolve();
+      await second.promise;
+    });
+    await flush();
+
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(useSessionStore.getState().user?.email).toBe("bob@example.com");
+    expect(window.location.pathname).toBe("/registries");
+  });
+
   it.each([
     ["https://evil.example.com/steal", "absolute external origin"],
     ["//evil.example.com", "protocol-relative"],
@@ -325,5 +388,46 @@ describe("Home authentication flows", () => {
     });
     await flush();
     expect(useSessionStore.getState().status).toBe("anonymous");
+  });
+
+  it("finishes logout before a sign-in started from browser navigation", async () => {
+    let established = true;
+    const pendingLogout = deferred<void>();
+    const logout = vi.fn(async () => {
+      await pendingLogout.promise;
+      established = false;
+    });
+    const authenticate = vi.fn(async () => {
+      established = true;
+    });
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(gateway({ authenticate, logout }));
+
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    const button = query<HTMLButtonElement>(view.container, '[data-testid="session-logout"]');
+    await act(async () => {
+      button.click();
+    });
+    await act(async () => {
+      window.history.pushState({}, "", "/login");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#login-password"), "correct-horse-battery");
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+
+    expect(authenticate).not.toHaveBeenCalled();
+    await act(async () => {
+      pendingLogout.resolve();
+      await pendingLogout.promise;
+    });
+    await flush();
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(window.location.pathname).toBe("/registries");
   });
 });

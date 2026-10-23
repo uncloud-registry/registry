@@ -50,6 +50,13 @@ export default function Home() {
   const previousStatus = useRef<SessionStatus>(status);
   const logoutInFlight = useRef(false);
   const authAttempt = useRef(0);
+  const sessionTransition = useRef<Promise<void>>(Promise.resolve());
+
+  const serializeSessionTransition = useCallback((operation: () => Promise<void>) => {
+    const result = sessionTransition.current.then(operation);
+    sessionTransition.current = result.catch(() => undefined);
+    return result;
+  }, []);
 
   const navigate = useCallback((path: string) => {
     authAttempt.current += 1;
@@ -109,20 +116,23 @@ export default function Home() {
     async (mode: AuthMode, credentials: Credentials) => {
       const attempt = ++authAttempt.current;
       const expectedPath = mode === "login" ? "/login" : "/register";
-      await getDefaultAuthGateway().authenticate(mode, credentials);
-      if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
-      await useSessionStore.getState().bootstrap();
-      if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
-      if (useSessionStore.getState().status !== "authenticated") {
-        throw new Error("authentication did not establish a session");
-      }
-      setNotice(null);
-      const requested = safeReturnPath(
-        new URLSearchParams(window.location.search).get("returnTo"),
-      );
-      navigate(requested ?? DEFAULT_RETURN_PATH);
+      await serializeSessionTransition(async () => {
+        if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
+        await getDefaultAuthGateway().authenticate(mode, credentials);
+        if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
+        await useSessionStore.getState().bootstrap();
+        if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
+        if (useSessionStore.getState().status !== "authenticated") {
+          throw new Error("authentication did not establish a session");
+        }
+        setNotice(null);
+        const requested = safeReturnPath(
+          new URLSearchParams(window.location.search).get("returnTo"),
+        );
+        navigate(requested ?? DEFAULT_RETURN_PATH);
+      });
     },
-    [navigate],
+    [navigate, serializeSessionTransition],
   );
 
   const handleAuthNavigate = useCallback(
@@ -140,10 +150,17 @@ export default function Home() {
     logoutInFlight.current = true;
     setLogoutPending(true);
     setLogoutError(null);
-    let succeeded = false;
     try {
-      await getDefaultAuthGateway().logout();
-      succeeded = true;
+      await serializeSessionTransition(async () => {
+        await getDefaultAuthGateway().logout();
+        setLogoutError(null);
+        useSessionStore.getState().reset();
+        setNotice(null);
+        const currentRoute = parseRoute(window.location.pathname);
+        if (currentRoute.kind !== "login" && currentRoute.kind !== "register") {
+          navigate("/login");
+        }
+      });
     } catch {
       // A rejected logout may leave the cookie valid, so never pretend the user
       // is signed out: keep the session and surface a bounded failure.
@@ -152,12 +169,7 @@ export default function Home() {
       logoutInFlight.current = false;
       setLogoutPending(false);
     }
-    if (!succeeded) return;
-    setLogoutError(null);
-    useSessionStore.getState().reset();
-    setNotice(null);
-    navigate("/login");
-  }, [navigate]);
+  }, [navigate, serializeSessionTransition]);
 
   function renderRoute() {
     if (route === null) return null;
