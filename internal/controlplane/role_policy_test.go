@@ -155,7 +155,7 @@ func (w *rolePolicyWorld) addMember(t *testing.T, email, role string) User {
 	t.Helper()
 	ctx := context.Background()
 	user := w.register(t, email)
-	_, token, err := w.service.CreateInvite(ctx, w.registry.ID, w.ownerID, email, true, true)
+	_, token, err := w.service.CreateInvite(ctx, w.registry.ID, w.ownerID, email, RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite for %s: %v", email, err)
 	}

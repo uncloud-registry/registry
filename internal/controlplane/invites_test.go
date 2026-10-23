@@ -120,7 +120,7 @@ func TestInviteTokenSyntaxRejectedBeforeQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
-	_, realToken, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, realToken, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestInviteLifecycleRecipientBinding(t *testing.T) {
 	}
 
 	// Inviter with surrounding whitespace + mixed case: normalized at creation.
-	invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "  Bob@Example.COM  ", true, true)
+	invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "  Bob@Example.COM  ", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	}
 
 	// A weak read-only invite must not downgrade him.
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, false)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleReader)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create carol membership: %v", err)
 	}
-	_, tokenC, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "carol@example.com", true, true)
+	_, tokenC, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "carol@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create carol invite: %v", err)
 	}
@@ -357,7 +357,7 @@ func TestInviteRevocationAuthorizationAndLifecycle(t *testing.T) {
 		t.Fatalf("create bob membership: %v", err)
 	}
 
-	invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", true, true)
+	invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestInviteRevocationAuthorizationAndLifecycle(t *testing.T) {
 	}
 
 	// An ACCEPTED invite cannot be revoked.
-	second, token2, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", true, true)
+	second, token2, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create second invite: %v", err)
 	}
@@ -446,7 +446,7 @@ func TestInviteConcurrentAcceptanceExactlyOneTransition(t *testing.T) {
 		wrongUsers = append(wrongUsers, u.ID)
 	}
 
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -551,7 +551,7 @@ func TestInviteConcurrentAcceptanceAndRevocation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("register bob: %v", err)
 		}
-		invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+		invite, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 		if err != nil {
 			t.Fatalf("create invite: %v", err)
 		}
@@ -626,7 +626,7 @@ func TestInviteDigestNeverReconstructed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -3621,11 +3621,11 @@ func TestNormalizeEmailASCIIWhitespaceOnlyAcrossIdentityPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	_, asciiTok, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, asciiWS+"bob@example.com"+asciiWS, true, true)
+	_, asciiTok, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, asciiWS+"bob@example.com"+asciiWS, RoleWriter)
 	if err != nil {
 		t.Fatalf("create ascii invite: %v", err)
 	}
-	_, nbspTok, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "\u00a0bob@example.com", true, true)
+	_, nbspTok, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "\u00a0bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create nbsp invite: %v", err)
 	}
@@ -3673,7 +3673,7 @@ func TestAPIInviteAcceptGenericFailures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -3682,7 +3682,7 @@ func TestAPIInviteAcceptGenericFailures(t *testing.T) {
 	mallorySession := mustRegisterAndLoginSession(t, service, "mallory@example.com")
 
 	// A second invite, revoked before anyone can accept it.
-	_, revokedToken, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", true, true)
+	_, revokedToken, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "mallory@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create second invite: %v", err)
 	}
@@ -3766,7 +3766,7 @@ func TestUIRevokeAndPendingList(t *testing.T) {
 		t.Fatalf("create bob membership: %v", err)
 	}
 
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, aliceID, "carol@example.com", true, true)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, aliceID, "carol@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -3866,7 +3866,7 @@ func TestUIInviteAcceptRejectsWhitespacePaddedToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}

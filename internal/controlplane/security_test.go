@@ -1252,7 +1252,7 @@ func TestPublicInviteLinkUsesExternalOriginNotHost(t *testing.T) {
 
 	owner, session, _ := service.RegisterUser(context.Background(), "owner@example.com", "password123")
 	created, _ := service.CreateRegistry(context.Background(), owner.ID, "alice", "a.eth", false, "b")
-	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", true, false)
+	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", RoleReader)
 	flashID, _ := svr.inviteFlash().store(token, owner.ID, created.Registry.ID)
 
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/registries/"+strconv.FormatInt(created.Registry.ID, 10)+"?invite_flash="+url.QueryEscape(flashID), nil)
@@ -1280,7 +1280,7 @@ func TestPublicInviteLinkRelativeWithoutExternalURL(t *testing.T) {
 
 	owner, session, _ := service.RegisterUser(context.Background(), "owner@example.com", "password123")
 	created, _ := service.CreateRegistry(context.Background(), owner.ID, "alice", "a.eth", false, "b")
-	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", true, false)
+	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", RoleReader)
 	flashID, _ := svr.inviteFlash().store(token, owner.ID, created.Registry.ID)
 
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/registries/"+strconv.FormatInt(created.Registry.ID, 10)+"?invite_flash="+url.QueryEscape(flashID), nil)

@@ -118,11 +118,19 @@ type PublicInvite struct {
 	// NOT exposed.
 	DeliveryStatus string     `json:"deliveryStatus"`
 	LastDeliveryAt *time.Time `json:"lastDeliveryAt,omitempty"`
-	ExpiresAt      time.Time  `json:"expiresAt"`
-	CreatedAt      time.Time  `json:"createdAt"`
+	// InvitedBy is the normalized email of the principal who invited the
+	// recipient. It is empty for migrated pre-Phase-4 invites whose historical
+	// inviter is unknowable.
+	InvitedBy string    `json:"invitedBy"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 func NewPublicInvite(invite Invite) PublicInvite {
+	invitedBy := ""
+	if invite.InvitedByEmail != nil {
+		invitedBy = *invite.InvitedByEmail
+	}
 	return PublicInvite{
 		ID:             invite.ID,
 		RegistryID:     invite.RegistryID,
@@ -133,6 +141,7 @@ func NewPublicInvite(invite Invite) PublicInvite {
 		Status:         invite.Status,
 		DeliveryStatus: invite.DeliveryStatus,
 		LastDeliveryAt: invite.LastDeliveryAt,
+		InvitedBy:      invitedBy,
 		ExpiresAt:      invite.ExpiresAt,
 		CreatedAt:      invite.CreatedAt,
 	}

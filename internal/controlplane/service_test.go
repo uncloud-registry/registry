@@ -56,7 +56,7 @@ func TestServiceRegisterLoginCreateRegistryAndInvite(t *testing.T) {
 		t.Fatalf("expected bootstrap publication, got %+v", created.Bootstrap)
 	}
 
-	invite, token, err := service.CreateInvite(context.Background(), registry.ID, user.ID, "bob@example.com", true, true)
+	invite, token, err := service.CreateInvite(context.Background(), registry.ID, user.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestAcceptInviteIsIdempotentForExistingMembership(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
-	invite, token, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	invite, token, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestUpdateCollaboratorPermissionsAffectsIssuedTokenScopes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
-	_, rawToken, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", true, true)
+	_, rawToken, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestAnonymousPullNeverBroadensMemberPush(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
-	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", true, false)
+	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, alice.ID, "bob@example.com", RoleReader)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}

@@ -40,6 +40,7 @@ func setEnv(t *testing.T, m map[string]string) {
 		envChainID, envChainName, envChainRPCURL, envChainBZZToken, envChainPostage,
 		envChainExplorerURL, envChainNativeSymbol, envChainBlockTime, envChainQuoteTTL,
 		envChainGasMarginBPS, envChainReceiptTimeout,
+		envSMTPHost, envSMTPPort, envSMTPUser, envSMTPFrom, envSMTPPass, envSMTPPassFile,
 	} {
 		t.Setenv(k, "")
 	}

@@ -13,8 +13,10 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"net"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"os"
@@ -143,6 +145,21 @@ type ControlPlaneConfig struct {
 	// a present partial block and must fail closed even though its parsed value
 	// equals the zero value.
 	chainBlockPresent bool
+
+	// SMTP invite-delivery block (all-or-absent manual mode). SMTPPass is the
+	// RAW password — read without trimming, never echoed in an error or log.
+	// SMTPPassFile names a secure file holding the password; SMTPPass and
+	// SMTPPassFile are mutually exclusive.
+	SMTPHost     string
+	SMTPPort     string
+	SMTPUser     string
+	SMTPFrom     string
+	SMTPPass     string
+	SMTPPassFile string
+	// smtpBlockPresent records whether any SMTP_* knob was set (non-blank)
+	// during Load, so a lone explicitly set zero-valued knob is still a
+	// present partial block and fails closed.
+	smtpBlockPresent bool
 }
 
 const (
@@ -204,6 +221,27 @@ var chainEnvNames = []string{
 	envChainGasMarginBPS, envChainReceiptTimeout,
 }
 
+// SMTP knobs (Phase 4 invite delivery). These deliberately use Mendikot's
+// unprefixed names (SMTP_*), per the frozen spec ruling "same env names", so
+// the shared STARTTLS sender contract stays portable. The block is
+// all-or-absent: an absent block selects manual invite delivery (valid in
+// every mode); a present-but-partial block fails startup.
+const (
+	envSMTPHost     = "SMTP_HOST"
+	envSMTPPort     = "SMTP_PORT"
+	envSMTPUser     = "SMTP_USER"
+	envSMTPFrom     = "SMTP_FROM"
+	envSMTPPass     = "SMTP_PASS"
+	envSMTPPassFile = "SMTP_PASS_FILE"
+)
+
+// smtpEnvNames lists every SMTP knob so raw environment presence can be
+// recorded independently of the parsed (possibly zero) values. SMTP_PASS is a
+// raw secret (never trimmed), so its presence is recorded separately.
+var smtpEnvNames = []string{
+	envSMTPHost, envSMTPPort, envSMTPUser, envSMTPFrom, envSMTPPassFile,
+}
+
 func rawEnv(name string) string { return os.Getenv(name) }
 
 func trimmedEnv(name string) string { return strings.TrimSpace(os.Getenv(name)) }
@@ -230,6 +268,12 @@ func Load() (*ControlPlaneConfig, error) {
 		TLSTermination:      envOr(envTLSTermination, defaultTLSTermination),
 		TLSCertFile:         envOr(envTLSCertFile, ""),
 		TLSKeyFile:          envOr(envTLSKeyFile, ""),
+		SMTPHost:            trimmedEnv(envSMTPHost),
+		SMTPPort:            trimmedEnv(envSMTPPort),
+		SMTPUser:            trimmedEnv(envSMTPUser),
+		SMTPFrom:            trimmedEnv(envSMTPFrom),
+		SMTPPass:            rawEnv(envSMTPPass),
+		SMTPPassFile:        trimmedEnv(envSMTPPassFile),
 	}
 
 	if raw := strings.TrimSpace(os.Getenv(envSessionTTL)); raw != "" {
@@ -252,6 +296,7 @@ func Load() (*ControlPlaneConfig, error) {
 	if err := loadChainConfig(cfg); err != nil {
 		return nil, err
 	}
+	loadSMTPConfig(cfg)
 
 	var err error
 	if cfg.ExternalURL, err = parseAbsoluteURL(envExternalURL); err != nil {
@@ -377,6 +422,140 @@ func parseChainAddress(name string) (common.Address, error) {
 	return addr, nil
 }
 
+// loadSMTPConfig records the raw presence of the SMTP block so a lone
+// explicitly set zero-valued knob is still a present partial block. SMTP_PASS
+// is a raw secret, so its presence is checked on the untrimmed value.
+func loadSMTPConfig(cfg *ControlPlaneConfig) {
+	for _, name := range smtpEnvNames {
+		if trimmedEnv(name) != "" {
+			cfg.smtpBlockPresent = true
+			return
+		}
+	}
+	if rawEnv(envSMTPPass) != "" {
+		cfg.smtpBlockPresent = true
+	}
+}
+
+// smtpConfigured reports whether the SMTP block is present. Raw environment
+// presence (recorded by Load) marks an explicitly set block present even when
+// every parsed value is zero; any nonzero parsed SMTP field also counts, so a
+// manually constructed ControlPlaneConfig remains compatible.
+func (c *ControlPlaneConfig) smtpConfigured() bool {
+	if c.smtpBlockPresent {
+		return true
+	}
+	return c.SMTPHost != "" || c.SMTPPort != "" || c.SMTPUser != "" ||
+		c.SMTPFrom != "" || c.SMTPPass != "" || c.SMTPPassFile != ""
+}
+
+// SMTPConfigured reports whether email delivery is configured. False means
+// manual invite delivery (the absent block is valid in every mode).
+func (c *ControlPlaneConfig) SMTPConfigured() bool { return c.smtpConfigured() }
+
+// validateSMTP enforces the all-or-absent SMTP contract. An absent block is
+// valid in every mode (manual delivery). A present block must be complete and
+// structurally safe: SMTP_HOST and SMTP_USER with no line breaks, a plain
+// SMTP_FROM mailbox, SMTP_PORT exactly 587 (STARTTLS), and exactly one of
+// SMTP_PASS / SMTP_PASS_FILE. The password value is never echoed. This
+// validation is side-effect free; the password FILE content is loaded only at
+// construction time (see ReadSMTPPasswordFile).
+func (c *ControlPlaneConfig) validateSMTP() error {
+	if !c.smtpConfigured() {
+		return nil
+	}
+	if c.SMTPHost == "" {
+		return fmt.Errorf("SMTP_HOST is required when SMTP is configured")
+	}
+	if c.SMTPUser == "" {
+		return fmt.Errorf("SMTP_USER is required when SMTP is configured")
+	}
+	if strings.ContainsAny(c.SMTPHost+c.SMTPUser, "\r\n") {
+		return fmt.Errorf("SMTP_HOST and SMTP_USER must not contain line breaks")
+	}
+	if !IsPlainEmailAddress(c.SMTPFrom) {
+		return fmt.Errorf("SMTP_FROM must be a plain email address")
+	}
+	if c.SMTPPort != "587" {
+		return fmt.Errorf("SMTP_PORT must be 587 (STARTTLS)")
+	}
+	hasPass := c.SMTPPass != ""
+	hasPassFile := c.SMTPPassFile != ""
+	if hasPass && hasPassFile {
+		return fmt.Errorf("exactly one of SMTP_PASS or SMTP_PASS_FILE must be set")
+	}
+	if !hasPass && !hasPassFile {
+		return fmt.Errorf("SMTP_PASS or SMTP_PASS_FILE is required when SMTP is configured")
+	}
+	return nil
+}
+
+// IsPlainEmailAddress accepts a bare mailbox address and rejects display names
+// and line breaks so it is safe to use in SMTP envelope and header fields.
+func IsPlainEmailAddress(value string) bool {
+	if strings.ContainsAny(value, "\r\n") {
+		return false
+	}
+	parsed, err := mail.ParseAddress(value)
+	return err == nil && parsed.Address == value
+}
+
+// maxSMTPPasswordFileSize bounds a password-file read (4 KiB, mirroring the
+// shared sender contract).
+const maxSMTPPasswordFileSize int64 = 4 * 1024
+
+// ReadSMTPPasswordFile reads an SMTP password file with bounded size, trims at
+// most one trailing newline, and rejects empty, oversized, non-regular,
+// swapped-during-open, and group/world-readable secret files. The password
+// value is returned to the caller and never logged here.
+func ReadSMTPPasswordFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open SMTP_PASS_FILE %q: %w", path, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat SMTP_PASS_FILE %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q changed during open", path)
+	}
+	if fi.Size() > maxSMTPPasswordFileSize {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q exceeds %d bytes", path, maxSMTPPasswordFileSize)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q has insecure group/world permissions", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSMTPPasswordFileSize+1))
+	if err != nil {
+		return "", fmt.Errorf("read SMTP_PASS_FILE %q: %w", path, err)
+	}
+	if len(data) > int(maxSMTPPasswordFileSize) {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q exceeds %d bytes", path, maxSMTPPasswordFileSize)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q is empty", path)
+	}
+	if data[len(data)-1] == '\n' {
+		data = data[:len(data)-1]
+		if len(data) > 0 && data[len(data)-1] == '\r' {
+			data = data[:len(data)-1]
+		}
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("SMTP_PASS_FILE %q content is empty", path)
+	}
+	return string(data), nil
+}
+
 // parseAbsoluteURL validates and returns an absolute http(s) URL from an env
 // value, or nil when the variable is unset/blank. A non-blank value that is
 // not a valid absolute HTTP(S) URL is rejected. Never echoes the value.
@@ -449,6 +628,9 @@ func (c *ControlPlaneConfig) Validate() error {
 		return err
 	}
 	if err := c.validateChain(); err != nil {
+		return err
+	}
+	if err := c.validateSMTP(); err != nil {
 		return err
 	}
 	return nil

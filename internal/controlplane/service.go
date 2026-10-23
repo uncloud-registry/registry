@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -25,6 +26,13 @@ type Service struct {
 	RegistryTokens *auth.RegistryTokenIssuer
 	RegistryDomain string
 	Publisher      *Publisher
+	// Mailer delivers invite emails. A nil Mailer selects manual delivery:
+	// the one-time raw token is returned to the inviter instead of emailed.
+	Mailer InviteMailer
+	// ExternalURL is the canonical external origin used to build the email
+	// accept link ({external}/accept?token=...). A nil value (development)
+	// yields a relative accept link.
+	ExternalURL *url.URL
 	// SessionTTL is the lifetime of issued session tokens. Zero means the
 	// default 24h (test/back-compat). RegisterUser and Login use it, and the
 	// session cookie's MaxAge/Expires align to the same value.
@@ -352,13 +360,18 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 
 // CreateInvite validates an inviter-authorized, recipient-bound invite and
 // persists ONLY the digest. The recipient address is normalized with the
-// shared identity semantics (NormalizeEmail); the expiry is a bounded future
-// window (inviteDefaultTTL from the store clock, capped by inviteMaxTTL at the
-// persistence boundary); the permission invariant (pull and/or push, never
-// neither) is enforced here and again at the store. The raw one-time token is
-// returned exactly once — to this caller (API create response or the UI
-// flash) — and can never be recovered from storage afterwards.
-func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUserID int64, email string, canPull bool, canPush bool) (Invite, string, error) {
+// shared identity semantics (NormalizeEmail); the role is the canonical role
+// (admin|maintainer|writer|reader), from which the legacy permission flags are
+// derived; the expiry is a bounded future window (inviteDefaultTTL from the
+// store clock, capped by inviteMaxTTL at the persistence boundary).
+//
+// Delivery: with a configured Mailer the raw token is emailed exactly once and
+// the invite is persisted with delivery=sent/failed — the raw token is never
+// returned. With a nil Mailer (manual mode) the invite is persisted with
+// delivery=manual and the raw one-time token is returned to the inviter
+// explicitly (the current behaviour; the UI/API turn it into the one-time
+// link).
+func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUserID int64, email string, role string) (Invite, string, error) {
 	ok, err := s.AuthorizeCapability(ctx, inviterUserID, registryID, CapManageMembers)
 	if err != nil {
 		return Invite{}, "", err
@@ -370,17 +383,123 @@ func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUse
 	if email == "" {
 		return Invite{}, "", errInviteRecipientRequired
 	}
-	if !canPull && !canPush {
-		return Invite{}, "", fmt.Errorf("invite must grant pull or push access")
+	canPull, canPush, ok := legacyFlagProjectionForRole(role)
+	if !ok {
+		return Invite{}, "", errInvalidRole
 	}
-	return s.Store.CreateInvite(ctx, Invite{
-		RegistryID: registryID,
-		Email:      email,
-		Role:       "member",
-		CanPull:    canPull || canPush,
-		CanPush:    canPush,
-		ExpiresAt:  time.Now().UTC().Add(inviteDefaultTTL),
+	invitedBy, err := s.invitedByEmail(ctx, inviterUserID)
+	if err != nil {
+		return Invite{}, "", err
+	}
+	invite, token, err := s.Store.CreateInvite(ctx, Invite{
+		RegistryID:     registryID,
+		Email:          email,
+		Role:           role,
+		CanPull:        canPull,
+		CanPush:        canPush,
+		InvitedByEmail: invitedBy,
+		ExpiresAt:      time.Now().UTC().Add(inviteDefaultTTL),
 	})
+	if err != nil {
+		return Invite{}, "", err
+	}
+	if s.Mailer == nil {
+		// Manual mode: persist manual (done by the store) and return the
+		// one-time raw token explicitly.
+		return invite, token, nil
+	}
+	return s.deliverInvite(ctx, invite, token)
+}
+
+// ResendInvite issues a fresh token for a pending invite, invalidating the
+// previous one atomically (see Store.ResendInvite) before any delivery. The
+// authorization denial is non-enumerating: a non-admin caller receives the
+// same generic not-found as an unknown or terminal invite. In manual mode the
+// fresh token is returned explicitly; in email mode it is delivered once and
+// never returned.
+func (s *Service) ResendInvite(ctx context.Context, callerUserID int64, registryID int64, inviteID int64) (Invite, string, error) {
+	ok, err := s.AuthorizeCapability(ctx, callerUserID, registryID, CapManageMembers)
+	if err != nil {
+		return Invite{}, "", err
+	}
+	if !ok {
+		return Invite{}, "", errInviteNotFound
+	}
+	invite, token, err := s.Store.ResendInvite(ctx, registryID, inviteID, time.Now().UTC().Add(inviteDefaultTTL))
+	if err != nil {
+		return Invite{}, "", err
+	}
+	if s.Mailer == nil {
+		return invite, token, nil
+	}
+	return s.deliverInvite(ctx, invite, token)
+}
+
+// invitedByEmail resolves the normalized email of the inviter principal for
+// the persisted inviter attribution and the rendered email body.
+func (s *Service) invitedByEmail(ctx context.Context, inviterUserID int64) (*string, error) {
+	inviter, err := s.Store.FindUserByID(ctx, inviterUserID)
+	if err != nil {
+		return nil, err
+	}
+	email := NormalizeEmail(inviter.Email)
+	return &email, nil
+}
+
+// deliverInvite renders and sends the invite email once, then persists
+// delivery=sent or delivery=failed. A delivery failure is NOT surfaced as an
+// error (the invite remains valid and its delivery_status reports the
+// failure); only a persistence failure after the send is returned.
+func (s *Service) deliverInvite(ctx context.Context, invite Invite, token string) (Invite, string, error) {
+	mail, err := s.buildInviteMail(ctx, invite, token)
+	if err != nil {
+		return Invite{}, "", err
+	}
+	if err := s.Mailer.SendInvite(ctx, mail); err != nil {
+		updated, merr := s.Store.MarkInviteFailed(ctx, invite.ID, inviteDeliveryErrorClassSMTP)
+		if merr != nil {
+			return Invite{}, "", merr
+		}
+		return updated, "", nil
+	}
+	updated, err := s.Store.MarkInviteSent(ctx, invite.ID)
+	if err != nil {
+		return Invite{}, "", err
+	}
+	return updated, "", nil
+}
+
+// buildInviteMail assembles the delivery model from the persisted invite and
+// the one-time token, resolving the registry host for the body.
+func (s *Service) buildInviteMail(ctx context.Context, invite Invite, token string) (InviteMail, error) {
+	registry, err := s.Store.FindRegistryByID(ctx, invite.RegistryID)
+	if err != nil {
+		return InviteMail{}, err
+	}
+	inviter := ""
+	if invite.InvitedByEmail != nil {
+		inviter = *invite.InvitedByEmail
+	}
+	return InviteMail{
+		To:           invite.Email,
+		InviterEmail: inviter,
+		RegistryHost: registry.Host,
+		Role:         invite.Role,
+		AcceptURL:    s.inviteAcceptURL(token),
+		ExpiresAt:    invite.ExpiresAt,
+	}, nil
+}
+
+// inviteAcceptURL builds the external one-time accept link. With a configured
+// external origin it is {origin}/accept?token=...; otherwise (development) it
+// is the relative path. The raw token appears ONLY in this URL, never in a
+// log.
+func (s *Service) inviteAcceptURL(token string) string {
+	path := "/accept?token=" + url.QueryEscape(token)
+	if s.ExternalURL == nil {
+		return path
+	}
+	return s.ExternalURL.String() + path
 }
 
 // AcceptInvite binds the session user (by ID) to the invitation, recipient-

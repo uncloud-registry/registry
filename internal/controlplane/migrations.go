@@ -2747,11 +2747,17 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
-	// 7. Invite delivery columns, role backfill, and guards.
+	// 7. Invite delivery columns, inviter attribution, role backfill, and
+	// guards.
 	for _, stmt := range []string{
 		`alter table registry_invites add column delivery_status text not null default 'manual' check (delivery_status in ('sent','failed','manual'))`,
 		`alter table registry_invites add column delivery_error_class text check (delivery_error_class is null or length(delivery_error_class) between 1 and 64)`,
 		`alter table registry_invites add column last_delivery_at text`,
+		// The inviter is recorded so a resend can reconstruct the original
+		// inviter for the email body. NULL on migrated rows: the historical
+		// inviter of a pre-Phase-4 invite is unknowable (mirroring
+		// legacy_unattributed).
+		`alter table registry_invites add column invited_by_email text`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: add invite delivery column: %w", err)

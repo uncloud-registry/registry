@@ -80,7 +80,7 @@ func TestProductionServiceMethodMatrix(t *testing.T) {
 				t.Fatalf("members allowed = %v, want %v (err %v)", got, tc.members, roleErr)
 			}
 			// Invites (CapManageMembers).
-			_, _, inviteErr := w.service.CreateInvite(ctx, w.registry.ID, actorID, "invitee@example.com", true, true)
+			_, _, inviteErr := w.service.CreateInvite(ctx, w.registry.ID, actorID, "invitee@example.com", RoleWriter)
 			if got := inviteErr == nil; got != tc.members {
 				t.Fatalf("invite allowed = %v, want %v (err %v)", got, tc.members, inviteErr)
 			}

@@ -49,6 +49,11 @@ var errInviteCannotRevoke = errors.New("invite cannot be revoked")
 // unlike errInviteNotFound.
 var errInviteRecipientRequired = errors.New("recipient email is required")
 
+// inviteDeliveryErrorClassSMTP is the bounded, internal delivery-error class
+// recorded when SMTP delivery fails. It is deliberately not a public value and
+// is never surfaced in a DTO or response.
+const inviteDeliveryErrorClassSMTP = "smtp"
+
 // NormalizeEmail is the single canonical email form used for identity
 // semantics across account creation, login, invite creation, and invite
 // acceptance binding: ONLY surrounding ASCII whitespace bytes (space, HT, LF,

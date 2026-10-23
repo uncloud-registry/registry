@@ -105,7 +105,7 @@ func TestUIInviteAcceptanceFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "bob@example.com", true, true)
+	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestUIRegistryDetailShowsAcceptedUserEmails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create registry: %v", err)
 	}
-	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "bob@example.com", true, true)
+	_, inviteToken, err := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "bob@example.com", RoleWriter)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}

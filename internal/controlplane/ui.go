@@ -628,6 +628,9 @@ func (s *HTTPServer) handleUIRegistryDetail(w http.ResponseWriter, r *http.Reque
 	if r.URL.Query().Get("invite_stored") == "1" {
 		message = "Invite created. The one-time share link could not be prepared; please create a new invite to share it."
 	}
+	if r.URL.Query().Get("invite_emailed") == "1" {
+		message = "Invite created and emailed to the collaborator."
+	}
 	if r.URL.Query().Get("invite_revoked") == "1" {
 		message = "Invite revoked. The collaborator can no longer accept it."
 	}
@@ -856,7 +859,11 @@ func (s *HTTPServer) handleUICreateInvite(w http.ResponseWriter, r *http.Request
 	}
 	canPull := r.FormValue("can_pull") == "true"
 	canPush := r.FormValue("can_push") == "true"
-	_, token, err := s.Service.CreateInvite(r.Context(), registryID, userID, r.FormValue("email"), canPull, canPush)
+	role := RoleReader
+	if canPush {
+		role = RoleWriter
+	}
+	_, token, err := s.Service.CreateInvite(r.Context(), registryID, userID, r.FormValue("email"), role)
 	if err != nil {
 		query := url.Values{}
 		query.Set("invite_modal", "1")
@@ -869,6 +876,11 @@ func (s *HTTPServer) handleUICreateInvite(w http.ResponseWriter, r *http.Request
 			query.Set("invite_can_push", "1")
 		}
 		http.Redirect(w, r, "/ui/registries/"+strconv.FormatInt(registryID, 10)+"?"+query.Encode(), http.StatusSeeOther)
+		return
+	}
+	// Email-delivered invite: there is no one-time raw token to flash.
+	if token == "" {
+		http.Redirect(w, r, "/ui/registries/"+strconv.FormatInt(registryID, 10)+"?invite_emailed=1", http.StatusSeeOther)
 		return
 	}
 	// Store the one-time raw token in a transient, principal/registry-bound flash and

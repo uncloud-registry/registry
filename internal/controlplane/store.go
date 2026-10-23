@@ -376,13 +376,18 @@ type Invite struct {
 	DeliveryStatus     string
 	DeliveryErrorClass *string
 	LastDeliveryAt     *time.Time
-	CreatedAt          time.Time
+	// InvitedByEmail is the normalized address of the principal who invited
+	// the recipient (rendered as "inviter" in the email and surfaced as the
+	// invite's invitedBy). It is NULL for migrated pre-Phase-4 rows, whose
+	// historical inviter is unknowable.
+	InvitedByEmail *string
+	CreatedAt      time.Time
 }
 
 // inviteColumns is the canonical read column list for registry_invites.
 const inviteColumns = `id, registry_id, email, role, can_pull, can_push, token_digest, status,
 	accepted_by_user_id, legacy_unattributed, expires_at, accepted_at, revoked_at, created_at,
-	delivery_status, delivery_error_class, last_delivery_at`
+	delivery_status, delivery_error_class, last_delivery_at, invited_by_email`
 
 // scanInviteRow scans the canonical invite column list into invite. The
 // digest is picked up as raw bytes (BLOB); it is never stringified.
@@ -395,11 +400,12 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 		acceptedAt, revokedAt sql.NullString
 		deliveryErr           sql.NullString
 		lastDelivery          sql.NullString
+		invitedBy             sql.NullString
 	)
 	err := s.Scan(&invite.ID, &invite.RegistryID, &invite.Email, &invite.Role,
 		&canPull, &canPush, &invite.TokenDigest, &invite.Status, &acceptedBy,
 		&legacyUnattributed, &expiresAt, &acceptedAt, &revokedAt, &createdAt,
-		&invite.DeliveryStatus, &deliveryErr, &lastDelivery)
+		&invite.DeliveryStatus, &deliveryErr, &lastDelivery, &invitedBy)
 	if err != nil {
 		return err
 	}
@@ -430,6 +436,10 @@ func scanInviteRow(s scanRow, invite *Invite) error {
 		if t, err := time.Parse(time.RFC3339, lastDelivery.String); err == nil {
 			invite.LastDeliveryAt = &t
 		}
+	}
+	if invitedBy.Valid {
+		v := invitedBy.String
+		invite.InvitedByEmail = &v
 	}
 	return nil
 }
@@ -963,8 +973,14 @@ func (s *Store) CreateInvite(ctx context.Context, invite Invite) (Invite, string
 	if err != nil {
 		return Invite{}, "", err
 	}
-	result, err := s.DB.ExecContext(ctx, `insert into registry_invites (registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at, delivery_status) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`,
-		invite.RegistryID, invite.Email, role, boolToInt(canPull), boolToInt(canPush), digest, "pending", invite.ExpiresAt.Format(time.RFC3339), now.Format(time.RFC3339))
+	// The inviter's normalized address is persisted (nullable: it is already
+	// normalized by the service before this call).
+	var invitedBy any
+	if invite.InvitedByEmail != nil {
+		invitedBy = NormalizeEmail(*invite.InvitedByEmail)
+	}
+	result, err := s.DB.ExecContext(ctx, `insert into registry_invites (registry_id, email, role, can_pull, can_push, token_digest, status, expires_at, created_at, delivery_status, invited_by_email) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)`,
+		invite.RegistryID, invite.Email, role, boolToInt(canPull), boolToInt(canPush), digest, "pending", invite.ExpiresAt.Format(time.RFC3339), now.Format(time.RFC3339), invitedBy)
 	if err != nil {
 		return Invite{}, "", err
 	}
@@ -977,6 +993,10 @@ func (s *Store) CreateInvite(ctx context.Context, invite Invite) (Invite, string
 	invite.Status = "pending"
 	invite.DeliveryStatus = "manual"
 	invite.CreatedAt = now
+	if invite.InvitedByEmail != nil {
+		v := NormalizeEmail(*invite.InvitedByEmail)
+		invite.InvitedByEmail = &v
+	}
 	return invite, token, nil
 }
 
@@ -1213,6 +1233,105 @@ func (s *Store) FindInviteByDigest(ctx context.Context, digest []byte) (Invite, 
 		return Invite{}, errInviteNotFound
 	}
 	return invite, nil
+}
+
+// FindInviteByID loads an invite by primary key. It is the re-read used after
+// delivery-status updates so the caller observes the committed row.
+func (s *Store) FindInviteByID(ctx context.Context, inviteID int64) (Invite, error) {
+	var invite Invite
+	if err := scanInviteRow(s.DB.QueryRowContext(ctx, `select `+inviteColumns+` from registry_invites where id = ?`, inviteID), &invite); err != nil {
+		return Invite{}, errInviteNotFound
+	}
+	return invite, nil
+}
+
+// ResendInvite atomically replaces a pending invite's token digest and expiry
+// inside ONE write transaction, invalidating the prior token before any
+// delivery can happen. It returns the fresh raw token exactly once to the
+// caller (who either emails it or returns it as the manual link). Resending a
+// non-pending (accepted/revoked) or unknown invite returns the generic
+// errInviteNotFound; concurrent resends serialise on the SQLite write lock, so
+// the last committed digest is the single remaining valid token. The
+// delivery-status columns are left untouched here — the service records the
+// outcome of the delivery after the send.
+func (s *Store) ResendInvite(ctx context.Context, registryID, inviteID int64, expiresAt time.Time) (Invite, string, error) {
+	now := s.nowUTC()
+	if !now.Before(expiresAt) {
+		return Invite{}, "", fmt.Errorf("resend invite: expiry must be in the future")
+	}
+	if expiresAt.After(now.Add(inviteMaxTTL)) {
+		return Invite{}, "", fmt.Errorf("resend invite: expiry exceeds %s", inviteMaxTTL)
+	}
+	token, digest, err := NewInviteToken()
+	if err != nil {
+		return Invite{}, "", err
+	}
+	var out Invite
+	err = s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		res, err := c.ExecContext(ctx, `update registry_invites
+			set token_digest = ?, expires_at = ?
+			where id = ? and registry_id = ? and status = 'pending'`,
+			digest, expiresAt.Format(time.RFC3339), inviteID, registryID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			// Unknown invite, wrong registry, or a non-pending (terminal)
+			// invite: a generic not-found so invite state is never enumerated.
+			return errInviteNotFound
+		}
+		return scanInviteRow(c.QueryRowContext(ctx, `select `+inviteColumns+` from registry_invites where id = ?`, inviteID), &out)
+	})
+	if err != nil {
+		return Invite{}, "", err
+	}
+	return out, token, nil
+}
+
+// MarkInviteSent records a successful delivery: delivery_status='sent',
+// delivery_error_class cleared, last_delivery_at set to the store clock.
+func (s *Store) MarkInviteSent(ctx context.Context, inviteID int64) (Invite, error) {
+	now := s.nowUTC()
+	var out Invite
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if _, err := c.ExecContext(ctx, `update registry_invites
+			set delivery_status = 'sent', delivery_error_class = null, last_delivery_at = ?
+			where id = ?`, now.Format(time.RFC3339), inviteID); err != nil {
+			return err
+		}
+		return scanInviteRow(c.QueryRowContext(ctx, `select `+inviteColumns+` from registry_invites where id = ?`, inviteID), &out)
+	})
+	if err != nil {
+		return Invite{}, err
+	}
+	return out, nil
+}
+
+// MarkInviteFailed records a failed delivery: delivery_status='failed', a
+// bounded internal delivery_error_class, and last_delivery_at set to the store
+// clock. The class is internal and deliberately never exposed publicly.
+func (s *Store) MarkInviteFailed(ctx context.Context, inviteID int64, errorClass string) (Invite, error) {
+	if errorClass == "" {
+		return Invite{}, errors.New("mark invite failed: error class is required")
+	}
+	now := s.nowUTC()
+	var out Invite
+	err := s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
+		if _, err := c.ExecContext(ctx, `update registry_invites
+			set delivery_status = 'failed', delivery_error_class = ?, last_delivery_at = ?
+			where id = ?`, errorClass, now.Format(time.RFC3339), inviteID); err != nil {
+			return err
+		}
+		return scanInviteRow(c.QueryRowContext(ctx, `select `+inviteColumns+` from registry_invites where id = ?`, inviteID), &out)
+	})
+	if err != nil {
+		return Invite{}, err
+	}
+	return out, nil
 }
 
 // listMembershipSubjectsTx loads the actor inputs for a registry's policy

@@ -318,7 +318,14 @@ func (s *HTTPServer) handleCreateInvite(w http.ResponseWriter, r *http.Request) 
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
-	invite, token, err := s.Service.CreateInvite(r.Context(), registryID, userID, req.Email, req.CanPull, req.CanPush)
+	// Legacy permission-flag input is projected onto the canonical role:
+	// push => writer (pull+push), otherwise reader (pull only). The frozen
+	// v1 API (Task 4.9) sends {email, role} directly.
+	role := RoleReader
+	if req.CanPush {
+		role = RoleWriter
+	}
+	invite, token, err := s.Service.CreateInvite(r.Context(), registryID, userID, req.Email, role)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
