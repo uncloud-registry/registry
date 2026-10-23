@@ -199,6 +199,8 @@ describe("Home authentication flows", () => {
 
     expect(window.location.pathname).toBe("/register");
     expect(query(view.container, '[data-testid="route-register"]')).toBeTruthy();
+    expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(useSessionStore.getState().user?.email).toBe(authenticatedSession.user.email);
   });
 
   it("serializes superseding credential requests so the latest session wins", async () => {
@@ -259,6 +261,74 @@ describe("Home authentication flows", () => {
     await flush();
 
     expect(useSessionStore.getState().status).toBe("authenticated");
+    expect(useSessionStore.getState().user?.email).toBe("bob@example.com");
+    expect(window.location.pathname).toBe("/registries");
+  });
+
+  it("serializes credential requests across Home unmount and remount", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    let activeEmail: string | null = null;
+    const authenticate = vi.fn(async (_mode: string, credentials: Credentials) => {
+      if (credentials.email === "alice@example.com") await first.promise;
+      else await second.promise;
+      activeEmail = credentials.email;
+    });
+    setDefaultAuthGateway(gateway({ authenticate }));
+    setDefaultClient({
+      call: vi.fn(async (operation: string) => {
+        if (operation === "getSession") {
+          if (activeEmail === null) throw new ApiError("unauthenticated", 401, false);
+          return {
+            ...authenticatedSession,
+            user: { ...authenticatedSession.user, email: activeEmail },
+          };
+        }
+        if (operation === "listRegistries") return registryList;
+        throw new Error(`unexpected operation: ${operation}`);
+      }),
+    } as unknown as ApiClient);
+
+    window.history.replaceState({}, "", "/login");
+    const firstView = render(createElement(Home));
+    await flush();
+    setInputValue(
+      query<HTMLInputElement>(firstView.container, "#login-email"),
+      "alice@example.com",
+    );
+    setInputValue(
+      query<HTMLInputElement>(firstView.container, "#login-password"),
+      "first-password",
+    );
+    await submitForm(query<HTMLFormElement>(firstView.container, '[data-testid="auth-form"]'));
+    firstView.unmount();
+
+    window.history.replaceState({}, "", "/register");
+    const secondView = mount();
+    await flush();
+    setInputValue(
+      query<HTMLInputElement>(secondView.container, "#register-email"),
+      "bob@example.com",
+    );
+    setInputValue(
+      query<HTMLInputElement>(secondView.container, "#register-password"),
+      "second-password",
+    );
+    await submitForm(query<HTMLFormElement>(secondView.container, '[data-testid="auth-form"]'));
+
+    expect(authenticate).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      first.resolve();
+      await first.promise;
+    });
+    await flush();
+    expect(authenticate).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      second.resolve();
+      await second.promise;
+    });
+    await flush();
+
     expect(useSessionStore.getState().user?.email).toBe("bob@example.com");
     expect(window.location.pathname).toBe("/registries");
   });
