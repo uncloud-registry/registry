@@ -3,6 +3,7 @@ import { authenticatedSession, sessionUser } from "../lib/api/fixtures";
 import { ApiError, ApiNetworkError } from "../lib/api/errors";
 import { getDefaultClient, setDefaultClient, useSessionStore } from "../lib/stores/session";
 import type { ApiClient } from "../lib/api/client";
+import { deferred } from "./support/react";
 
 function jsonResponseLike(body: unknown, status: number): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(body));
@@ -117,6 +118,22 @@ describe("session store (memory only)", () => {
     expect(useSessionStore.getState().csrfToken).toBeNull();
     expect(useSessionStore.getState().user).toBeNull();
     expect(storage.calls).toEqual([]);
+  });
+
+  it("ignores a stale successful bootstrap after reset", async () => {
+    const pending = deferred<typeof authenticatedSession>();
+    const client = { call: vi.fn(() => pending.promise) } as unknown as ApiClient;
+
+    const bootstrap = useSessionStore.getState().bootstrap(client);
+    expect(useSessionStore.getState().status).toBe("loading");
+    useSessionStore.getState().reset();
+
+    pending.resolve(authenticatedSession);
+    await bootstrap;
+
+    expect(useSessionStore.getState().status).toBe("anonymous");
+    expect(useSessionStore.getState().user).toBeNull();
+    expect(useSessionStore.getState().csrfToken).toBeNull();
   });
 });
 

@@ -152,6 +152,9 @@ export default function Home() {
 
   function renderRoute() {
     if (route === null) return null;
+    if (isProtectedRoute(route) && status !== "authenticated") {
+      return <p data-testid="protected-route-loading" role="status">Checking session…</p>;
+    }
     switch (route.kind) {
       case "login":
         if (!initialSessionReady) {

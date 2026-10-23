@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
-import type { Page, Route } from "@playwright/test";
+import type { ConsoleMessage, Page, Route } from "@playwright/test";
 
 const origin = "http://127.0.0.1:4318";
 
@@ -25,6 +25,25 @@ interface Observed {
   readonly pageErrors: string[];
 }
 
+const EXPECTED_MOCK_FAILURE_PATHS = new Set([
+  "/api/v1/session",
+  "/api/v1/registries",
+  "/api/auth/login",
+  "/api/users/register",
+  "/ui/logout",
+]);
+
+function isExpectedMockFailure(message: ConsoleMessage): boolean {
+  if (!message.text().includes("Failed to load resource")) return false;
+  const location = message.location().url;
+  if (location.length === 0) return false;
+  try {
+    return EXPECTED_MOCK_FAILURE_PATHS.has(new URL(location, origin).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function observe(page: Page): Observed {
   const requests: string[] = [];
   const consoleMessages: string[] = [];
@@ -33,10 +52,9 @@ function observe(page: Page): Observed {
   page.on("request", (request) => requests.push(request.url()));
   page.on("console", (message) => {
     consoleMessages.push(message.text());
-    // The browser logs an error line for every non-2xx response; those are
-    // intentional mocked states here, not JavaScript errors. All console text
-    // is still retained above for secret scanning.
-    if (message.type() === "error" && !message.text().includes("Failed to load resource")) {
+    // Ignore only non-2xx responses from the exact mocked API endpoints. Asset
+    // failures and every other console error remain test failures.
+    if (message.type() === "error" && !isExpectedMockFailure(message)) {
       consoleErrors.push(message.text());
     }
   });

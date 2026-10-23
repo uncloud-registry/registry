@@ -18,6 +18,7 @@ export interface SessionState {
 const UNAUTHENTICATED_STATUS = ERROR_STATUS.unauthenticated;
 
 let defaultClient: ApiClient | null = null;
+let sessionGeneration = 0;
 
 export function getDefaultClient(): ApiClient {
   if (defaultClient === null) {
@@ -44,15 +45,18 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
   user: null,
   csrfToken: null,
   async bootstrap(client = getDefaultClient()) {
+    const generation = ++sessionGeneration;
     set({ status: "loading" });
     try {
       const session = await client.call("getSession");
+      if (generation !== sessionGeneration) return;
       set({
         status: "authenticated",
         user: session.user,
         csrfToken: session.csrfToken,
       });
     } catch (error) {
+      if (generation !== sessionGeneration) return;
       if (error instanceof ApiError && error.status === UNAUTHENTICATED_STATUS) {
         get().reset();
         return;
@@ -61,6 +65,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     }
   },
   reset() {
+    sessionGeneration += 1;
     set({ ...ANONYMOUS });
   },
 }));

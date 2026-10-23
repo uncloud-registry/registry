@@ -102,6 +102,34 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="auth-form"]')).toBeTruthy();
   });
 
+  it("never mounts protected registry content before an anonymous bootstrap redirects", async () => {
+    const initial = deferred<typeof authenticatedSession>();
+    const call = vi.fn(async (operation: string) => {
+      if (operation === "getSession") return initial.promise;
+      if (operation === "listRegistries") return registryList;
+      throw new Error(`unexpected operation: ${operation}`);
+    });
+    setDefaultClient({ call } as unknown as ApiClient);
+    window.history.replaceState({}, "", "/registries");
+
+    const view = mount();
+    await flush();
+
+    expect(view.container.querySelector('[data-testid="registry-list"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="registries-loading"]')).toBeNull();
+    expect(call).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      initial.reject(new ApiError("unauthenticated", 401, false));
+      await initial.promise.catch(() => undefined);
+    });
+    await flush();
+
+    expect(window.location.pathname).toBe("/login");
+    expect(view.container.querySelector('[data-testid="registry-list"]')).toBeNull();
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
   it("submits registration, establishes the mocked session, and navigates to /registries", async () => {
     let established = false;
     setDefaultClient(fakeClient(() => established));
