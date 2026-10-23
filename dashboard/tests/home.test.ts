@@ -162,6 +162,44 @@ describe("Home authentication flows", () => {
     expect(window.location.pathname).toBe("/registries");
   });
 
+  it("ignores an auth completion after navigation switches to the other auth route", async () => {
+    let established = false;
+    const pending = deferred<void>();
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(
+      gateway({
+        authenticate: vi.fn(async () => {
+          await pending.promise;
+          established = true;
+        }),
+      }),
+    );
+
+    window.history.replaceState({}, "", "/login");
+    const view = mount();
+    await flush();
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(
+      query<HTMLInputElement>(view.container, "#login-password"),
+      "correct-horse-battery",
+    );
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+
+    await act(async () => {
+      query<HTMLAnchorElement>(view.container, '[data-testid="auth-switch"]').click();
+    });
+    expect(window.location.pathname).toBe("/register");
+
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    await flush();
+
+    expect(window.location.pathname).toBe("/register");
+    expect(query(view.container, '[data-testid="route-register"]')).toBeTruthy();
+  });
+
   it.each([
     ["https://evil.example.com/steal", "absolute external origin"],
     ["//evil.example.com", "protocol-relative"],

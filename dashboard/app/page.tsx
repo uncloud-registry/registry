@@ -49,14 +49,19 @@ export default function Home() {
   const bootstrap = useSessionStore((state) => state.bootstrap);
   const previousStatus = useRef<SessionStatus>(status);
   const logoutInFlight = useRef(false);
+  const authAttempt = useRef(0);
 
   const navigate = useCallback((path: string) => {
+    authAttempt.current += 1;
     window.history.pushState({}, "", path);
     setRoute(parseRoute(window.location.pathname));
   }, []);
 
   useEffect(() => {
-    const sync = () => setRoute(parseRoute(window.location.pathname));
+    const sync = () => {
+      authAttempt.current += 1;
+      setRoute(parseRoute(window.location.pathname));
+    };
     sync();
     window.addEventListener("popstate", sync);
     return () => window.removeEventListener("popstate", sync);
@@ -102,8 +107,12 @@ export default function Home() {
 
   const handleAuth = useCallback(
     async (mode: AuthMode, credentials: Credentials) => {
+      const attempt = ++authAttempt.current;
+      const expectedPath = mode === "login" ? "/login" : "/register";
       await getDefaultAuthGateway().authenticate(mode, credentials);
+      if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
       await useSessionStore.getState().bootstrap();
+      if (attempt !== authAttempt.current || window.location.pathname !== expectedPath) return;
       if (useSessionStore.getState().status !== "authenticated") {
         throw new Error("authentication did not establish a session");
       }

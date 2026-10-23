@@ -38,7 +38,8 @@ function isExpectedMockFailure(message: ConsoleMessage): boolean {
   const location = message.location().url;
   if (location.length === 0) return false;
   try {
-    return EXPECTED_MOCK_FAILURE_PATHS.has(new URL(location, origin).pathname);
+    const url = new URL(location, origin);
+    return url.origin === origin && EXPECTED_MOCK_FAILURE_PATHS.has(url.pathname);
   } catch {
     return false;
   }
@@ -146,6 +147,7 @@ test("registers, establishes the mocked session, and lists registries", async ({
   expect(new URL(page.url()).pathname).toBe("/registries");
   expect(observed.consoleErrors).toEqual([]);
   expect(observed.pageErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });
 
 test("shows one generic credential failure, focuses the summary, blocks duplicate submits, and leaks no secrets", async ({
@@ -182,6 +184,7 @@ test("shows one generic credential failure, focuses the summary, blocks duplicat
   expect(consoleText).not.toContain(secret);
   expect(consoleText).not.toContain("nobody@example.com");
   expect(observed.consoleErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });
 
 test("redirects an expired session to login and returns to the requested route", async ({ page }) => {
@@ -217,6 +220,8 @@ test("redirects an expired session to login and returns to the requested route",
   await expect(page.getByTestId("registry-list")).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/registries");
   expect(observed.consoleErrors).toEqual([]);
+  expect(observed.pageErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });
 
 test("renders loading, empty, error, and list registry states", async ({ page }) => {
@@ -262,9 +267,11 @@ test("renders loading, empty, error, and list registry states", async ({ page })
 
 test("registry cards reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
   const list = structuredClone(registriesFixture.registryList) as {
-    registries: Array<{ slug: string }>;
+    registries: Array<{ slug: string; host: string; ensName: string }>;
   };
   list.registries[0].slug = "r".repeat(63);
+  list.registries[0].host = "h".repeat(253);
+  list.registries[0].ensName = "e".repeat(253);
   await page.setViewportSize({ width: 320, height: 800 });
   await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
   await page.route("**/api/v1/registries", (route) => json(route, 200, list));
@@ -337,7 +344,9 @@ test("retains the session and shows an accessible failure when logout is rejecte
   await expect(failure).toContainText("still signed in");
   await expect(page.getByTestId("session-user")).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/registries");
+  expect(observed.consoleErrors).toEqual([]);
   expect(observed.pageErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });
 
 test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secrets", async ({ page }) => {
@@ -381,4 +390,5 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   expect(observed.consoleMessages.join("\n")).not.toContain(secret);
   expect(observed.consoleErrors).toEqual([]);
   expect(observed.pageErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });
