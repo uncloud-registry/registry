@@ -8,22 +8,14 @@ import {
   isQuoteExpired,
   remainingQuoteSeconds,
 } from "../../lib/lifecycle";
-import { DURATION_PRESETS, REDUNDANCY_OPTIONS, SIZE_PRESETS } from "../../lib/storage";
+import { REDUNDANCY_OPTIONS, formatGiB } from "../../lib/storage";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
-
-export interface StorageSelection {
-  readonly sizeBytes: number;
-  readonly durationDays: number;
-  readonly redundancy: Redundancy;
-}
 
 export interface StorageStepProps {
   readonly quote: RegistryQuote | null;
   readonly quoteLoading: boolean;
   readonly quoteError: string | null;
-  readonly selection: StorageSelection;
-  readonly onSelectionChange: (selection: StorageSelection) => void;
   readonly onRefreshQuote: () => void;
   readonly onContinue: () => void;
   readonly now?: () => number;
@@ -50,17 +42,17 @@ function moneyLine(testId: string, label: string, base: string, formatted: strin
 }
 
 /**
- * Second wizard step: choose storage presets, request the itemized quote, and
- * review its base-unit and formatted values with a live validity countdown.
- * Continue is blocked whenever the quote is missing or expired, so an expired
- * quote is always recoverable (refresh) but can never be funded.
+ * Second wizard step: review the itemized quote the server returned for this
+ * registry. Size, duration, and redundancy are authoritative server terms and
+ * are shown read-only — the frozen `getRegistryQuote` operation accepts only a
+ * registry id, so there is no interactive sizing to offer. Continue is blocked
+ * whenever the quote is missing or expired, so an expired quote is always
+ * recoverable (refresh) but can never be funded.
  */
 export function StorageStep({
   quote,
   quoteLoading,
   quoteError,
-  selection,
-  onSelectionChange,
   onRefreshQuote,
   onContinue,
   now = Date.now,
@@ -76,61 +68,7 @@ export function StorageStep({
 
   return (
     <section data-testid="wizard-storage-step" aria-labelledby="wizard-storage-heading">
-      <h2 id="wizard-storage-heading">Choose storage</h2>
-
-      <fieldset className="wizard-fieldset">
-        <legend>Size</legend>
-        {SIZE_PRESETS.map((preset) => (
-          <label className="wizard-choice" key={preset.sizeBytes}>
-            <input
-              type="radio"
-              name="wizard-size"
-              value={preset.sizeBytes}
-              checked={selection.sizeBytes === preset.sizeBytes}
-              onChange={() =>
-                onSelectionChange({ ...selection, sizeBytes: preset.sizeBytes })
-              }
-            />
-            {preset.label}
-          </label>
-        ))}
-      </fieldset>
-
-      <fieldset className="wizard-fieldset">
-        <legend>Duration</legend>
-        {DURATION_PRESETS.map((preset) => (
-          <label className="wizard-choice" key={preset.durationDays}>
-            <input
-              type="radio"
-              name="wizard-duration"
-              value={preset.durationDays}
-              checked={selection.durationDays === preset.durationDays}
-              onChange={() =>
-                onSelectionChange({ ...selection, durationDays: preset.durationDays })
-              }
-            />
-            {preset.label}
-          </label>
-        ))}
-      </fieldset>
-
-      <fieldset className="wizard-fieldset">
-        <legend>Redundancy</legend>
-        {REDUNDANCY_OPTIONS.map((option) => (
-          <label className="wizard-choice" key={option.value}>
-            <input
-              type="radio"
-              name="wizard-redundancy"
-              value={option.value}
-              checked={selection.redundancy === option.value}
-              onChange={() =>
-                onSelectionChange({ ...selection, redundancy: option.value })
-              }
-            />
-            {option.label}
-          </label>
-        ))}
-      </fieldset>
+      <h2 id="wizard-storage-heading">Review storage quote</h2>
 
       {quoteError ? (
         <Callout tone="danger" testId="wizard-quote-error">
@@ -168,15 +106,15 @@ export function StorageStep({
             )}
             <div className="wizard-quote-line">
               <dt>Size</dt>
-              <dd>{`${quote.sizeBytes / (1024 * 1024 * 1024)} GiB`}</dd>
+              <dd data-testid="wizard-quote-size">{formatGiB(quote.sizeBytes)}</dd>
             </div>
             <div className="wizard-quote-line">
               <dt>Duration</dt>
-              <dd>{`${quote.durationDays} days`}</dd>
+              <dd data-testid="wizard-quote-duration">{`${quote.durationDays} days`}</dd>
             </div>
             <div className="wizard-quote-line">
               <dt>Redundancy</dt>
-              <dd>{redundancyLabel(quote.redundancy)}</dd>
+              <dd data-testid="wizard-quote-redundancy">{redundancyLabel(quote.redundancy)}</dd>
             </div>
             <div className="wizard-quote-line">
               <dt>Depth / bucket depth</dt>

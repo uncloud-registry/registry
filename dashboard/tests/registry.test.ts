@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { registryIdentifiers, validateRegistryName } from "../lib/registry";
+import {
+  validateRegistryEnsName,
+  validateRegistryHost,
+  validateRegistryName,
+} from "../lib/registry";
 
 describe("validateRegistryName", () => {
   it("accepts the contract slug grammar", () => {
@@ -24,12 +28,28 @@ describe("validateRegistryName", () => {
   });
 });
 
-describe("registryIdentifiers", () => {
-  it("derives host and ensName from the slug", () => {
-    expect(registryIdentifiers("team-docs")).toEqual({
-      slug: "team-docs",
-      host: "team-docs.example.com",
-      ensName: "team-docs.eth",
-    });
+describe("validateRegistryHost", () => {
+  it("accepts any non-empty host up to 253 characters", () => {
+    for (const valid of ["docs.example.com", "a", "x".repeat(253)]) {
+      expect(validateRegistryHost(valid), JSON.stringify(valid)).toBeNull();
+    }
+  });
+
+  it("rejects an empty or over-long host", () => {
+    expect(validateRegistryHost("")).not.toBeNull();
+    expect(validateRegistryHost("x".repeat(254))).not.toBeNull();
+  });
+});
+
+describe("validateRegistryEnsName", () => {
+  it("accepts any non-empty ENS name up to 253 characters", () => {
+    for (const valid of ["team-docs.eth", "a", "x".repeat(253)]) {
+      expect(validateRegistryEnsName(valid), JSON.stringify(valid)).toBeNull();
+    }
+  });
+
+  it("rejects an empty or over-long ENS name", () => {
+    expect(validateRegistryEnsName("")).not.toBeNull();
+    expect(validateRegistryEnsName("x".repeat(254))).not.toBeNull();
   });
 });

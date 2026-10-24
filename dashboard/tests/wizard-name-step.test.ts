@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NameStep } from "../components/wizard/NameStep";
-import { act, query, render, setInputValue, submitForm } from "./support/react";
+import { query, render, setInputValue, submitForm } from "./support/react";
 
 const cleanups: Array<() => void> = [];
 
@@ -23,31 +23,49 @@ function mount(onSubmit = vi.fn(), props: { busy?: boolean; error?: string | nul
   return { view, onSubmit };
 }
 
-function input(view: ReturnType<typeof render>): HTMLInputElement {
-  return query<HTMLInputElement>(view.container, '[data-testid="wizard-name-input"]');
+function field(view: ReturnType<typeof render>, id: string): HTMLInputElement {
+  return query<HTMLInputElement>(view.container, `[data-testid="${id}"]`);
 }
 
 describe("NameStep", () => {
-  it("renders the name field and a submit action", () => {
+  it("renders the contract-required slug, host, and ENS name fields", () => {
     const { view } = mount();
     expect(query(view.container, '[data-testid="wizard-name-step"]')).toBeTruthy();
-    expect(input(view)).toBeTruthy();
+    expect(view.container.querySelector('[data-testid="wizard-name-input"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="wizard-host-input"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="wizard-ens-input"]')).not.toBeNull();
     expect(query(view.container, '[data-testid="wizard-name-submit"]')).toBeTruthy();
   });
 
-  it("submits a valid contract-grammar name", async () => {
+  it("submits the entered slug, host, and ENS name unchanged", async () => {
     const { view, onSubmit } = mount();
-    setInputValue(input(view), "team-docs");
+    setInputValue(field(view, "wizard-name-input"), "team-docs");
+    setInputValue(field(view, "wizard-host-input"), "docs.example.com");
+    setInputValue(field(view, "wizard-ens-input"), "team-docs.eth");
     await submitForm(query<HTMLFormElement>(view.container, "form"));
-    expect(onSubmit).toHaveBeenCalledWith("team-docs");
+    expect(onSubmit).toHaveBeenCalledWith({
+      slug: "team-docs",
+      host: "docs.example.com",
+      ensName: "team-docs.eth",
+    });
   });
 
-  it("rejects a name outside the contract grammar without submitting", async () => {
+  it("rejects a slug outside the contract grammar without submitting", async () => {
     const { view, onSubmit } = mount();
-    setInputValue(input(view), "Team Docs!");
+    setInputValue(field(view, "wizard-name-input"), "Team Docs!");
     await submitForm(query<HTMLFormElement>(view.container, "form"));
     expect(onSubmit).not.toHaveBeenCalled();
     expect(view.container.textContent).toContain("lowercase letters");
+  });
+
+  it("rejects an empty host or ENS name without submitting", async () => {
+    const { view, onSubmit } = mount();
+    setInputValue(field(view, "wizard-name-input"), "team-docs");
+    setInputValue(field(view, "wizard-host-input"), "docs.example.com");
+    setInputValue(field(view, "wizard-ens-input"), "");
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(view.container.textContent).toContain("ENS");
   });
 
   it("disables the submit action while a creation is in flight", () => {

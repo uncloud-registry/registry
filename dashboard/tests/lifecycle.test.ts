@@ -5,8 +5,10 @@ import {
   custodyCopy,
   formatCountdown,
   isQuoteExpired,
+  isResumableLifecycleState,
   lifecycleProgressIndex,
   remainingQuoteSeconds,
+  resumeTargetForState,
 } from "../lib/lifecycle";
 import type { LifecycleState } from "../lib/api/types";
 
@@ -77,6 +79,26 @@ describe("quote validity", () => {
     expect(formatCountdown(59)).toBe("00:59");
     expect(formatCountdown(0)).toBe("00:00");
     expect(formatCountdown(-5)).toBe("00:00");
+  });
+});
+
+describe("resume helpers", () => {
+  it("marks only nonterminal states as resumable", () => {
+    for (const state of ["created", "awaiting_funds", "funded", "buying", "publishing"] as const) {
+      expect(isResumableLifecycleState(state), state).toBe(true);
+    }
+    expect(isResumableLifecycleState("ready")).toBe(false);
+    expect(isResumableLifecycleState("failed")).toBe(false);
+  });
+
+  it("maps each resumable state to its owning wizard step", () => {
+    expect(resumeTargetForState("created")).toBe("storage");
+    expect(resumeTargetForState("awaiting_funds")).toBe("fund");
+    expect(resumeTargetForState("funded")).toBe("progress");
+    expect(resumeTargetForState("buying")).toBe("progress");
+    expect(resumeTargetForState("publishing")).toBe("progress");
+    expect(resumeTargetForState("ready")).toBeNull();
+    expect(resumeTargetForState("failed")).toBeNull();
   });
 });
 

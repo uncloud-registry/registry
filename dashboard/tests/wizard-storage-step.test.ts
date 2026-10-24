@@ -1,8 +1,8 @@
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StorageStep } from "../components/wizard/StorageStep";
-import type { StorageSelection } from "../components/wizard/StorageStep";
 import { registryQuote } from "../lib/api/fixtures";
+import type { RegistryQuote } from "../lib/api/types";
 import { act, query, render } from "./support/react";
 
 const cleanups: Array<() => void> = [];
@@ -16,21 +16,11 @@ afterEach(() => {
 const FRESH_NOW = Date.parse("2026-10-17T09:30:00Z");
 const EXPIRED_NOW = Date.parse("2026-10-17T09:36:00Z");
 
-const SELECTION: StorageSelection = {
-  sizeBytes: 1073741824,
-  durationDays: 30,
-  redundancy: "medium",
-};
-
-function mount(
-  overrides: Partial<Parameters<typeof StorageStep>[0]> = {},
-) {
+function mount(overrides: Partial<Parameters<typeof StorageStep>[0]> = {}) {
   const props = {
-    quote: registryQuote,
+    quote: registryQuote as RegistryQuote | null,
     quoteLoading: false,
     quoteError: null,
-    selection: SELECTION,
-    onSelectionChange: vi.fn(),
     onRefreshQuote: vi.fn(),
     onContinue: vi.fn(),
     now: () => FRESH_NOW,
@@ -42,28 +32,27 @@ function mount(
 }
 
 describe("StorageStep", () => {
-  it("offers only approved size, duration, and redundancy presets", () => {
+  it("renders no editable size, duration, or redundancy controls", () => {
     const { view } = mount();
-    for (const label of ["1 GiB", "2 GiB", "4 GiB", "30 days", "90 days", "180 days", "None", "Medium"]) {
-      expect(view.container.textContent).toContain(label);
-    }
-    expect(query(view.container, 'input[name="wizard-size"][value="1073741824"]')).toBeTruthy();
-    expect(query(view.container, 'input[name="wizard-duration"][value="30"]')).toBeTruthy();
-    expect(query(view.container, 'input[name="wizard-redundancy"][value="medium"]')).toBeTruthy();
+    // The server-returned quote is authoritative; no interactive selection exists.
+    expect(view.container.querySelectorAll("input")).toHaveLength(0);
+    expect(view.container.querySelectorAll("fieldset")).toHaveLength(0);
   });
 
-  it("updates the selection when a preset is chosen", () => {
-    const { view, props } = mount();
-    const radio = query<HTMLInputElement>(
-      view.container,
-      'input[name="wizard-size"][value="2147483648"]',
-    );
-    act(() => radio.click());
-    expect(props.onSelectionChange).toHaveBeenCalledWith({
-      sizeBytes: 2147483648,
-      durationDays: 30,
-      redundancy: "medium",
+  it("renders the server-returned size, duration, and redundancy as read-only terms", () => {
+    const { view } = mount({
+      quote: {
+        ...registryQuote,
+        sizeBytes: 2147483648,
+        durationDays: 90,
+        redundancy: "none",
+      } as RegistryQuote,
     });
+    // The displayed terms come from the server quote, not from any selection state.
+    expect(view.container.textContent).toContain("2 GiB");
+    expect(view.container.textContent).toContain("90 days");
+    expect(view.container.textContent).toContain("None");
+    expect(view.container.textContent).not.toContain("30 days");
   });
 
   it("shows every itemized money line as base units plus a formatted value", () => {

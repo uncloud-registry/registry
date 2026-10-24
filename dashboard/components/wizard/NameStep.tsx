@@ -2,35 +2,58 @@
 
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { validateRegistryName } from "../../lib/registry";
+import {
+  validateRegistryEnsName,
+  validateRegistryHost,
+  validateRegistryName,
+} from "../../lib/registry";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { TextField } from "../ui/TextField";
 
+export interface RegistryNameFields {
+  readonly slug: string;
+  readonly host: string;
+  readonly ensName: string;
+}
+
 export interface NameStepProps {
   readonly busy: boolean;
   readonly error: string | null;
-  readonly onSubmit: (name: string) => void;
+  readonly onSubmit: (fields: RegistryNameFields) => void;
 }
 
 /**
- * First wizard step. Validates the registry name against exactly the frozen
- * contract slug grammar/limits; the host and ENS name are derived by the
- * wizard from this name, never collected as separate free-form inputs.
+ * First wizard step. Collects and validates exactly the frozen
+ * `RegistryCreateRequest` fields — `slug`, `host`, and `ensName` — and passes
+ * the entered values through unchanged. No identifier is derived or
+ * fabricated client-side.
  */
 export function NameStep({ busy, error, onSubmit }: NameStepProps) {
-  const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
+  const [host, setHost] = useState("");
+  const [ensName, setEnsName] = useState("");
   const [fieldError, setFieldError] = useState<string | null>(null);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    const validation = validateRegistryName(name);
-    if (validation !== null) {
-      setFieldError(validation);
+    const slugError = validateRegistryName(slug);
+    const hostError = validateRegistryHost(host);
+    const ensError = validateRegistryEnsName(ensName);
+    if (slugError !== null) {
+      setFieldError(slugError);
+      return;
+    }
+    if (hostError !== null) {
+      setFieldError(hostError);
+      return;
+    }
+    if (ensError !== null) {
+      setFieldError(ensError);
       return;
     }
     setFieldError(null);
-    onSubmit(name);
+    onSubmit({ slug, host, ensName });
   }
 
   return (
@@ -48,9 +71,35 @@ export function NameStep({ busy, error, onSubmit }: NameStepProps) {
           label="Registry name"
           hint="Lowercase letters, numbers, and hyphens. Starts and ends with a letter or number."
           error={fieldError}
-          value={name}
+          value={slug}
           onChange={(event) => {
-            setName(event.target.value);
+            setSlug(event.target.value);
+            if (fieldError) setFieldError(null);
+          }}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <TextField
+          id="registry-host"
+          data-testid="wizard-host-input"
+          label="Host"
+          hint="The host this registry serves, up to 253 characters."
+          value={host}
+          onChange={(event) => {
+            setHost(event.target.value);
+            if (fieldError) setFieldError(null);
+          }}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <TextField
+          id="registry-ens"
+          data-testid="wizard-ens-input"
+          label="ENS name"
+          hint="The ENS name for this registry, up to 253 characters."
+          value={ensName}
+          onChange={(event) => {
+            setEnsName(event.target.value);
             if (fieldError) setFieldError(null);
           }}
           autoComplete="off"

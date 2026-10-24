@@ -16,14 +16,18 @@ import type { WalletErrorCategory, WalletProvider } from "../../lib/wallet/types
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 
+export type ChainLoadState = "loading" | "ready" | "error";
+
 export interface FundStepProps {
   readonly chain: Chain | null;
+  readonly chainState: ChainLoadState;
   readonly quote: RegistryQuote | null;
   readonly fundingAddress: string | null;
   readonly onFunded: () => void;
   readonly onBack: () => void;
   readonly provider?: WalletProvider | null;
   readonly now?: () => number;
+  readonly onRetryChain?: () => void;
 }
 
 const FUND_ERROR_MESSAGES: Record<WalletErrorCategory, string> = {
@@ -44,12 +48,14 @@ const FUND_ERROR_MESSAGES: Record<WalletErrorCategory, string> = {
  */
 export function FundStep({
   chain,
+  chainState,
   quote,
   fundingAddress,
   onFunded,
   onBack,
   provider,
   now = Date.now,
+  onRetryChain,
 }: FundStepProps) {
   const status = useWalletStore((state) => state.status);
   const chainId = useWalletStore((state) => state.chainId);
@@ -99,9 +105,15 @@ export function FundStep({
       quote === null ||
       fundingAddress === null ||
       chain === null ||
-      expectedChainId === null ||
-      quoteExpired
+      expectedChainId === null
     ) {
+      return;
+    }
+    // Re-check expiry against the live clock at submit time. The rendered tick
+    // is only updated once per second, so a click landing in that window must
+    // never send funds against an already-expired quote.
+    if (isQuoteExpired(quote.expiresAt, now())) {
+      setNowMs(now());
       return;
     }
     setFunding(true);
@@ -136,13 +148,37 @@ export function FundStep({
         {custodyCopy("fund")}
       </Callout>
 
+      {chain === null ? (
+        <div data-testid="wizard-chain-status">
+          {chainState === "loading" ? (
+            <p data-testid="wizard-chain-loading" role="status">
+              Loading chain configuration…
+            </p>
+          ) : (
+            <>
+              <Callout tone="warning" testId="wizard-chain-error">
+                We couldn&apos;t load the chain configuration needed to fund the
+                registry.
+              </Callout>
+              <Button
+                variant="secondary"
+                data-testid="wizard-chain-retry"
+                onClick={onRetryChain}
+              >
+                Retry
+              </Button>
+            </>
+          )}
+        </div>
+      ) : null}
+
       {quoteExpired ? (
         <Callout tone="warning" testId="wizard-fund-expired">
           This quote has expired. Go back and refresh it before funding.
         </Callout>
       ) : null}
 
-      {status !== "connected" ? (
+      {chain !== null && status !== "connected" ? (
         <div className="wizard-connect">
           <p>Connect your wallet to fund the registry key.</p>
           {noWallet ? (
@@ -161,14 +197,18 @@ export function FundStep({
         </div>
       ) : null}
 
-      {wrongNetwork ? (
+      {chain !== null && wrongNetwork ? (
         <Callout tone="warning" testId="wizard-wrong-network">
           Your wallet is on the wrong network. Switch to {chain?.chainName} to fund this
           registry.
         </Callout>
       ) : null}
 
-      {status === "connected" && !wrongNetwork && !quoteExpired && quote !== null ? (
+      {chain !== null &&
+      status === "connected" &&
+      !wrongNetwork &&
+      !quoteExpired &&
+      quote !== null ? (
         <div className="wizard-fund-review">
           <p data-testid="wizard-connected">Wallet connected.</p>
           <dl className="wizard-quote">
@@ -216,7 +256,7 @@ export function FundStep({
         </Callout>
       ) : null}
 
-      {wrongNetwork ? (
+      {chain !== null && wrongNetwork ? (
         <Button
           variant="secondary"
           data-testid="wizard-switch-chain"

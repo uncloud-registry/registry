@@ -165,6 +165,7 @@ interface WizardRoutes {
   readonly getRegistry: () => Record<string, unknown>;
   readonly quote?: () => Record<string, unknown>;
   readonly onRetry?: () => void;
+  readonly list?: () => Record<string, unknown>;
 }
 
 async function setupRoutes(page: Page, options: WizardRoutes): Promise<void> {
@@ -176,7 +177,7 @@ async function setupRoutes(page: Page, options: WizardRoutes): Promise<void> {
     if (route.request().method() === "POST") {
       return json(route, 201, detail("created", options.createQuote()));
     }
-    return json(route, 200, registriesFixture.registryList);
+    return json(route, 200, options.list?.() ?? registriesFixture.registryList);
   });
   await page.route("**/api/v1/registries/42/quote", (route) =>
     json(route, 200, options.quote?.() ?? options.createQuote()),
@@ -205,8 +206,14 @@ function externalRequests(requests: string[]): string[] {
   });
 }
 
-async function reachFundStep(page: Page): Promise<void> {
+async function fillName(page: Page): Promise<void> {
   await page.getByTestId("wizard-name-input").fill("team-docs");
+  await page.getByTestId("wizard-host-input").fill("docs.example.com");
+  await page.getByTestId("wizard-ens-input").fill("team-docs.eth");
+}
+
+async function reachFundStep(page: Page): Promise<void> {
+  await fillName(page);
   await page.getByTestId("wizard-name-submit").click();
   await expect(page.getByTestId("wizard-storage-step")).toBeVisible();
   await page.getByTestId("wizard-storage-continue").click();
@@ -316,7 +323,7 @@ test("treats an expired quote as recoverable and cannot fund it", async ({ page 
 
   await page.goto("/");
   await navigate(page, "/registries/new");
-  await page.getByTestId("wizard-name-input").fill("team-docs");
+  await fillName(page);
   await page.getByTestId("wizard-name-submit").click();
 
   await expect(page.getByTestId("wizard-quote-countdown")).toContainText("expired");
@@ -404,35 +411,32 @@ test("maps a server failure to a retry action that resumes the lifecycle", async
   expect(observed.consoleErrors).toEqual([]);
 });
 
-test("never replays wallet sends on re-entry or reload", async ({ page }) => {
+test("resumes an in-flight registry from server state without replaying wallet sends", async ({ page }) => {
   const observed = observe(page);
   const quote = freshQuote();
   await installFakeEthereum(page, { address: WALLET_ADDRESS, chainId: 1 });
+  const inFlightList = {
+    registries: [
+      { ...(registriesFixture.registryDetail.registry as Record<string, unknown>), id: 42, lifecycleState: "buying" },
+    ],
+  };
   await setupRoutes(page, {
     createQuote: () => quote,
+    list: () => inFlightList,
     getRegistry: () => detail("buying", quote),
   });
 
   await page.goto("/");
-  await navigate(page, "/registries/new");
-  await reachFundStep(page);
-  await page.getByTestId("wizard-wallet-connect").click();
-  await page.getByTestId("wizard-fund-send").click();
-  await expect(page.getByTestId("wizard-buy-step")).toBeVisible({ timeout: 15_000 });
-  expect(await sent(page)).toHaveLength(2);
-
-  // Re-enter within the session: no replay, back at the Name step.
-  await navigate(page, "/registries");
-  await navigate(page, "/registries/new");
-  await expect(page.getByTestId("wizard-name-step")).toBeVisible();
-  expect(await sent(page)).toHaveLength(2);
-
-  // Full reload loses in-memory wizard state, so nothing can be replayed.
-  await page.goto("/");
   await expect(page.getByTestId("session-user")).toBeVisible();
   await navigate(page, "/registries/new");
-  await expect(page.getByTestId("wizard-name-step")).toBeVisible();
+
+  // Resumes into the buy-progress step from server truth, not the Name step.
+  await expect(page.getByTestId("wizard-buy-step")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("wizard-name-step")).toHaveCount(0);
+
+  // No wallet send is replayed automatically on resume.
   expect(await sent(page)).toHaveLength(0);
 
   expect(observed.consoleErrors).toEqual([]);
+  expect(externalRequests(observed.requests)).toEqual([]);
 });

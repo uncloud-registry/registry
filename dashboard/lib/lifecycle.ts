@@ -49,6 +49,37 @@ export function formatCountdown(totalSeconds: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+/** Lifecycle states a wizard may resume from server truth (terminal states are excluded). */
+export const RESUMABLE_LIFECYCLE_STATES: ReadonlySet<LifecycleState> = new Set<LifecycleState>([
+  "created",
+  "awaiting_funds",
+  "funded",
+  "buying",
+  "publishing",
+]);
+
+export function isResumableLifecycleState(state: LifecycleState): boolean {
+  return RESUMABLE_LIFECYCLE_STATES.has(state);
+}
+
+/** The wizard step that owns a resumable lifecycle state, or null for terminal states. */
+export type ResumeTarget = "storage" | "fund" | "progress";
+
+export function resumeTargetForState(state: LifecycleState): ResumeTarget | null {
+  switch (state) {
+    case "created":
+      return "storage";
+    case "awaiting_funds":
+      return "fund";
+    case "funded":
+    case "buying":
+    case "publishing":
+      return "progress";
+    default:
+      return null;
+  }
+}
+
 export const CUSTODY_STATEMENT =
   "The registry key is held by the control plane. Funds sent to it are spent " +
   "only on batches whose owner is that key. A balance sitting on the key " +

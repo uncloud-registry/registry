@@ -30,16 +30,21 @@ function mount(
   provider: FakeWalletProvider | null,
   onFunded = vi.fn(),
   now: () => number = () => FRESH_NOW,
+  overrides: Partial<
+    Omit<Parameters<typeof FundStep>[0], "onFunded" | "onBack" | "provider" | "now">
+  > = {},
 ) {
   const view = render(
     createElement(FundStep, {
       chain: CHAIN,
+      chainState: "ready",
       quote: QUOTE,
       fundingAddress: FUNDING,
       onFunded,
       onBack: vi.fn(),
       provider,
       now,
+      ...overrides,
     }),
   );
   cleanups.push(view.unmount);
@@ -128,6 +133,32 @@ describe("FundStep", () => {
     expect(unavailable.textContent).toContain("No wallet");
   });
 
+  it("renders a loading indicator instead of money controls while the chain loads", () => {
+    const { view } = mount(null, vi.fn(), () => FRESH_NOW, {
+      chain: null,
+      chainState: "loading",
+    });
+    expect(view.container.querySelector('[data-testid="wizard-chain-loading"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="wizard-wallet-connect"]')).toBeNull();
+  });
+
+  it("renders a recovery callout and retry action when the chain fails to load", async () => {
+    const onRetryChain = vi.fn();
+    const { view } = mount(null, vi.fn(), () => FRESH_NOW, {
+      chain: null,
+      chainState: "error",
+      onRetryChain,
+    });
+    expect(view.container.querySelector('[data-testid="wizard-chain-error"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
+    const retry = query<HTMLButtonElement>(view.container, '[data-testid="wizard-chain-retry"]');
+    await act(async () => {
+      retry.click();
+    });
+    expect(onRetryChain).toHaveBeenCalledTimes(1);
+  });
+
   it("blocks sending once the quote expires and offers a way back", async () => {
     const fake = new FakeWalletProvider({ address: FUNDING, chainId: 11155111n });
     const expiredNow = Date.parse("2026-10-17T09:36:00Z");
@@ -139,5 +170,29 @@ describe("FundStep", () => {
     );
     expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
     expect(query(view.container, '[data-testid="wizard-fund-back"]')).toBeTruthy();
+  });
+
+  it("never sends when the quote expires between the displayed tick and the submit click", async () => {
+    const fake = new FakeWalletProvider({ address: FUNDING, chainId: 11155111n });
+    // The live clock is mutable: the displayed tick stays fresh, then expires
+    // only at submit time, reproducing the once-per-second display race.
+    let current = FRESH_NOW;
+    const { view, onFunded } = mount(fake, vi.fn(), () => current);
+    await connect(view);
+
+    // The displayed tick is still valid, so the Send button is enabled.
+    expect(query(view.container, '[data-testid="wizard-fund-send"]')).toBeTruthy();
+
+    // The clock advances past expiry before the click lands.
+    current = Date.parse("2026-10-17T09:36:00Z");
+    await send(view);
+
+    // No wallet send may occur, and the expired recovery state must be shown.
+    expect(fake.sent).toHaveLength(0);
+    expect(onFunded).not.toHaveBeenCalled();
+    expect(query(view.container, '[data-testid="wizard-fund-expired"]').textContent).toContain(
+      "expired",
+    );
+    expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
   });
 });
