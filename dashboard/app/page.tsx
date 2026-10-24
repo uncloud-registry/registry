@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AuthForm } from "../components/auth/AuthForm";
 import type { AuthMode, Credentials } from "../components/auth/AuthForm";
 import { RegistryList } from "../components/registries/RegistryList";
+import { RegistryWizard } from "../components/wizard/RegistryWizard";
 import { Button } from "../components/ui/Button";
 import { Callout } from "../components/ui/Callout";
 import { AuthSessionVerificationError, getDefaultAuthGateway } from "../lib/auth";
@@ -267,7 +268,11 @@ export default function Home() {
           </div>
         );
       case "registries-new":
-        return <p data-testid="route-registries-new">New registry</p>;
+        return (
+          <div data-testid="route-registries-new">
+            <RegistryWizard onNavigate={navigate} />
+          </div>
+        );
       case "registry-repositories":
         return (
           <p data-testid="route-registry-repositories">
