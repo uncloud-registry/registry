@@ -319,14 +319,16 @@ type Registry struct {
 	// FailureReason / RetryFromState / Retryable are the coherent failure
 	// projection: only lifecycle 'failed' carries a bounded reason and a
 	// nonterminal retry source, and only 'failed' may set retryable.
-	FailureReason  *string
-	RetryFromState *string
-	Retryable      bool
+	FailureReason         *string
+	RetryFromState        *string
+	Retryable             bool
+	ReplacementAuthorized bool
 	// QuoteSizeBytes / QuoteDurationDays / QuoteRedundancy are the persisted
-	// quote INPUTS only (never computed amounts); they are all-set or all-null.
+	// quote inputs. QuoteSnapshotJSON stores the internally generated v1 result.
 	QuoteSizeBytes    *int64
 	QuoteDurationDays *int64
 	QuoteRedundancy   *string
+	QuoteSnapshotJSON []byte
 	// PolicyPending reports an outstanding policy publication for the registry.
 	PolicyPending bool
 	// LifecycleUpdatedAt is set by the lifecycle transition code (Task 4.4+);
@@ -611,7 +613,11 @@ const registryColumns = `id, slug, host, ens_name, owner_user_id, feed_owner_add
 	feed_key_ciphertext, feed_key_nonce, feed_key_version,
 	default_stamp_batch_id, anonymous_pull, provisioning_state, created_at,
 	failure_reason, retry_from_state, retryable, quote_size_bytes, quote_duration_days,
-	quote_redundancy, policy_pending, lifecycle_updated_at`
+	quote_redundancy, quote_snapshot_json, policy_pending, lifecycle_updated_at,
+	replacement_authorized`
+
+// replacement_authorized is the one-shot authorization for replacing the
+// latest failed buy step after an explicit lifecycle retry.
 
 // scanRow is satisfied by *sql.Row and *sql.Rows.
 type scanRow interface {
@@ -634,14 +640,15 @@ func scanRegistryRow(s scanRow, reg *Registry) error {
 	var anonymous int
 	var ciphertext, nonce []byte
 	var version sql.NullInt64
-	var failureReason, retryFromState, quoteRedundancy sql.NullString
-	var retryable, policyPending int
+	var failureReason, retryFromState, quoteRedundancy, quoteSnapshot sql.NullString
+	var retryable, policyPending, replacementAuthorized int
 	var quoteSize, quoteDuration sql.NullInt64
 	var lifecycleUpdatedAt sql.NullString
 	if err := s.Scan(&reg.ID, &reg.Slug, &reg.Host, &reg.ENSName, &reg.OwnerUserID, &reg.FeedOwnerAddress,
 		&ciphertext, &nonce, &version, &reg.DefaultStampBatchID, &anonymous, &reg.ProvisioningState, &createdAt,
 		&failureReason, &retryFromState, &retryable, &quoteSize, &quoteDuration,
-		&quoteRedundancy, &policyPending, &lifecycleUpdatedAt); err != nil {
+		&quoteRedundancy, &quoteSnapshot, &policyPending, &lifecycleUpdatedAt,
+		&replacementAuthorized); err != nil {
 		return err
 	}
 	ctSet := len(ciphertext) > 0 // NULL and zero-length blobs are both "absent"
@@ -674,6 +681,7 @@ func scanRegistryRow(s scanRow, reg *Registry) error {
 		reg.RetryFromState = &v
 	}
 	reg.Retryable = retryable == 1
+	reg.ReplacementAuthorized = replacementAuthorized == 1
 	if quoteSize.Valid {
 		v := quoteSize.Int64
 		reg.QuoteSizeBytes = &v
@@ -685,6 +693,9 @@ func scanRegistryRow(s scanRow, reg *Registry) error {
 	if quoteRedundancy.Valid {
 		v := quoteRedundancy.String
 		reg.QuoteRedundancy = &v
+	}
+	if quoteSnapshot.Valid {
+		reg.QuoteSnapshotJSON = []byte(quoteSnapshot.String)
 	}
 	reg.PolicyPending = policyPending == 1
 	if lifecycleUpdatedAt.Valid {
@@ -770,7 +781,8 @@ func (s *Store) ListRegistriesForUser(ctx context.Context, userID int64) ([]Regi
 			r.feed_key_ciphertext, r.feed_key_nonce, r.feed_key_version,
 			r.default_stamp_batch_id, r.anonymous_pull, r.provisioning_state, r.created_at,
 			r.failure_reason, r.retry_from_state, r.retryable, r.quote_size_bytes, r.quote_duration_days,
-			r.quote_redundancy, r.policy_pending, r.lifecycle_updated_at
+			r.quote_redundancy, r.quote_snapshot_json, r.policy_pending, r.lifecycle_updated_at,
+			r.replacement_authorized
 		from registries r
 		join registry_memberships m on m.registry_id = r.id
 		where m.user_id = ?
@@ -1129,12 +1141,9 @@ func (s *Store) AcceptInvite(ctx context.Context, rawToken string, accepting Use
 }
 
 // mergeMembershipTx inserts or merges the acceptance membership inside the
-// acceptance transaction. Permission merge semantics are deliberately
-// permission-safe: an invite acceptance must NEVER downgrade an existing
-// stronger membership, so the merged membership takes the permission-wise OR
-// of the existing row and the invite grant, and a pre-existing owner/admin
-// role is preserved (the invite role only applies when the existing role is
-// not a senior one).
+// acceptance transaction. A weaker invitation never downgrades an existing
+// membership; a stronger canonical invitation upgrades it according to the
+// nested reader < writer < maintainer < admin ordering.
 func (s *Store) mergeMembershipTx(ctx context.Context, q execQuerier, registryID int64, role string, canPull, canPush bool, userID int64, now time.Time) error {
 	var existingID int64
 	var existingRole string
@@ -1149,23 +1158,17 @@ func (s *Store) mergeMembershipTx(ctx context.Context, q execQuerier, registryID
 	case err != nil:
 		return err
 	default:
-		// Senior memberships (admin/maintainer) are never downgraded by an
-		// invite acceptance: any role that grants CapManageRepositories is
-		// preserved. Otherwise the merged grant is the OR of the existing and
-		// invited capabilities, and the role is re-derived from that OR so the
-		// role/flag projection always holds (an existing writer accepting a
-		// read invite stays a writer).
-		if existingCaps, _ := CapabilitiesForRole(existingRole); existingCaps.Has(CapManageRepositories) {
-			return nil
-		}
-		mergedPull := existingPull == 1 || canPull
-		mergedPush := existingPush == 1 || canPush
-		mergedRole := RoleReader
-		if mergedPush {
-			mergedRole = RoleWriter
-			mergedPull = true
-		} else {
-			mergedPull = true
+		mergedRole, ok := strongerCanonicalRole(existingRole, role)
+		mergedPull, mergedPush, projectionOK := legacyFlagProjectionForRole(mergedRole)
+		if !ok || !projectionOK {
+			// Defensive compatibility for a malformed legacy role: never remove
+			// capabilities even though current schema guards reject such rows.
+			mergedPull = existingPull == 1 || canPull
+			mergedPush = existingPush == 1 || canPush
+			mergedRole = RoleReader
+			if mergedPush {
+				mergedRole = RoleWriter
+			}
 		}
 		_, err := q.ExecContext(ctx, `update registry_memberships set role = ?, can_pull = ?, can_push = ? where id = ?`,
 			mergedRole, boolToInt(mergedPull), boolToInt(mergedPush), existingID)
@@ -1254,8 +1257,12 @@ func (s *Store) FindInviteByID(ctx context.Context, inviteID int64) (Invite, err
 // the last committed digest is the single remaining valid token. The
 // delivery-status columns are left untouched here — the service records the
 // outcome of the delivery after the send.
-func (s *Store) ResendInvite(ctx context.Context, registryID, inviteID int64, expiresAt time.Time) (Invite, string, error) {
+func (s *Store) ResendInvite(ctx context.Context, registryID, inviteID int64, invitedByEmail string, expiresAt time.Time) (Invite, string, error) {
 	now := s.nowUTC()
+	invitedByEmail = NormalizeEmail(invitedByEmail)
+	if invitedByEmail == "" || len(invitedByEmail) > 320 {
+		return Invite{}, "", fmt.Errorf("resend invite: inviter email is invalid")
+	}
 	if !now.Before(expiresAt) {
 		return Invite{}, "", fmt.Errorf("resend invite: expiry must be in the future")
 	}
@@ -1269,9 +1276,9 @@ func (s *Store) ResendInvite(ctx context.Context, registryID, inviteID int64, ex
 	var out Invite
 	err = s.withWriteTx(ctx, func(ctx context.Context, c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `update registry_invites
-			set token_digest = ?, expires_at = ?
+			set token_digest = ?, expires_at = ?, invited_by_email = ?
 			where id = ? and registry_id = ? and status = 'pending'`,
-			digest, expiresAt.Format(time.RFC3339), inviteID, registryID)
+			digest, expiresAt.Format(time.RFC3339), invitedByEmail, inviteID, registryID)
 		if err != nil {
 			return err
 		}

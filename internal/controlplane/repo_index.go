@@ -197,7 +197,7 @@ func (w *RepoIndexWriter) EnsureRepoForClaimLocked(ctx context.Context, reg Regi
 }
 
 func (w *RepoIndexWriter) validateRepoIndex(reg Registry, repo string) error {
-	if w == nil || w.Documents == nil || w.Feeds == nil || w.Resolve == nil || w.Heads == nil || w.NameClaims == nil {
+	if w == nil || isNilDependency(w.Documents) || isNilDependency(w.Feeds) || isNilDependency(w.Resolve) || isNilDependency(w.Heads) || isNilDependency(w.NameClaims) {
 		return dataFreeRepoIndex("ensure repo", errors.New("repo index writer is not configured"))
 	}
 	if !spec.IsValidRepoName(repo) {
@@ -395,6 +395,33 @@ func (w *RepoIndexWriter) HasRepo(ctx context.Context, reg Registry, repo string
 	}
 	_, ok := doc.Repos[repo]
 	return ok, nil
+}
+
+// ListRepos returns the registry's current repository index entries keyed by
+// canonical name. It is read-only: it performs the same head/stale/corruption
+// checks as EnsureRepo but never creates or repairs an index, and an index that
+// does not exist yet reads as empty.
+func (w *RepoIndexWriter) ListRepos(ctx context.Context, reg Registry) (map[string]spec.RepoIndexEntry, error) {
+	if w == nil || isNilDependency(w.Documents) || isNilDependency(w.Feeds) || isNilDependency(w.Resolve) || isNilDependency(w.Heads) || isNilDependency(w.NameClaims) {
+		return nil, dataFreeRepoIndex("list repos", errors.New("repo index writer is not configured"))
+	}
+	if reg.Host == "" {
+		return nil, errors.New("repo index writer: registry has no host")
+	}
+	unlock, err := w.lock(ctx, reg.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	doc, _, err := w.loadRepoIndexLocked(ctx, reg)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]spec.RepoIndexEntry, len(doc.Repos))
+	for name, entry := range doc.Repos {
+		out[name] = entry
+	}
+	return out, nil
 }
 
 func (w *RepoIndexWriter) now() time.Time {

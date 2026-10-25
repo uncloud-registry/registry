@@ -424,15 +424,120 @@ const (
 // sessionClaimsFromCookie verifies the session cookie token, returning its
 // claims and whether it is a valid signed session.
 func (p *securityPolicy) sessionClaimsFromCookie(r *http.Request) (auth.SessionClaims, bool) {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil {
+	if !isV1Path(r.URL.Path) {
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil || cookie.Value == "" {
+			return auth.SessionClaims{}, false
+		}
+		claims, err := p.verifySession(cookie.Value)
+		if err != nil {
+			return auth.SessionClaims{}, false
+		}
+		return claims, true
+	}
+	cookies, ok := parseRawCookieHeaders(r.Header.Values("Cookie"))
+	if !ok {
 		return auth.SessionClaims{}, false
 	}
-	claims, err := p.verifySession(cookie.Value)
+	var value string
+	count := 0
+	for _, cookie := range cookies {
+		if cookie.name != sessionCookieName {
+			continue
+		}
+		count++
+		value = cookie.value
+	}
+	if count != 1 || value == "" {
+		return auth.SessionClaims{}, false
+	}
+	claims, err := p.verifySession(value)
 	if err != nil {
 		return auth.SessionClaims{}, false
 	}
 	return claims, true
+}
+
+type rawCookiePair struct {
+	name  string
+	value string
+}
+
+// parseRawCookieHeaders validates the complete Cookie header syntax before
+// looking at the session pair. net/http's Cookies method intentionally skips
+// malformed pairs, which would otherwise turn a malformed duplicate into an
+// apparently valid single session cookie.
+func parseRawCookieHeaders(headers []string) ([]rawCookiePair, bool) {
+	var out []rawCookiePair
+	for _, header := range headers {
+		parts := strings.Split(header, ";")
+		if len(parts) == 0 {
+			return nil, false
+		}
+		for _, part := range parts {
+			part = strings.Trim(part, " \t")
+			if part == "" {
+				return nil, false
+			}
+			eq := strings.IndexByte(part, '=')
+			if eq <= 0 {
+				return nil, false
+			}
+			name := part[:eq]
+			if !validCookieName(name) {
+				return nil, false
+			}
+			value := strings.Trim(part[eq+1:], " \t")
+			if value == "" {
+				return nil, false
+			}
+			if value[0] == '"' {
+				if len(value) < 2 || value[len(value)-1] != '"' {
+					return nil, false
+				}
+				unquoted, err := strconv.Unquote(value)
+				if err != nil || !validCookieValue(unquoted) {
+					return nil, false
+				}
+				value = unquoted
+			} else if !validCookieValue(value) || strings.ContainsRune(value, '"') {
+				return nil, false
+			}
+			out = append(out, rawCookiePair{name: name, value: value})
+		}
+	}
+	return out, true
+}
+
+func validCookieName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validCookieValue(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x21 || c > 0x7e || c == '"' || c == ';' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 // methodIsSafe reports whether the method is non-mutating.
@@ -549,6 +654,11 @@ func (p *securityPolicy) checkCSRF(w http.ResponseWriter, r *http.Request) bool 
 	if methodIsSafe(r.Method) {
 		return true
 	}
+	// An explicit Authorization value on v1 is authoritative. The v1 router
+	// rejects an invalid value as unauthenticated instead of using a cookie.
+	if isV1Path(r.URL.Path) && len(r.Header.Values("Authorization")) != 0 {
+		return true
+	}
 	if p.verifiedBearer(r) {
 		// Only a verified, canonical bearer is CSRF-exempt.
 		return true
@@ -565,7 +675,7 @@ func (p *securityPolicy) checkCSRF(w http.ResponseWriter, r *http.Request) bool 
 	// claim is rejected outright (403), so it can never be compared or pass.
 	expected, err := decodeCSRFCandidate(claims.CSRF)
 	if err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid session CSRF"})
+		p.writeCSRFError(w, r, "invalid session CSRF")
 		return false
 	}
 
@@ -587,38 +697,52 @@ func (p *securityPolicy) checkCSRF(w http.ResponseWriter, r *http.Request) bool 
 			// carrying a nominally-valid `_csrf` — is a 400 before CSRF or the
 			// handler runs, with no side effects. A malformed body is never
 			// silently accepted by extracting a partial token.
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed form body"})
+			if isV1Path(r.URL.Path) {
+				writeV1Error(w, http.StatusBadRequest, "validation_failed", "request did not validate", false)
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed form body"})
+			}
 			return false
 		}
 		candidates = append(candidates, values["_csrf"]...)
 	}
 	for _, hv := range r.Header.Values("X-CSRF-Token") {
-		if hv != "" {
+		if hv != "" || isV1Path(r.URL.Path) {
 			candidates = append(candidates, hv)
 		}
 	}
 
 	if len(candidates) == 0 {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing CSRF token"})
+		p.writeCSRFError(w, r, "missing CSRF token")
 		return false
 	}
 	if len(candidates) != 1 {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "conflicting CSRF tokens"})
+		p.writeCSRFError(w, r, "conflicting CSRF tokens")
 		return false
 	}
 	// Strict shape/decode of the single candidate before any comparison.
 	got, err := decodeCSRFCandidate(candidates[0])
 	if err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid CSRF token"})
+		p.writeCSRFError(w, r, "invalid CSRF token")
 		return false
 	}
 	// Constant-time compare of the decoded 32-byte values. No side effects.
 	if subtle.ConstantTimeCompare(got, expected) != 1 {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid CSRF token"})
+		p.writeCSRFError(w, r, "invalid CSRF token")
 		return false
 	}
 	*r = *r.WithContext(context.WithValue(r.Context(), csrfContextKey, claims.CSRF))
 	return true
+}
+
+// writeCSRFError renders a CSRF rejection: the frozen /api/v1 envelope for the
+// versioned surface, the legacy message otherwise.
+func (p *securityPolicy) writeCSRFError(w http.ResponseWriter, r *http.Request, legacyMsg string) {
+	if isV1Path(r.URL.Path) {
+		writeV1Error(w, http.StatusForbidden, "csrf_invalid", "missing or invalid CSRF token", false)
+		return
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": legacyMsg})
 }
 
 var errMalformedCSRF = errors.New("malformed CSRF value")
@@ -735,7 +859,7 @@ func classifyRoute(method string, path string) routeClass {
 			return routeToken
 		}
 	}
-	if strings.HasSuffix(path, "/invites") && method == http.MethodPost {
+	if !isV1Path(path) && strings.HasSuffix(path, "/invites") && method == http.MethodPost {
 		return routeInvite
 	}
 	return routeNone
@@ -787,6 +911,25 @@ func (p *securityPolicy) verifiedBearer(r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// verifyBearerClaims resolves the verified session claims for a canonical
+// bearer Authorization header. A non-Bearer scheme, malformed header, or
+// unverifiable/forged/expired token yields no claims (fail closed), so an
+// invalid bearer can never collapse into cookie/anonymous behavior.
+func (p *securityPolicy) verifyBearerClaims(authz string) (auth.SessionClaims, bool) {
+	bearer := strings.TrimPrefix(authz, "Bearer ")
+	if bearer == authz {
+		return auth.SessionClaims{}, false
+	}
+	if strings.TrimSpace(bearer) == "" {
+		return auth.SessionClaims{}, false
+	}
+	claims, err := p.verifySession(bearer)
+	if err != nil {
+		return auth.SessionClaims{}, false
+	}
+	return claims, true
 }
 
 func (p *securityPolicy) writeRateLimited(w http.ResponseWriter, wait time.Duration) {
@@ -1021,10 +1164,18 @@ func (p *securityPolicy) wrap(next http.Handler) http.Handler {
 		// methods never read the body.
 		data, overflow, err := bufferRequestBody(r)
 		if err != nil {
+			if isV1Path(r.URL.Path) {
+				writeV1Error(w, http.StatusBadRequest, "validation_failed", "request did not validate", false)
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not read request body"})
 			return
 		}
 		if overflow {
+			if isV1Path(r.URL.Path) {
+				writeV1Error(w, http.StatusBadRequest, "validation_failed", "request body too large", false)
+				return
+			}
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
 			return
 		}
@@ -1047,9 +1198,17 @@ func (p *securityPolicy) wrap(next http.Handler) http.Handler {
 				// A well-formed, non-multipart media type: proceed; the
 				// downstream handler/CSRF decides whether the type is usable.
 			case contentTypeMultipart:
+				if isV1Path(r.URL.Path) {
+					writeV1Error(w, http.StatusBadRequest, "validation_failed", "request body must be application/json", false)
+					return
+				}
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "multipart form data is not supported"})
 				return
 			case contentTypeMalformed, contentTypeAmbiguous:
+				if isV1Path(r.URL.Path) {
+					writeV1Error(w, http.StatusBadRequest, "validation_failed", "request body must be application/json", false)
+					return
+				}
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "unsupported media type"})
 				return
 			}
@@ -1061,6 +1220,10 @@ func (p *securityPolicy) wrap(next http.Handler) http.Handler {
 
 		clientIP, err := p.resolver.ClientIP(r.RemoteAddr, r.Header.Values("X-Forwarded-For"))
 		if err != nil {
+			if isV1Path(r.URL.Path) {
+				writeV1Error(w, http.StatusBadRequest, "validation_failed", "request did not validate", false)
+				return
+			}
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid peer address"})
 			return
 		}

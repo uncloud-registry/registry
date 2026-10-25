@@ -1,9 +1,11 @@
 package config
 
 import (
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +39,7 @@ func setEnv(t *testing.T, m map[string]string) {
 		envMasterKeyFile, chunkstore.EnvGateways, envTrustedProxies, envTLSTermination,
 		envTLSCertFile, envTLSKeyFile, envMigrateLegacy,
 		envInternalAddr, envInternalSecretFile, envInternalTLSCert, envInternalTLSKey,
-		envChainID, envChainName, envChainRPCURL, envChainBZZToken, envChainPostage,
+		envChainID, envChainName, envChainRPCURL, envChainPublicRPCURL, envChainBZZToken, envChainPostage,
 		envChainExplorerURL, envChainNativeSymbol, envChainBlockTime, envChainQuoteTTL,
 		envChainGasMarginBPS, envChainReceiptTimeout,
 		envSMTPHost, envSMTPPort, envSMTPUser, envSMTPFrom, envSMTPPass, envSMTPPassFile,
@@ -82,6 +84,7 @@ func chainEnvDefaults() map[string]string {
 		envChainID:             "11155111",
 		envChainName:           "sepolia",
 		envChainRPCURL:         "https://rpc.example.test",
+		envChainPublicRPCURL:   "https://public-rpc.example.test",
 		envChainBZZToken:       "0x543ddb01ba47acb11de34891cd86b675f04840db",
 		envChainPostage:        "0xcdfdc3752caaa826fe62531e0000c40546ec56a6",
 		envChainExplorerURL:    "https://sepolia.etherscan.io",
@@ -571,6 +574,9 @@ func TestChainConfigValid(t *testing.T) {
 	if cfg.ChainRPCURL != "https://rpc.example.test" {
 		t.Fatalf("rpc url not loaded: %q", cfg.ChainRPCURL)
 	}
+	if cfg.ChainPublicRPCURL != "https://public-rpc.example.test" {
+		t.Fatalf("public rpc url not loaded: %q", cfg.ChainPublicRPCURL)
+	}
 	if cfg.ChainBZZToken != common.HexToAddress("0x543ddb01ba47acb11de34891cd86b675f04840db") {
 		t.Fatalf("bzz token not loaded: %s", cfg.ChainBZZToken.Hex())
 	}
@@ -597,6 +603,27 @@ func TestChainConfigValid(t *testing.T) {
 	}
 }
 
+func TestChainPublicRPCURLAcceptsPathWithoutQuery(t *testing.T) {
+	cfg, err := loadValidated(t, prodEnv(map[string]string{envChainPublicRPCURL: "https://public-rpc.example.test/rpc/v1"}))
+	if err != nil {
+		t.Fatalf("path-based public rpc rejected: %v", err)
+	}
+	if cfg.ChainPublicRPCURL != "https://public-rpc.example.test/rpc/v1" {
+		t.Fatalf("public rpc path not preserved: %q", cfg.ChainPublicRPCURL)
+	}
+}
+
+func TestChainConfigRejectsIDsOutsideFrozenInt64Contract(t *testing.T) {
+	max := strconv.FormatInt(math.MaxInt64, 10)
+	if _, err := loadValidated(t, prodEnv(map[string]string{envChainID: max})); err != nil {
+		t.Fatalf("chain id MaxInt64 rejected: %v", err)
+	}
+	above := strconv.FormatUint(uint64(math.MaxInt64)+1, 10)
+	if _, err := loadValidated(t, prodEnv(map[string]string{envChainID: above})); err == nil {
+		t.Fatalf("chain id MaxInt64+1 accepted")
+	}
+}
+
 func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
 	cases := []struct{ name, key, value string }{
 		{"missing chain id", envChainID, ""},
@@ -610,6 +637,10 @@ func TestChainConfigRejectsMissingAndMalformed(t *testing.T) {
 		{"rpc wrong scheme", envChainRPCURL, "ftp://rpc.example.test"},
 		{"rpc userinfo", envChainRPCURL, "https://user:pass@rpc.example.test"},
 		{"rpc fragment", envChainRPCURL, "https://rpc.example.test#frag"},
+		{"missing public rpc", envChainPublicRPCURL, ""},
+		{"malformed public rpc", envChainPublicRPCURL, "not a url"},
+		{"public rpc query", envChainPublicRPCURL, "https://public-rpc.example.test?api_key=secret"},
+		{"public rpc force query", envChainPublicRPCURL, "https://public-rpc.example.test?"},
 		{"missing bzz", envChainBZZToken, ""},
 		{"short bzz", envChainBZZToken, "0x1234"},
 		{"nonhex bzz", envChainBZZToken, "0xZZ3ddb01ba47acb11de34891cd86b675f04840db"},

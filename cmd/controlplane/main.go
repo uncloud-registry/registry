@@ -523,14 +523,16 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// (scheme+host only), so no trailing slash or path is ever concatenated.
 	var mailer controlplane.InviteMailer
 	var externalOrigin *url.URL
-	if cfg.SMTPConfigured() {
-		origin := cfg.ExternalOrigin()
-		if origin == "" {
-			return nil, errors.New("SMTP invite delivery requires a canonical external origin (set CONTROLPLANE_EXTERNAL_URL)")
-		}
+	origin := cfg.ExternalOrigin()
+	if origin != "" {
 		externalOrigin, err = url.Parse(origin)
 		if err != nil {
-			return nil, errors.New("SMTP invite delivery requires a canonical external origin")
+			return nil, errors.New("external URL must have a canonical origin")
+		}
+	}
+	if cfg.SMTPConfigured() {
+		if externalOrigin == nil {
+			return nil, errors.New("SMTP invite delivery requires a canonical external origin (set CONTROLPLANE_EXTERNAL_URL)")
 		}
 		password := cfg.SMTPPass
 		if cfg.SMTPPassFile != "" {
@@ -684,6 +686,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 			return nil, err
 		}
 		comps.lifecycle = worker
+		service.LifecycleProvisioningAvailable = true
 	}
 
 	// The internal feed signer signs repository-state feed commits for the

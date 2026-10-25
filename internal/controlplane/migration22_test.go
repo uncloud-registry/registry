@@ -79,6 +79,7 @@ func TestMigration22FreshSchema(t *testing.T) {
 	for _, c := range []string{
 		"failure_reason", "retry_from_state", "retryable", "quote_size_bytes",
 		"quote_duration_days", "quote_redundancy", "policy_pending", "lifecycle_updated_at",
+		"replacement_authorized",
 	} {
 		if !cols[c] {
 			t.Fatalf("registries missing migration-22 column %q", c)
@@ -626,6 +627,16 @@ func TestMigration22BackfillsLegacyLifecycleAndRoles(t *testing.T) {
 	}
 	if state != "publishing" || reason.Valid || retryFrom.Valid || retryable != 0 {
 		t.Fatalf("provisioning backfill wrong: state=%q reason=%v retryFrom=%v retryable=%d", state, reason, retryFrom, retryable)
+	}
+	var quoteSize int64
+	var quoteDuration int
+	var quoteRedundancy string
+	if err := db.QueryRow(`select quote_size_bytes, quote_duration_days, quote_redundancy from registries where id = ?`, provID).
+		Scan(&quoteSize, &quoteDuration, &quoteRedundancy); err != nil {
+		t.Fatalf("read provisioning quote inputs: %v", err)
+	}
+	if quoteSize != 1<<30 || quoteDuration != 30 || quoteRedundancy != "medium" {
+		t.Fatalf("quote input backfill wrong: size=%d duration=%d redundancy=%q", quoteSize, quoteDuration, quoteRedundancy)
 	}
 	if err := db.QueryRow(`select provisioning_state from registries where id = ?`, readyID).Scan(&state); err != nil || state != "ready" {
 		t.Fatalf("ready backfill wrong: %q err %v", state, err)

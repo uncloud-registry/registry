@@ -71,6 +71,9 @@ type Service struct {
 	RepoIndex *RepoIndexWriter
 	// BlockTime is the chain's expected block time for expiry estimates.
 	BlockTime time.Duration
+	// LifecycleProvisioningAvailable is set only after the production lifecycle
+	// worker has been constructed. V1 creation fails closed while it is false.
+	LifecycleProvisioningAvailable bool
 	// StampExpiringThreshold is how close to expiry a stamp becomes "expiring".
 	// Zero uses a 7-day default.
 	StampExpiringThreshold time.Duration
@@ -403,7 +406,7 @@ func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUse
 	if err != nil {
 		return Invite{}, "", err
 	}
-	if s.Mailer == nil {
+	if isNilDependency(s.Mailer) {
 		// Manual mode: persist manual (done by the store) and return the
 		// one-time raw token explicitly.
 		return invite, token, nil
@@ -425,11 +428,15 @@ func (s *Service) ResendInvite(ctx context.Context, callerUserID int64, registry
 	if !ok {
 		return Invite{}, "", errInviteNotFound
 	}
-	invite, token, err := s.Store.ResendInvite(ctx, registryID, inviteID, time.Now().UTC().Add(inviteDefaultTTL))
+	invitedBy, err := s.invitedByEmail(ctx, callerUserID)
+	if err != nil || invitedBy == nil {
+		return Invite{}, "", errInviteNotFound
+	}
+	invite, token, err := s.Store.ResendInvite(ctx, registryID, inviteID, *invitedBy, time.Now().UTC().Add(inviteDefaultTTL))
 	if err != nil {
 		return Invite{}, "", err
 	}
-	if s.Mailer == nil {
+	if isNilDependency(s.Mailer) {
 		return invite, token, nil
 	}
 	return s.deliverInvite(ctx, invite, token)
@@ -454,6 +461,9 @@ func (s *Service) deliverInvite(ctx context.Context, invite Invite, token string
 	mail, err := s.buildInviteMail(ctx, invite, token)
 	if err != nil {
 		return Invite{}, "", err
+	}
+	if isNilDependency(s.Mailer) {
+		return invite, token, nil
 	}
 	if err := s.Mailer.SendInvite(ctx, mail); err != nil {
 		updated, merr := s.Store.MarkInviteFailed(ctx, invite.ID, inviteDeliveryErrorClassSMTP)

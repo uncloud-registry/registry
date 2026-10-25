@@ -2227,6 +2227,8 @@ const registryLifecycleCoherenceCond = `
 	new.provisioning_state not in ('created','awaiting_funds','funded','buying','publishing','ready','failed')
 	or typeof(new.retryable) <> 'integer'
 	or new.retryable not in (0,1)
+	or typeof(new.replacement_authorized) <> 'integer'
+	or new.replacement_authorized not in (0,1)
 	or typeof(new.policy_pending) <> 'integer'
 	or new.policy_pending not in (0,1)
 	or (new.quote_size_bytes is not null and (typeof(new.quote_size_bytes) <> 'integer' or new.quote_size_bytes <= 0))
@@ -2661,12 +2663,19 @@ func installLifecycleAndChainSchema(ctx context.Context, tx *sql.Tx) error {
 		`alter table registries add column quote_size_bytes integer check (quote_size_bytes is null or (typeof(quote_size_bytes) = 'integer' and quote_size_bytes > 0))`,
 		`alter table registries add column quote_duration_days integer check (quote_duration_days is null or (typeof(quote_duration_days) = 'integer' and quote_duration_days > 0))`,
 		`alter table registries add column quote_redundancy text check (quote_redundancy is null or (typeof(quote_redundancy) = 'text' and quote_redundancy in ('none','medium')))`,
+		`alter table registries add column quote_snapshot_json text check (quote_snapshot_json is null or (typeof(quote_snapshot_json) = 'text' and length(quote_snapshot_json) between 2 and 8192 and json_valid(quote_snapshot_json)))`,
 		`alter table registries add column policy_pending integer not null default 0 check (typeof(policy_pending) = 'integer' and policy_pending in (0,1))`,
 		`alter table registries add column lifecycle_updated_at text check (lifecycle_updated_at is null or typeof(lifecycle_updated_at) = 'text')`,
+		`alter table registries add column replacement_authorized integer not null default 0 check (typeof(replacement_authorized) = 'integer' and replacement_authorized in (0,1))`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 22: add registry lifecycle column: %w", err)
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `update registries
+		set quote_size_bytes = 1073741824, quote_duration_days = 30, quote_redundancy = 'medium'
+		where quote_size_bytes is null and quote_duration_days is null and quote_redundancy is null`); err != nil {
+		return fmt.Errorf("migration 22: backfill registry quote inputs: %w", err)
 	}
 
 	// 2. Drop the legacy provisioning-state guards BEFORE the backfill (the

@@ -64,6 +64,25 @@ func TestPrepareWiresSMTPMailerAndCanonicalOrigin(t *testing.T) {
 	}
 }
 
+func TestPrepareWiresCanonicalOriginWithoutSMTP(t *testing.T) {
+	cfg := testCfg(config.ModeProduction, config.TLSTermTrustedProxy)
+	cfg.ExternalURL = mustExternalURL(t, "https://cp.example.com/")
+	deps := defaultDeps()
+	deps.loadMasterKey = fakeMasterKey(t)
+	deps.openStore = func(_, _ string) (*controlplane.Store, error) { return &controlplane.Store{}, nil }
+
+	comps, err := prepareControlPlane(cfg, deps)
+	if err != nil {
+		t.Fatalf("prepare without SMTP: %v", err)
+	}
+	if comps.service.Mailer != nil {
+		t.Fatal("unconfigured SMTP must retain manual invite delivery")
+	}
+	if comps.service.ExternalURL == nil || comps.service.ExternalURL.String() != "https://cp.example.com" {
+		t.Fatalf("manual delivery external origin = %v", comps.service.ExternalURL)
+	}
+}
+
 // TestPrepareSMTPPasswordFileFailurePrecedesOpenStore proves a password-file
 // read failure aborts startup BEFORE the database opens (zero persistent side
 // effects) and the error is data-free (no path, no password).

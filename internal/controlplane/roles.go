@@ -152,6 +152,34 @@ func legacyFlagProjectionForRole(role string) (canPull, canPush bool, ok bool) {
 	}
 }
 
+// strongerCanonicalRole returns the more privileged canonical role. Role
+// capabilities are intentionally nested in this order for invitation merges.
+func strongerCanonicalRole(a, b string) (string, bool) {
+	rank := func(role string) (int, bool) {
+		switch role {
+		case RoleReader:
+			return 1, true
+		case RoleWriter:
+			return 2, true
+		case RoleMaintainer:
+			return 3, true
+		case RoleAdmin:
+			return 4, true
+		default:
+			return 0, false
+		}
+	}
+	aRank, aOK := rank(a)
+	bRank, bOK := rank(b)
+	if !aOK || !bOK {
+		return "", false
+	}
+	if bRank > aRank {
+		return b, true
+	}
+	return a, true
+}
+
 // canonicalRoleForWrite resolves a requested role and legacy permission flags
 // into the canonical role plus its exact projection. A canonical role wins and
 // has its flags normalized to the projection; the legacy owner/admin aliases

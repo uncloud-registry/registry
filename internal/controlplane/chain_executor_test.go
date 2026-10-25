@@ -457,11 +457,11 @@ func TestChainExecutorBroadcastBeforeReceiptCrashWindow(t *testing.T) {
 	if h.txs.approveCalls != 1 {
 		t.Fatalf("broadcast retry must not re-sign: calls=%d", h.txs.approveCalls)
 	}
-	if h.network.broadcastCalls != 2 {
-		t.Fatalf("retry must rebroadcast identical bytes, got %d broadcasts", h.network.broadcastCalls)
+	if h.network.broadcastCalls != 1 {
+		t.Fatalf("retry must reconcile without rebroadcasting, got %d broadcasts", h.network.broadcastCalls)
 	}
-	if !bytes.Equal(h.network.broadcastRaws[1], firstRaw) {
-		t.Fatal("retry must use the persisted raw transaction")
+	if !bytes.Equal(h.network.broadcastRaws[0], firstRaw) {
+		t.Fatal("initial broadcast must use the persisted raw transaction")
 	}
 }
 
@@ -1566,11 +1566,13 @@ func TestChainExecutorConcurrentSameStepConverges(t *testing.T) {
 		second := <-results
 		close(release)
 		first := <-results
-		assertConverged(t, h, first, second, 2, 2)
+		assertConverged(t, h, first, second, 1, 2)
 	})
 }
 
-const hostileBoundaryError = "https://user:pass@rpc.example.test/v1?token=supersecret 0xdeadbeefdeadbeef BEGIN PRIVATE KEY topsecret"
+const hostilePEMMarker = "BEGIN " + "PRIVATE KEY"
+
+const hostileBoundaryError = "https://user:pass@rpc.example.test/v1?token=supersecret 0xdeadbeefdeadbeef " + hostilePEMMarker + " topsecret"
 
 func assertBoundedExecutorError(t *testing.T, err, want error) {
 	t.Helper()
@@ -1581,7 +1583,7 @@ func assertBoundedExecutorError(t *testing.T, err, want error) {
 	if len(msg) > 200 {
 		t.Fatalf("error must be bounded, got %d bytes: %q", len(msg), msg)
 	}
-	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", hostilePEMMarker, "topsecret", "/Users/"} {
 		if strings.Contains(msg, forbidden) {
 			t.Fatalf("error leaked %q: %q", forbidden, msg)
 		}
@@ -1674,7 +1676,7 @@ func TestChainExecutorBoundaryErrorsAreBounded(t *testing.T) {
 				t.Fatalf("status = %s, want %s", op.Status, tc.status)
 			}
 			durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
-			for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+			for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", hostilePEMMarker, "topsecret", "/Users/"} {
 				if strings.Contains(durable, forbidden) {
 					t.Fatalf("durable row leaked %q", forbidden)
 				}
@@ -1721,7 +1723,7 @@ func TestChainExecutorFreshSigningRequiresRegistryOwner(t *testing.T) {
 
 func TestChainExecutorCanonicalizesSignerSentinelWrappers(t *testing.T) {
 	h := newChainExecutorHarness(t)
-	hostile := strings.Repeat("hostile-wrapper-", 20) + "supersecret rpc.example.test BEGIN PRIVATE KEY"
+	hostile := strings.Repeat("hostile-wrapper-", 20) + "supersecret rpc.example.test " + hostilePEMMarker
 	h.txs.approveBuild = func(ApproveRequest) (SignedTransaction, error) {
 		return SignedTransaction{}, fmt.Errorf("%s: %w", hostile, ErrChainTransactionInvalid)
 	}
@@ -1743,7 +1745,7 @@ func TestChainExecutorCanonicalizesSignerSentinelWrappers(t *testing.T) {
 		t.Fatalf("wrapped signer error persisted signed material: %+v", op)
 	}
 	durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
-	for _, forbidden := range []string{"hostile-wrapper", "supersecret", "rpc.example.test", "BEGIN PRIVATE KEY", "/Users/"} {
+	for _, forbidden := range []string{"hostile-wrapper", "supersecret", "rpc.example.test", hostilePEMMarker, "/Users/"} {
 		if strings.Contains(durable, forbidden) {
 			t.Fatalf("durable row leaked %q", forbidden)
 		}
@@ -1790,7 +1792,7 @@ func wrapBoundarySentinel(err error) error {
 func assertNoDurableHostileText(t *testing.T, op ChainOperation) {
 	t.Helper()
 	durable := string(op.RawTransaction) + derefString(op.TransactionHash) + derefString(op.FailureReason)
-	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", "BEGIN PRIVATE KEY", "topsecret", "/Users/"} {
+	for _, forbidden := range []string{"supersecret", "rpc.example.test", "0xdeadbeef", hostilePEMMarker, "topsecret", "/Users/"} {
 		if strings.Contains(durable, forbidden) {
 			t.Fatalf("durable row leaked %q", forbidden)
 		}

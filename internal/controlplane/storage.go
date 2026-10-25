@@ -23,14 +23,15 @@ import (
 // batches, non-members and missing optional dependencies deliberately collapse
 // onto the same classes so a caller cannot enumerate registry or batch ids.
 var (
-	ErrStorageNotConfigured = errors.New("controlplane: storage operations are not configured")
-	ErrStorageNotFound      = errors.New("controlplane: storage resource not found")
-	ErrStorageForbidden     = errors.New("controlplane: storage operation is not permitted")
-	ErrStorageInvalid       = errors.New("controlplane: invalid storage request")
-	ErrStorageUnavailable   = errors.New("controlplane: storage chain state is unavailable")
-	ErrStorageBatchExpired  = errors.New("controlplane: postage batch is expired")
-	ErrStorageQuoteStale    = errors.New("controlplane: storage quote is stale")
-	ErrStorageConflict      = errors.New("controlplane: storage operation conflicts with existing state")
+	ErrStorageNotConfigured     = errors.New("controlplane: storage operations are not configured")
+	ErrStorageNotFound          = errors.New("controlplane: storage resource not found")
+	ErrStorageForbidden         = errors.New("controlplane: storage operation is not permitted")
+	ErrStorageInvalid           = errors.New("controlplane: invalid storage request")
+	ErrStorageUnavailable       = errors.New("controlplane: storage chain state is unavailable")
+	ErrStorageBatchExpired      = errors.New("controlplane: postage batch is expired")
+	ErrStorageQuoteStale        = errors.New("controlplane: storage quote is stale")
+	ErrStorageConflict          = errors.New("controlplane: storage operation conflicts with existing state")
+	ErrStorageInsufficientFunds = errors.New("controlplane: funding address does not cover the quoted amount")
 )
 
 const (
@@ -440,7 +441,7 @@ func (s *Service) requireStorageManager(ctx context.Context, userID, registryID 
 }
 
 func (s *Service) topUpPrice(ctx context.Context, reg Registry, batch RegistryStampBatch, days int) (TopUpPricing, error) {
-	if s.TopUpQuotes == nil {
+	if isNilDependency(s.TopUpQuotes) {
 		return TopUpPricing{}, ErrStorageNotConfigured
 	}
 	if !validTopUpDays(days) {
@@ -609,7 +610,7 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 	if batch.ExpiresAt != nil && !batch.ExpiresAt.After(s.storageNow()) {
 		return Operation{}, ErrStorageBatchExpired
 	}
-	if isNilDependency(s.ChainExecutor) || isNilDependency(s.Store) {
+	if isNilDependency(s.ChainExecutor) || isNilDependency(s.TopUpQuotes) || isNilDependency(s.Funding) || isNilDependency(s.Store) {
 		return Operation{}, ErrStorageNotConfigured
 	}
 
@@ -648,12 +649,12 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 		if err != nil {
 			return Operation{}, err
 		}
-		if s.Funding != nil {
-			balances, err := s.Funding.Balances(ctx, common.HexToAddress(reg.FeedOwnerAddress))
-			if err != nil || balances.BZZ == nil || balances.Native == nil ||
-				balances.BZZ.Cmp(pricing.TotalBZZ) < 0 || balances.Native.Cmp(pricing.NativeGasCost) < 0 {
-				return Operation{}, ErrStorageUnavailable
-			}
+		balances, err := s.Funding.Balances(ctx, common.HexToAddress(reg.FeedOwnerAddress))
+		if err != nil || balances.BZZ == nil || balances.Native == nil {
+			return Operation{}, ErrStorageUnavailable
+		}
+		if balances.BZZ.Cmp(pricing.TotalBZZ) < 0 || balances.Native.Cmp(pricing.NativeGasCost) < 0 {
+			return Operation{}, ErrStorageInsufficientFunds
 		}
 		intent := StorageTopUp{
 			RegistryID: registryID,
@@ -858,8 +859,18 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 	if !storageRepositoryNamePattern.MatchString(req.Name) || !validRepositoryMode(req.Mode) {
 		return Repository{}, ErrStorageInvalid
 	}
-	if s.RepoIndex == nil || isNilDependency(s.Store) {
+	if isNilDependency(s.RepoIndex) || isNilDependency(s.Store) {
 		return Repository{}, ErrStorageNotConfigured
+	}
+	if req.Mode == "dedicated" {
+		if isNilDependency(s.Quotes) || isNilDependency(s.Funding) || isNilDependency(s.ChainExecutor) {
+			return Repository{}, ErrStorageNotConfigured
+		}
+		if _, _, err := normalizeQuoteInputs(RegistryQuoteInputs{
+			SizeBytes: uint64(req.SizeBytes), DurationDays: uint64(req.DurationDays), Redundancy: req.Redundancy,
+		}); err != nil {
+			return Repository{}, ErrStorageInvalid
+		}
 	}
 	now := s.storageNow()
 
@@ -882,9 +893,6 @@ func (s *Service) CreateRepository(ctx context.Context, userID, registryID int64
 	case "dedicated":
 		if req.SizeBytes <= 0 || req.DurationDays <= 0 || (req.Redundancy != "none" && req.Redundancy != "medium") {
 			return Repository{}, ErrStorageInvalid
-		}
-		if s.Quotes == nil || isNilDependency(s.ChainExecutor) {
-			return Repository{}, ErrStorageNotConfigured
 		}
 	}
 
@@ -1082,7 +1090,7 @@ func (s *Service) publishManagementRepository(ctx context.Context, reg Registry,
 }
 
 func (s *Service) newDedicatedRepositoryCreate(ctx context.Context, reg Registry, req RepositoryCreateRequest, now time.Time) (RepositoryCreate, error) {
-	if s.Quotes == nil || isNilDependency(s.ChainExecutor) || !common.IsHexAddress(reg.FeedOwnerAddress) {
+	if isNilDependency(s.Quotes) || isNilDependency(s.ChainExecutor) || isNilDependency(s.Funding) || !common.IsHexAddress(reg.FeedOwnerAddress) {
 		return RepositoryCreate{}, ErrStorageNotConfigured
 	}
 	owner := common.HexToAddress(reg.FeedOwnerAddress)
@@ -1102,12 +1110,12 @@ func (s *Service) newDedicatedRepositoryCreate(ctx context.Context, reg Registry
 	if q.ApproveGas > math.MaxUint64-q.CreateGas {
 		return RepositoryCreate{}, ErrStorageInvalid
 	}
-	if s.Funding != nil {
-		balances, err := s.Funding.Balances(ctx, owner)
-		if err != nil || balances.BZZ == nil || balances.Native == nil ||
-			balances.BZZ.Cmp(q.TotalBZZ) < 0 || balances.Native.Cmp(q.NativeGasCost) < 0 {
-			return RepositoryCreate{}, ErrStorageUnavailable
-		}
+	balances, err := s.Funding.Balances(ctx, owner)
+	if err != nil || balances.BZZ == nil || balances.Native == nil {
+		return RepositoryCreate{}, ErrStorageUnavailable
+	}
+	if balances.BZZ.Cmp(q.TotalBZZ) < 0 || balances.Native.Cmp(q.NativeGasCost) < 0 {
+		return RepositoryCreate{}, ErrStorageInsufficientFunds
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {

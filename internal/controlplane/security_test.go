@@ -397,6 +397,32 @@ func TestCSRFCookieAuthMutationRequiresToken(t *testing.T) {
 	}
 }
 
+func TestCSRFLegacyDuplicateCookiesStillRequireToken(t *testing.T) {
+	store, _ := OpenSQLite("file:csec_csrf_duplicate?mode=memory&cache=shared")
+	tokens := testTokens(t)
+	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t), Publisher: newMemPublisher()}
+	p := buildPolicy(t, tokens, false, "")
+	svr := &HTTPServer{Service: service, Subjects: auth.SubjectResolver{Tokens: tokens}, security: p}
+	server := httptest.NewServer(svr)
+	defer server.Close()
+
+	_, session, _ := service.RegisterUser(context.Background(), "alice@example.com", "password123")
+	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "anonymous_pull": {"true"}}
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+	resp := doReq(t, http.DefaultClient, req)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("legacy duplicate-cookie POST without CSRF must be 403, got %d", resp.StatusCode)
+	}
+	regs, _ := service.ListRegistries(context.Background(), 1)
+	if len(regs) != 0 {
+		t.Fatal("CSRF-rejected duplicate-cookie request must have zero side effects")
+	}
+}
+
 func TestCSRFCookieAuthFormTokenAccepted(t *testing.T) {
 	store, _ := OpenSQLite("file:csec_csrf_ok?mode=memory&cache=shared")
 	tokens := testTokens(t)

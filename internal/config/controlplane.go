@@ -122,6 +122,9 @@ type ControlPlaneConfig struct {
 	// ChainRPCURL is the postage JSON-RPC endpoint. It is never logged or
 	// echoed in errors, even though it may carry a provider key in its path.
 	ChainRPCURL string
+	// ChainPublicRPCURL is a credential-free JSON-RPC endpoint exposed to the
+	// dashboard. It is kept separate from the server's provider endpoint.
+	ChainPublicRPCURL string
 	// ChainBZZToken is the canonical ERC-20 BZZ/sBZZ token address.
 	ChainBZZToken common.Address
 	// ChainPostageContract is the canonical PostageStamp contract address.
@@ -203,6 +206,7 @@ const (
 	envChainID             = "CONTROLPLANE_CHAIN_ID"
 	envChainName           = "CONTROLPLANE_CHAIN_NAME"
 	envChainRPCURL         = "CONTROLPLANE_CHAIN_RPC_URL"
+	envChainPublicRPCURL   = "CONTROLPLANE_CHAIN_PUBLIC_RPC_URL"
 	envChainBZZToken       = "CONTROLPLANE_CHAIN_BZZ_TOKEN"
 	envChainPostage        = "CONTROLPLANE_CHAIN_POSTAGE_CONTRACT"
 	envChainExplorerURL    = "CONTROLPLANE_CHAIN_EXPLORER_URL"
@@ -216,7 +220,7 @@ const (
 // chainEnvNames lists every postage-chain knob so raw environment presence can
 // be recorded independently of the parsed (possibly zero) values.
 var chainEnvNames = []string{
-	envChainID, envChainName, envChainRPCURL, envChainBZZToken, envChainPostage,
+	envChainID, envChainName, envChainRPCURL, envChainPublicRPCURL, envChainBZZToken, envChainPostage,
 	envChainExplorerURL, envChainNativeSymbol, envChainBlockTime, envChainQuoteTTL,
 	envChainGasMarginBPS, envChainReceiptTimeout,
 }
@@ -350,6 +354,7 @@ func loadChainConfig(cfg *ControlPlaneConfig) error {
 
 	cfg.ChainName = trimmedEnv(envChainName)
 	cfg.ChainRPCURL = trimmedEnv(envChainRPCURL)
+	cfg.ChainPublicRPCURL = trimmedEnv(envChainPublicRPCURL)
 	cfg.ChainExplorerURL = trimmedEnv(envChainExplorerURL)
 	cfg.ChainNativeSymbol = trimmedEnv(envChainNativeSymbol)
 
@@ -1151,10 +1156,16 @@ func (c *ControlPlaneConfig) validateChain() error {
 	if c.ChainID == 0 {
 		return fmt.Errorf("%s must be a positive integer", envChainID)
 	}
+	if c.ChainID > uint64(math.MaxInt64) {
+		return fmt.Errorf("%s must fit the frozen int64 chain id contract", envChainID)
+	}
 	if !validChainName(c.ChainName) {
 		return fmt.Errorf("%s must be a lowercase alphanumeric/hyphen token", envChainName)
 	}
 	if err := validateChainURL(envChainRPCURL, c.ChainRPCURL); err != nil {
+		return err
+	}
+	if err := validatePublicChainURL(envChainPublicRPCURL, c.ChainPublicRPCURL); err != nil {
 		return err
 	}
 	if c.ChainBZZToken == (common.Address{}) {
@@ -1192,7 +1203,7 @@ func (c *ControlPlaneConfig) chainConfigured() bool {
 	if c.chainBlockPresent {
 		return true
 	}
-	return c.ChainID != 0 || c.ChainName != "" || c.ChainRPCURL != "" ||
+	return c.ChainID != 0 || c.ChainName != "" || c.ChainRPCURL != "" || c.ChainPublicRPCURL != "" ||
 		c.ChainBZZToken != (common.Address{}) || c.ChainPostageContract != (common.Address{}) ||
 		c.ChainExplorerURL != "" || c.ChainNativeSymbol != "" ||
 		c.ChainBlockTime != 0 || c.ChainQuoteTTL != 0 || c.ChainGasMarginBPS != 0 ||
@@ -1245,6 +1256,19 @@ func validateChainURL(name, raw string) error {
 	}
 	if u.Fragment != "" {
 		return fmt.Errorf("%s must not contain a fragment", name)
+	}
+	return nil
+}
+
+// validatePublicChainURL applies the common endpoint rules and additionally
+// forbids query credentials on the URL emitted to untrusted dashboard clients.
+func validatePublicChainURL(name, raw string) error {
+	if err := validateChainURL(name, raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("%s must not contain a query", name)
 	}
 	return nil
 }

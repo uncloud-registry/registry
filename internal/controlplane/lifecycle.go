@@ -110,11 +110,11 @@ func (s *Store) CreateLifecycleRegistry(ctx context.Context, registry Registry, 
 		result, err := c.ExecContext(ctx, `insert into registries
 			(slug, host, ens_name, owner_user_id, feed_owner_address, encrypted_feed_private_key,
 			 default_stamp_batch_id, anonymous_pull, provisioning_state, quote_size_bytes,
-			 quote_duration_days, quote_redundancy, created_at)
-			values (?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
+			 quote_duration_days, quote_redundancy, quote_snapshot_json, created_at)
+			values (?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)`,
 			registry.Slug, registry.Host, registry.ENSName, registry.OwnerUserID,
 			registry.FeedOwnerAddress, boolToInt(registry.AnonymousPull), registry.ProvisioningState,
-			size, duration, red, nowText)
+			size, duration, red, nullableQuoteSnapshot(registry.QuoteSnapshotJSON), nowText)
 		if err != nil {
 			return fmt.Errorf("create registry: %w", err)
 		}
@@ -147,6 +147,13 @@ func (s *Store) CreateLifecycleRegistry(ctx context.Context, registry Registry, 
 		return Registry{}, err
 	}
 	return created, nil
+}
+
+func nullableQuoteSnapshot(snapshot []byte) any {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	return string(snapshot)
 }
 
 // ClaimLifecycleRegistry leases one non-ready registry whose lease is null or
@@ -281,15 +288,29 @@ func (s *Store) RetryRegistryLifecycle(ctx context.Context, registryID int64) er
 			return ErrLifecycleState
 		}
 		retryFrom := *reg.RetryFromState
+		replacementAuthorized := 0
+		if retryFrom == LifecycleStateBuying {
+			var failedStep string
+			err := c.QueryRowContext(ctx, `select step from chain_operations
+				where registry_id = ? and kind = ? and status = ?
+				order by id desc limit 1`, registryID, ChainOperationKindBuy, ChainOperationStatusFailed).Scan(&failedStep)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && (failedStep == ChainOperationStepApprove || failedStep == ChainOperationStepCreate) {
+				replacementAuthorized = 1
+			}
+		}
 		token := ""
 		if reg.LifecycleUpdatedAt != nil {
 			token = reg.LifecycleUpdatedAt.UTC().Format(time.RFC3339Nano)
 		}
 		res, err := c.ExecContext(ctx, `update registries
 			set provisioning_state = ?, failure_reason = null,
-				retry_from_state = null, retryable = 0, lifecycle_updated_at = null
+				retry_from_state = null, retryable = 0, lifecycle_updated_at = null,
+				replacement_authorized = ?
 			where id = ? and provisioning_state = ? and retryable = 1 and retry_from_state = ? and coalesce(lifecycle_updated_at, '') = ?`,
-			retryFrom, registryID, LifecycleStateFailed, retryFrom, token)
+			retryFrom, replacementAuthorized, registryID, LifecycleStateFailed, retryFrom, token)
 		if err != nil {
 			return err
 		}
@@ -304,6 +325,7 @@ func (s *Store) RetryRegistryLifecycle(ctx context.Context, registryID int64) er
 		reg.FailureReason = nil
 		reg.RetryFromState = nil
 		reg.Retryable = false
+		reg.ReplacementAuthorized = replacementAuthorized == 1
 		reg.LifecycleUpdatedAt = nil
 		if retryFrom != LifecycleStatePublishing {
 			return nil
@@ -591,7 +613,7 @@ func (w *LifecycleWorker) ensureFunded(ctx context.Context, claim LifecycleClaim
 
 func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, reg Registry) (bool, error) {
 	if created, ok, err := w.Executor.ConfirmedPurchase(ctx, reg.ID); err != nil {
-		return false, err
+		return false, w.failChain(ctx, claim, "chain batch purchase failed", err)
 	} else if ok {
 		return w.commit(ctx, claim, created)
 	}
@@ -608,7 +630,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 	var approved *big.Int
 	persistedCreate, hasCreate, err := w.Executor.PersistedCreate(ctx, reg.ID)
 	if err != nil {
-		return false, err
+		return false, w.failChain(ctx, claim, "chain batch purchase failed", err)
 	}
 	if !w.claimStillValid(ctx, claim) {
 		return false, nil
@@ -616,17 +638,20 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 	if hasCreate {
 		switch persistedCreate.Status {
 		case ChainOperationStatusFailed:
-			return false, w.fail(ctx, claim, LifecycleStateBuying, "chain batch purchase failed", false)
+			// A failed receipt may have committed immediately before a crash
+			// interrupted failChain. Project it before allowing any replacement;
+			// only RetryRegistryLifecycle sets the one-shot authorization.
+			if !reg.ReplacementAuthorized {
+				return false, w.fail(ctx, claim, LifecycleStateBuying, "chain batch purchase failed", true)
+			}
+			hasCreate = false
 		default:
 			if !w.claimStillValid(ctx, claim) {
 				return false, nil
 			}
 			_, created, err := w.Executor.ExecuteCreateBatchFenced(ctx, reg.ID, persistedCreate.Request, fence)
 			if err != nil {
-				if chainFailureTerminal(err) {
-					return false, w.fail(ctx, claim, LifecycleStateBuying, "chain batch purchase failed", false)
-				}
-				return false, nil
+				return false, w.failChain(ctx, claim, "chain batch purchase failed", err)
 			}
 			return w.finishPurchase(ctx, claim, created)
 		}
@@ -634,7 +659,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 
 	persistedApprove, hasApprove, err := w.Executor.PersistedApprove(ctx, reg.ID)
 	if err != nil {
-		return false, err
+		return false, w.failChain(ctx, claim, "chain approval failed", err)
 	}
 	if !w.claimStillValid(ctx, claim) {
 		return false, nil
@@ -642,7 +667,10 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 	if hasApprove {
 		switch persistedApprove.Status {
 		case ChainOperationStatusFailed:
-			return false, w.fail(ctx, claim, LifecycleStateBuying, "chain approval failed", false)
+			if !reg.ReplacementAuthorized {
+				return false, w.fail(ctx, claim, LifecycleStateBuying, "chain approval failed", true)
+			}
+			hasApprove = false
 		case ChainOperationStatusConfirmed:
 			approved = persistedApprove.Amount
 		default:
@@ -656,10 +684,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 				GasFeeCap: persistedApprove.GasFeeCap,
 				GasTipCap: persistedApprove.GasTipCap,
 			}, fence); err != nil {
-				if chainFailureTerminal(err) {
-					return false, w.fail(ctx, claim, LifecycleStateBuying, "chain approval failed", false)
-				}
-				return false, nil
+				return false, w.failChain(ctx, claim, "chain approval failed", err)
 			}
 			approved = persistedApprove.Amount
 		}
@@ -691,10 +716,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 			GasFeeCap: priced.GasFeeCap,
 			GasTipCap: priced.GasTipCap,
 		}, fence); err != nil {
-			if chainFailureTerminal(err) {
-				return false, w.fail(ctx, claim, LifecycleStateBuying, "chain approval failed", false)
-			}
-			return false, nil
+			return false, w.failChain(ctx, claim, "chain approval failed", err)
 		}
 		approved = priced.Quote.TotalBZZ
 	}
@@ -721,10 +743,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 		GasTipCap:      priced.GasTipCap,
 	}, fence)
 	if err != nil {
-		if chainFailureTerminal(err) {
-			return false, w.fail(ctx, claim, LifecycleStateBuying, "chain batch purchase failed", false)
-		}
-		return false, nil
+		return false, w.failChain(ctx, claim, "chain batch purchase failed", err)
 	}
 	return w.finishPurchase(ctx, claim, created)
 }
@@ -746,6 +765,9 @@ func (w *LifecycleWorker) commit(ctx context.Context, claim LifecycleClaim, crea
 	if _, err := w.Store.CommitPurchasedBatch(ctx, claim, created, w.now()); err != nil {
 		if errors.Is(err, ErrLifecycleClaimLost) {
 			return false, nil
+		}
+		if errors.Is(err, ErrLifecyclePurchase) {
+			return false, w.fail(ctx, claim, LifecycleStateBuying, "chain batch purchase failed", false)
 		}
 		return false, err
 	}
@@ -775,6 +797,28 @@ func (w *LifecycleWorker) claimStillValid(ctx context.Context, claim LifecycleCl
 func (w *LifecycleWorker) fail(ctx context.Context, claim LifecycleClaim, from, reason string, retryable bool) error {
 	if err := w.Store.FailRegistryLifecycle(ctx, claim, from, reason, retryable); err != nil {
 		return w.softErr(err)
+	}
+	return nil
+}
+
+// failChain projects the worker-visible outcome of a chain operation. The
+// executor leaves transport, lookup, broadcast, and receipt uncertainty on
+// the durable operation row so the exact nonce/raw transaction can be
+// reconciled on the next worker pass. Those failures must therefore release
+// the lifecycle claim without changing buying. Only a confirmed revert or a
+// durable/invariant violation projects a terminal lifecycle failure.
+func (w *LifecycleWorker) failChain(ctx context.Context, claim LifecycleClaim, reason string, err error) error {
+	if errors.Is(err, ErrLifecycleClaimLost) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	if errors.Is(err, ErrChainTransactionReverted) {
+		return w.fail(ctx, claim, LifecycleStateBuying, reason, true)
+	}
+	if chainFailureTerminal(err) {
+		return w.fail(ctx, claim, LifecycleStateBuying, reason, false)
+	}
+	if chainFailureRetryable(err) {
+		return w.release(ctx, claim)
 	}
 	return nil
 }
@@ -833,7 +877,27 @@ func fundedForQuote(balances chainpkg.Balances, priced LifecycleQuote) bool {
 }
 
 func chainFailureTerminal(err error) bool {
-	return errors.Is(err, ErrChainTransactionReverted) || errors.Is(err, ErrChainOperationTerminal)
+	return errors.Is(err, ErrChainTransactionReverted) ||
+		errors.Is(err, ErrChainOperationTerminal) ||
+		errors.Is(err, ErrChainTransactionInvalid) ||
+		errors.Is(err, ErrChainReceiptMismatch) ||
+		errors.Is(err, ErrChainBatchEventMismatch) ||
+		errors.Is(err, ErrChainOperationInvalid) ||
+		errors.Is(err, ErrChainOperationTransition) ||
+		errors.Is(err, ErrChainOperationReceiptConflict)
+}
+
+func chainFailureRetryable(err error) bool {
+	return errors.Is(err, ErrChainTransactionPending) ||
+		errors.Is(err, ErrChainBroadcastKnown) ||
+		errors.Is(err, ErrChainBroadcastUnderpriced) ||
+		errors.Is(err, ErrChainBroadcastUnconfirmed) ||
+		errors.Is(err, ErrChainBroadcastFailed) ||
+		errors.Is(err, ErrChainSignerFailed) ||
+		errors.Is(err, ErrChainLookupFailed) ||
+		errors.Is(err, ErrChainReceiptFailed) ||
+		errors.Is(err, ErrChainEventFailed) ||
+		errors.Is(err, ErrChainExecutorFailed)
 }
 
 func legalLifecycleTransition(from, to string) bool {
@@ -959,13 +1023,18 @@ func (s *ChainQuoteSource) Quote(ctx context.Context, owner common.Address, inpu
 // until the lifecycle worker observes sufficient funds and a confirmed chain
 // purchase.
 func (s *Service) CreateRegistryWithQuote(ctx context.Context, ownerUserID int64, slug, ensName string, anonymousPull bool, inputs RegistryQuoteInputs) (CreatedRegistry, error) {
+	return s.createRegistryWithQuote(ctx, ownerUserID, slug, slug+"."+s.RegistryDomain, ensName, anonymousPull, inputs, nil)
+}
+
+func (s *Service) createRegistryWithQuote(ctx context.Context, ownerUserID int64, slug, host, ensName string, anonymousPull bool, inputs RegistryQuoteInputs, beforePersist func(*Registry) error) (CreatedRegistry, error) {
 	if isNilDependency(s.Store) {
 		return CreatedRegistry{}, errProvisioningNotConfigured
 	}
 	if s.FeedKeys == nil {
 		return CreatedRegistry{}, errFeedKeyCipherNotConfigured
 	}
-	if _, _, err := normalizeQuoteInputs(inputs); err != nil {
+	inputs, _, err := normalizeQuoteInputs(inputs)
+	if err != nil {
 		return CreatedRegistry{}, err
 	}
 	priv, err := generatePrivateKeyBytes()
@@ -979,11 +1048,22 @@ func (s *Service) CreateRegistryWithQuote(ctx context.Context, ownerUserID int64
 	}
 	registry := Registry{
 		Slug:             slug,
-		Host:             slug + "." + s.RegistryDomain,
+		Host:             host,
 		ENSName:          ensName,
 		OwnerUserID:      ownerUserID,
 		FeedOwnerAddress: strings.ToLower(ethcrypto.PubkeyToAddress(key.PublicKey).Hex()),
 		AnonymousPull:    anonymousPull,
+	}
+	sizeBytes := int64(inputs.SizeBytes)
+	durationDays := int64(inputs.DurationDays)
+	redundancy := inputs.Redundancy
+	registry.QuoteSizeBytes = &sizeBytes
+	registry.QuoteDurationDays = &durationDays
+	registry.QuoteRedundancy = &redundancy
+	if beforePersist != nil {
+		if err := beforePersist(&registry); err != nil {
+			return CreatedRegistry{}, err
+		}
 	}
 	created, err := s.Store.CreateLifecycleRegistry(ctx, registry, s.FeedKeys, priv, inputs)
 	if err != nil {

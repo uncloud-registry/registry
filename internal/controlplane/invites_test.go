@@ -328,6 +328,35 @@ func TestInviteMembershipMergeNeverDowngrades(t *testing.T) {
 	if !membership.CanPush || membership.Role != RoleWriter {
 		t.Fatalf("weaker membership was not upgraded: %+v", membership)
 	}
+
+	for _, tc := range []struct {
+		email, existing, invited, want string
+	}{
+		{"dave@example.com", RoleWriter, RoleMaintainer, RoleMaintainer},
+		{"erin@example.com", RoleMaintainer, RoleAdmin, RoleAdmin},
+	} {
+		user, _, err := service.RegisterUser(ctx, tc.email, "password123")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreateMembership(ctx, Membership{RegistryID: created.Registry.ID, UserID: user.ID, Role: tc.existing}); err != nil {
+			t.Fatal(err)
+		}
+		_, token, err := service.CreateInvite(ctx, created.Registry.ID, alice.ID, tc.email, tc.invited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.AcceptInvite(ctx, token, user.ID); err != nil {
+			t.Fatal(err)
+		}
+		membership, err := store.FindMembership(ctx, created.Registry.ID, user.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if membership.Role != tc.want {
+			t.Fatalf("%s accepting %s invite remained %s", tc.existing, tc.invited, membership.Role)
+		}
+	}
 }
 
 // TestInviteRevocationAuthorizationAndLifecycle covers the full revocation

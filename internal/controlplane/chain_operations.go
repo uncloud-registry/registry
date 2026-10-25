@@ -31,12 +31,13 @@ const (
 // state machine for callers (and are safe to log) without carrying transaction
 // bytes, hashes, amounts, RPC payloads, or key material.
 var (
-	ErrChainOperationInvalid         = errors.New("controlplane: invalid chain operation")
-	ErrChainOperationActive          = errors.New("controlplane: another chain operation is active")
-	ErrChainOperationNotFound        = errors.New("controlplane: chain operation not found")
-	ErrChainOperationTransition      = errors.New("controlplane: illegal chain operation transition")
-	ErrChainOperationTerminal        = errors.New("controlplane: chain operation is terminal")
-	ErrChainOperationReceiptConflict = errors.New("controlplane: chain operation receipt conflicts with the recorded receipt")
+	ErrChainOperationInvalid                 = errors.New("controlplane: invalid chain operation")
+	ErrChainOperationActive                  = errors.New("controlplane: another chain operation is active")
+	ErrChainOperationNotFound                = errors.New("controlplane: chain operation not found")
+	ErrChainOperationTransition              = errors.New("controlplane: illegal chain operation transition")
+	ErrChainOperationTerminal                = errors.New("controlplane: chain operation is terminal")
+	ErrChainOperationReceiptConflict         = errors.New("controlplane: chain operation receipt conflicts with the recorded receipt")
+	ErrChainOperationReplacementUnauthorized = errors.New("controlplane: chain operation replacement is not authorized")
 )
 
 const maxChainOperationReasonBytes = 512
@@ -102,6 +103,31 @@ func reserveChainOperationTx(ctx context.Context, c *sql.Conn, registryID int64,
 	if err := validateChainOperationKindStep(kind, step); err != nil {
 		return ChainOperation{}, err
 	}
+	var lifecycleState string
+	var replacementAuthorized int
+	if err := c.QueryRowContext(ctx, `select provisioning_state, replacement_authorized from registries where id = ?`, registryID).
+		Scan(&lifecycleState, &replacementAuthorized); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ChainOperation{}, ErrChainOperationInvalid
+		}
+		return ChainOperation{}, err
+	}
+	consumeReplacement := false
+	if lifecycleState == LifecycleStateBuying && kind == ChainOperationKindBuy &&
+		(step == ChainOperationStepApprove || step == ChainOperationStepCreate) {
+		var failed int
+		if err := c.QueryRowContext(ctx, `select count(*) from chain_operations
+			where registry_id = ? and kind = ? and step = ? and status = ?`,
+			registryID, kind, step, ChainOperationStatusFailed).Scan(&failed); err != nil {
+			return ChainOperation{}, err
+		}
+		if failed > 0 {
+			if replacementAuthorized != 1 {
+				return ChainOperation{}, ErrChainOperationReplacementUnauthorized
+			}
+			consumeReplacement = true
+		}
+	}
 	var intent any
 	if intentKind != "" {
 		if (intentKind != "topup" && intentKind != "repository") || intentID <= 0 {
@@ -123,6 +149,21 @@ func reserveChainOperationTx(ctx context.Context, c *sql.Conn, registryID int64,
 			return ChainOperation{}, ErrChainOperationActive
 		}
 		return ChainOperation{}, err
+	}
+	if consumeReplacement {
+		res, err := c.ExecContext(ctx, `update registries set replacement_authorized = 0
+			where id = ? and provisioning_state = ? and replacement_authorized = 1`,
+			registryID, LifecycleStateBuying)
+		if err != nil {
+			return ChainOperation{}, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return ChainOperation{}, err
+		}
+		if n != 1 {
+			return ChainOperation{}, ErrChainOperationReplacementUnauthorized
+		}
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
@@ -162,6 +203,28 @@ func (s *Store) LatestChainOperation(ctx context.Context, registryID int64) (Cha
 	}
 	row := s.DB.QueryRowContext(ctx, `select `+chainOperationColumns+` from chain_operations
 		where registry_id = ? order by id desc limit 1`, registryID)
+	var op ChainOperation
+	if err := scanChainOperation(row, &op); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ChainOperation{}, false, nil
+		}
+		return ChainOperation{}, false, err
+	}
+	return op, true, nil
+}
+
+// LatestChainOperationForStep returns the most recent durable attempt for one
+// logical step. Lifecycle retries use this to retain a confirmed approval
+// while replacing only a reverted create attempt.
+func (s *Store) LatestChainOperationForStep(ctx context.Context, registryID int64, kind, step string) (ChainOperation, bool, error) {
+	if registryID <= 0 {
+		return ChainOperation{}, false, ErrChainOperationInvalid
+	}
+	if err := validateChainOperationKindStep(kind, step); err != nil {
+		return ChainOperation{}, false, err
+	}
+	row := s.DB.QueryRowContext(ctx, `select `+chainOperationColumns+` from chain_operations
+		where registry_id = ? and kind = ? and step = ? order by id desc limit 1`, registryID, kind, step)
 	var op ChainOperation
 	if err := scanChainOperation(row, &op); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

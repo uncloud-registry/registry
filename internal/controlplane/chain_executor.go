@@ -399,27 +399,33 @@ func (e *ChainExecutor) executeOperation(ctx context.Context, op ChainOperation,
 			return op, nil, ErrChainOperationTransition
 		}
 
-		if fence != nil {
-			if err := fence(ctx); err != nil {
+		// A broadcast row already contains the exact transaction accepted by
+		// the network. Reconciliation checks its receipt directly; it never
+		// broadcasts a replacement (or even needlessly rebroadcasts the same
+		// bytes).
+		if op.Status == ChainOperationStatusSigned {
+			if fence != nil {
+				if err := fence(ctx); err != nil {
+					return op, nil, err
+				}
+			}
+			if err := e.broadcast(ctx, op); err != nil {
 				return op, nil, err
 			}
-		}
-		if err := e.broadcast(ctx, op); err != nil {
-			return op, nil, err
-		}
-		marked, err := e.store.MarkChainOperationBroadcast(ctx, op.ID)
-		if err != nil {
-			if bounded, ok := contextBoundaryError(ctx, err); ok {
-				return op, nil, bounded
+			marked, err := e.store.MarkChainOperationBroadcast(ctx, op.ID)
+			if err != nil {
+				if bounded, ok := contextBoundaryError(ctx, err); ok {
+					return op, nil, bounded
+				}
+				next, reloadErr := e.reloadChainOperation(ctx, op.ID)
+				if reloadErr != nil {
+					return op, nil, storeBoundaryError(ctx, reloadErr, ErrChainExecutorFailed)
+				}
+				op = next
+				continue
 			}
-			next, reloadErr := e.reloadChainOperation(ctx, op.ID)
-			if reloadErr != nil {
-				return op, nil, storeBoundaryError(ctx, reloadErr, ErrChainExecutorFailed)
-			}
-			op = next
-			continue
+			op = marked
 		}
-		op = marked
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return op, nil, ctxErr
 		}
@@ -494,10 +500,13 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 		return op, nil
 	}
 
-	// A terminal row for the immediately preceding identical step is a
-	// completion replay: return it rather than starting a duplicate logical
-	// operation. Lifecycle steps always interleave (approve before create or
-	// topup), so a genuinely new step is never mistaken for a replay.
+	// A confirmed row for the immediately preceding identical step is a
+	// completion replay. A failed row is also normally a replay, except when
+	// the registry is back in buying: that state is entered only by the
+	// explicit lifecycle retry path after a confirmed terminal failure. In
+	// that case retain the failed row as history and reserve a new operation;
+	// an active row was checked above, so an uncertain/pending transaction can
+	// never be duplicated.
 	latest, ok, err := e.store.LatestChainOperation(ctx, registryID)
 	if err != nil {
 		return ChainOperation{}, err
@@ -505,9 +514,19 @@ func (e *ChainExecutor) acquire(ctx context.Context, registryID int64, kind, ste
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ChainOperation{}, ctxErr
 	}
-	if ok && latest.Kind == kind && latest.Step == step &&
-		(latest.Status == ChainOperationStatusConfirmed || latest.Status == ChainOperationStatusFailed) {
-		return latest, nil
+	if ok && latest.Kind == kind && latest.Step == step {
+		if latest.Status == ChainOperationStatusConfirmed {
+			return latest, nil
+		}
+		if latest.Status == ChainOperationStatusFailed {
+			reg, err := e.store.FindRegistryByID(ctx, registryID)
+			if err != nil {
+				return ChainOperation{}, err
+			}
+			if reg.ProvisioningState != LifecycleStateBuying {
+				return latest, nil
+			}
+		}
 	}
 
 	op, err = e.store.ReserveChainOperation(ctx, registryID, kind, step)
@@ -1045,7 +1064,7 @@ type PersistedApproveRequest struct {
 }
 
 func (e *ChainExecutor) PersistedApprove(ctx context.Context, registryID int64) (*PersistedApproveRequest, bool, error) {
-	op, found, err := e.store.LatestChainOperation(ctx, registryID)
+	op, found, err := e.store.LatestChainOperationForStep(ctx, registryID, ChainOperationKindBuy, ChainOperationStepApprove)
 	if err != nil || !found || op.Kind != ChainOperationKindBuy || op.Step != ChainOperationStepApprove || len(op.RawTransaction) == 0 {
 		return nil, false, err
 	}
@@ -1075,7 +1094,7 @@ type PersistedCreateRequest struct {
 }
 
 func (e *ChainExecutor) PersistedCreate(ctx context.Context, registryID int64) (*PersistedCreateRequest, bool, error) {
-	op, found, err := e.store.LatestChainOperation(ctx, registryID)
+	op, found, err := e.store.LatestChainOperationForStep(ctx, registryID, ChainOperationKindBuy, ChainOperationStepCreate)
 	if err != nil || !found || op.Kind != ChainOperationKindBuy || op.Step != ChainOperationStepCreate || len(op.RawTransaction) == 0 {
 		return nil, false, err
 	}

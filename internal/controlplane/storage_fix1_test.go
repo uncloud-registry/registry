@@ -51,6 +51,51 @@ func fix1RepoService(base *Service, h *chainExecutorHarness) *Service {
 	}
 }
 
+func TestDedicatedRepositoryPreflightsDependenciesAndDurationBeforeReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Service)
+	}{
+		{"nil repo index", func(s *Service) { s.RepoIndex = nil }},
+		{"typed nil quotes", func(s *Service) { var q *storageLifecycleQuotes; s.Quotes = q }},
+		{"typed nil funding", func(s *Service) { var f *storageFunding; s.Funding = f }},
+		{"typed nil chain executor", func(s *Service) { var e *ChainExecutor; s.ChainExecutor = e }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, h, _, _, _, quotes := storageRepoHarness(t)
+			tc.configure(svc)
+			_, err := svc.CreateRepository(context.Background(), h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
+				Name: "preflight", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: 30, Redundancy: "none",
+			})
+			if !errors.Is(err, ErrStorageNotConfigured) {
+				t.Fatalf("error = %v, want not configured", err)
+			}
+			var intents, claims int
+			_ = h.store.DB.QueryRow(`select count(*) from repository_creates`).Scan(&intents)
+			_ = h.store.DB.QueryRow(`select count(*) from repo_name_claims`).Scan(&claims)
+			if intents != 0 || claims != 0 || quotes.calls != 0 {
+				t.Fatalf("preflight mutated state: intents=%d claims=%d quotes=%d", intents, claims, quotes.calls)
+			}
+		})
+	}
+
+	t.Run("duration overflow", func(t *testing.T) {
+		svc, h, _, _, _, quotes := storageRepoHarness(t)
+		_, err := svc.CreateRepository(context.Background(), h.reg.OwnerUserID, h.reg.ID, RepositoryCreateRequest{
+			Name: "overflow-duration", Mode: "dedicated", SizeBytes: 1 << 20, DurationDays: int(^uint(0) >> 1), Redundancy: "none",
+		})
+		if !errors.Is(err, ErrStorageInvalid) {
+			t.Fatalf("error = %v, want invalid", err)
+		}
+		var intents, claims int
+		_ = h.store.DB.QueryRow(`select count(*) from repository_creates`).Scan(&intents)
+		_ = h.store.DB.QueryRow(`select count(*) from repo_name_claims`).Scan(&claims)
+		if intents != 0 || claims != 0 || quotes.calls != 0 {
+			t.Fatalf("overflow mutated or quoted: intents=%d claims=%d quotes=%d", intents, claims, quotes.calls)
+		}
+	})
+}
+
 func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 	errCrash := errors.New("injected crash")
 	now := func() time.Time { return time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC) }

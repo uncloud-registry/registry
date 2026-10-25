@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -281,27 +282,60 @@ func TestLifecycleInsufficientNativeGasWaits(t *testing.T) {
 	}
 }
 
-func TestLifecycleChainUnavailableLeavesBuyingWithoutClaim(t *testing.T) {
+func TestLifecycleInvalidQuoteInputsRemainTerminal(t *testing.T) {
+	h := newLifecycleHarness(t)
+	reg := h.create(t, "invalid-quote")
+	if _, err := h.store.DB.ExecContext(context.Background(), `update registries set feed_owner_address = ? where id = ?`, "not-an-address", reg.ID); err != nil {
+		t.Fatalf("corrupt quote inputs: %v", err)
+	}
+	if err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("run once: %v", err)
+	}
+	got := h.registry(t, reg.ID)
+	if got.ProvisioningState != LifecycleStateFailed || got.Retryable || got.RetryFromState == nil || *got.RetryFromState != LifecycleStateAwaitingFunds {
+		t.Fatalf("invalid quote failure projection = %+v", got)
+	}
+	if err := h.store.RetryRegistryLifecycle(context.Background(), reg.ID); !errors.Is(err, ErrLifecycleState) {
+		t.Fatalf("invalid quote unexpectedly retryable: %v", err)
+	}
+}
+
+func TestLifecycleChainUnavailableStaysBuyingAndReconcilesDurableOperation(t *testing.T) {
 	h := newLifecycleHarness(t)
 	reg := h.create(t, "chaindown")
 	h.network.receiptErr = errors.New("rpc unavailable")
 	if err := h.worker.RunOnce(context.Background()); err != nil {
-		t.Fatalf("run once must treat chain errors as retryable: %v", err)
+		t.Fatalf("run once must release transient chain uncertainty: %v", err)
 	}
 	got := h.registry(t, reg.ID)
-	if got.ProvisioningState != LifecycleStateBuying {
-		t.Fatalf("state = %q, want buying", got.ProvisioningState)
+	if got.ProvisioningState != LifecycleStateBuying || got.Retryable || got.RetryFromState != nil {
+		t.Fatalf("transient failure projection = %+v", got)
 	}
 	if got.DefaultStampBatchID != "" {
 		t.Fatalf("unconfirmed chain failure committed a batch: %q", got.DefaultStampBatchID)
 	}
+	operations, err := h.store.ListChainOperationsForRegistry(context.Background(), reg.ID)
+	if err != nil || len(operations) != 1 || operations[0].Status != ChainOperationStatusBroadcast {
+		t.Fatalf("durable operation after uncertainty = %+v, err=%v; want one broadcast row", operations, err)
+	}
+	raw := append([]byte(nil), operations[0].RawTransaction...)
 	h.advance(2 * time.Minute)
 	h.network.receiptErr = nil
 	if err := h.worker.RunOnce(context.Background()); err != nil {
-		t.Fatalf("retry run: %v", err)
+		t.Fatalf("automatic reconciliation run: %v", err)
 	}
 	if got := h.registry(t, reg.ID); got.ProvisioningState != LifecycleStatePublishing {
 		t.Fatalf("retry state = %q, want publishing", got.ProvisioningState)
+	}
+	operations, err = h.store.ListChainOperationsForRegistry(context.Background(), reg.ID)
+	if err != nil || len(operations) != 2 || operations[0].Status != ChainOperationStatusConfirmed || operations[1].Status != ChainOperationStatusConfirmed {
+		t.Fatalf("operations after reconciliation = %+v, err=%v; want approve/create confirmed", operations, err)
+	}
+	if !bytes.Equal(raw, operations[0].RawTransaction) {
+		t.Fatal("reconciliation changed the persisted approve transaction bytes")
+	}
+	if h.txs.approveCalls != 1 {
+		t.Fatalf("reconciliation re-signed approve transaction: calls=%d", h.txs.approveCalls)
 	}
 }
 
@@ -386,7 +420,7 @@ func TestLifecycleCrashAfterConfirmedCreateCommitsOnRestart(t *testing.T) {
 	}
 }
 
-func TestLifecycleRevertedCreateFailsTerminallyWithoutRetry(t *testing.T) {
+func TestLifecycleRevertedCreateFailsRetryablyAndRetryStartsNewAttempt(t *testing.T) {
 	h := newLifecycleHarness(t)
 	reg := h.create(t, "revert")
 	h.network.receiptStatusForCall = func(call int) chainpkg.ReceiptStatus {
@@ -402,16 +436,135 @@ func TestLifecycleRevertedCreateFailsTerminallyWithoutRetry(t *testing.T) {
 	if got.ProvisioningState != LifecycleStateFailed {
 		t.Fatalf("state = %q, want failed", got.ProvisioningState)
 	}
-	if got.Retryable || got.FailureReason == nil || got.RetryFromState == nil || *got.RetryFromState != LifecycleStateBuying {
+	if !got.Retryable || got.FailureReason == nil || got.RetryFromState == nil || *got.RetryFromState != LifecycleStateBuying {
 		t.Fatalf("bad failure projection: %+v", got)
 	}
 	approve, create := h.txs.approveCalls, h.txs.createCalls
 	h.advance(2 * time.Minute)
 	if err := h.worker.RunOnce(context.Background()); err != nil {
-		t.Fatalf("second run: %v", err)
+		t.Fatalf("failed registry must remain idle before explicit retry: %v", err)
 	}
 	if h.txs.approveCalls != approve || h.txs.createCalls != create {
 		t.Fatalf("failed registry retried on chain: approve=%d create=%d", h.txs.approveCalls, h.txs.createCalls)
+	}
+	if err := h.store.RetryRegistryLifecycle(context.Background(), reg.ID); err != nil {
+		t.Fatalf("retry lifecycle: %v", err)
+	}
+	var authorized int
+	if err := h.store.DB.QueryRow(`select replacement_authorized from registries where id = ?`, reg.ID).Scan(&authorized); err != nil {
+		t.Fatalf("read replacement authorization: %v", err)
+	}
+	if authorized != 1 {
+		t.Fatalf("replacement authorization = %d, want exactly one", authorized)
+	}
+	h.network.receiptStatusForCall = func(int) chainpkg.ReceiptStatus { return chainpkg.ReceiptSuccess }
+	h.advance(2 * time.Minute)
+	if err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("safe retry run: %v", err)
+	}
+	if got := h.registry(t, reg.ID); got.ProvisioningState != LifecycleStatePublishing {
+		t.Fatalf("safe retry state = %q, want publishing", got.ProvisioningState)
+	}
+	operations, err := h.store.ListChainOperationsForRegistry(context.Background(), reg.ID)
+	if err != nil || len(operations) != 3 || operations[1].Status != ChainOperationStatusFailed || operations[2].Status != ChainOperationStatusConfirmed {
+		t.Fatalf("operations after safe retry = %+v, err=%v; want approve, failed create, confirmed create", operations, err)
+	}
+	if err := h.store.DB.QueryRow(`select replacement_authorized from registries where id = ?`, reg.ID).Scan(&authorized); err != nil {
+		t.Fatalf("read consumed replacement authorization: %v", err)
+	}
+	if authorized != 0 {
+		t.Fatalf("replacement authorization after reservation = %d, want 0", authorized)
+	}
+	approve, create = h.txs.approveCalls, h.txs.createCalls
+	h.advance(2 * time.Minute)
+	if err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("post-replacement worker run: %v", err)
+	}
+	if h.txs.approveCalls != approve || h.txs.createCalls != create {
+		t.Fatalf("post-replacement worker duplicated chain work: approve=%d/%d create=%d/%d", h.txs.approveCalls, approve, h.txs.createCalls, create)
+	}
+}
+
+func TestLifecycleReplacementReservationConsumptionResumesPersistedOperation(t *testing.T) {
+	h := newLifecycleHarness(t)
+	reg := h.create(t, "replacement-resume")
+	h.network.receiptStatusForCall = func(call int) chainpkg.ReceiptStatus {
+		if call <= 1 {
+			return chainpkg.ReceiptSuccess
+		}
+		return chainpkg.ReceiptReverted
+	}
+	if err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("initial run: %v", err)
+	}
+	if err := h.store.RetryRegistryLifecycle(context.Background(), reg.ID); err != nil {
+		t.Fatalf("retry lifecycle: %v", err)
+	}
+	persisted, ok, err := h.exec.PersistedCreate(context.Background(), reg.ID)
+	if err != nil || !ok {
+		t.Fatalf("persisted failed create = %+v/%v", persisted, err)
+	}
+	replacement, err := h.store.ReserveChainOperation(context.Background(), reg.ID, ChainOperationKindBuy, ChainOperationStepCreate)
+	if err != nil {
+		t.Fatalf("reserve replacement: %v", err)
+	}
+	var authorized int
+	if err := h.store.DB.QueryRow(`select replacement_authorized from registries where id = ?`, reg.ID).Scan(&authorized); err != nil {
+		t.Fatalf("read consumed authorization: %v", err)
+	}
+	if authorized != 0 {
+		t.Fatalf("authorization after durable reservation = %d, want 0", authorized)
+	}
+	h.network.receiptStatusForCall = func(int) chainpkg.ReceiptStatus { return chainpkg.ReceiptSuccess }
+	if _, _, err := h.exec.ExecuteCreateBatchExact(context.Background(), replacement.ID, reg.ID, persisted.Request); err != nil {
+		t.Fatalf("resume persisted replacement: %v", err)
+	}
+	if err := h.store.DB.QueryRow(`select replacement_authorized from registries where id = ?`, reg.ID).Scan(&authorized); err != nil {
+		t.Fatalf("read authorization after resume: %v", err)
+	}
+	if authorized != 0 {
+		t.Fatalf("authorization after resume = %d, want 0", authorized)
+	}
+}
+
+func TestLifecycleCrashAfterFailedReceiptDoesNotReplaceBeforeExplicitRetry(t *testing.T) {
+	h := newLifecycleHarness(t)
+	reg := h.create(t, "failed-receipt-crash")
+	h.network.receiptStatusForCall = func(call int) chainpkg.ReceiptStatus {
+		if call <= 1 {
+			return chainpkg.ReceiptSuccess
+		}
+		return chainpkg.ReceiptReverted
+	}
+	if _, err := h.store.DB.Exec(`create trigger lifecycle_abort_failed_projection before update of provisioning_state on registries
+		when new.provisioning_state = 'failed'
+		begin select raise(abort, 'injected lifecycle projection crash'); end`); err != nil {
+		t.Fatalf("install crash trigger: %v", err)
+	}
+	if err := h.worker.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected crash between failed receipt persistence and lifecycle projection")
+	}
+	if _, err := h.store.DB.Exec(`drop trigger lifecycle_abort_failed_projection`); err != nil {
+		t.Fatalf("drop crash trigger: %v", err)
+	}
+	if got := h.registry(t, reg.ID); got.ProvisioningState != LifecycleStateBuying {
+		t.Fatalf("state after crash = %q, want buying", got.ProvisioningState)
+	}
+	approve, create := h.txs.approveCalls, h.txs.createCalls
+	h.advance(2 * time.Minute)
+	if err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("restart projection: %v", err)
+	}
+	got := h.registry(t, reg.ID)
+	if got.ProvisioningState != LifecycleStateFailed || !got.Retryable {
+		t.Fatalf("restart state = %+v, want retryable failed", got)
+	}
+	if h.txs.approveCalls != approve || h.txs.createCalls != create {
+		t.Fatalf("restart created replacement: approve=%d/%d create=%d/%d", h.txs.approveCalls, approve, h.txs.createCalls, create)
+	}
+	operations, err := h.store.ListChainOperationsForRegistry(context.Background(), reg.ID)
+	if err != nil || len(operations) != 2 || operations[1].Status != ChainOperationStatusFailed {
+		t.Fatalf("operations after restart = %+v, err=%v; want one failed create and no replacement", operations, err)
 	}
 }
 
@@ -424,8 +577,8 @@ func TestLifecycleWrongOwnerBatchNeverCommits(t *testing.T) {
 		t.Fatalf("run once: %v", err)
 	}
 	got := h.registry(t, reg.ID)
-	if got.ProvisioningState == LifecycleStatePublishing || got.ProvisioningState == LifecycleStateReady {
-		t.Fatalf("wrong-owner batch was accepted: %q", got.ProvisioningState)
+	if got.ProvisioningState != LifecycleStateFailed || got.Retryable || got.RetryFromState == nil || *got.RetryFromState != LifecycleStateBuying {
+		t.Fatalf("wrong-owner invariant failure projection = %+v", got)
 	}
 	var batchRows int
 	if err := h.store.DB.QueryRow(`select count(*) from stamp_batches`).Scan(&batchRows); err != nil {

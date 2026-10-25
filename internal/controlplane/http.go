@@ -34,6 +34,10 @@ type HTTPServer struct {
 	// relaxes only the caps.
 	security *securityPolicy
 
+	// ChainInfo carries the frozen /api/v1/chain deployment configuration.
+	// Nil means no postage chain is configured and GET /api/v1/chain 503s.
+	ChainInfo *V1ChainInfo
+
 	// inviteFlashStore is lazily initialised on first use so a zero-value
 	// *HTTPServer is safe before any flash traffic arrives.
 	flashInitMu sync.Mutex
@@ -51,7 +55,12 @@ func NewHTTPServer(service *Service, subjects auth.SubjectResolver) http.Handler
 // defaults.
 func NewHTTPServerWithConfig(service *Service, subjects auth.SubjectResolver, cfg *config.ControlPlaneConfig) http.Handler {
 	s := &HTTPServer{Service: service, Subjects: subjects}
-	s.security = newSecurityPolicy(service.Tokens, cfg)
+	var tokens *auth.SessionTokenManager
+	if service != nil {
+		tokens = service.Tokens
+	}
+	s.security = newSecurityPolicy(tokens, cfg)
+	s.ChainInfo = v1ChainInfoFromConfig(cfg)
 	return s
 }
 
@@ -215,6 +224,8 @@ func (s *HTTPServer) route(w http.ResponseWriter, r *http.Request) {
 		s.handleAcceptInvite(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/token":
 		s.handleRegistryToken(w, r)
+	case r.URL.Path == "/api/v1" || strings.HasPrefix(r.URL.Path, "/api/v1/"):
+		s.serveAPIV1(w, r)
 	default:
 		http.NotFound(w, r)
 	}
