@@ -15,6 +15,7 @@ import {
 import type { WalletErrorCategory, WalletProvider } from "../../lib/wallet/types";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
+import { activationCoordinator } from "../../lib/activation-coordinator";
 
 export type ChainLoadState = "loading" | "ready" | "error";
 
@@ -123,13 +124,14 @@ export function FundStep({
         sendToken: (request) => useWalletStore.getState().sendToken(request),
         sendNative: (request) => useWalletStore.getState().sendNative(request),
       };
-      await fundRegistry(sender, {
+      const result = await activationCoordinator.run(() => fundRegistry(sender, {
         tokenAddress: chain.bzzContractAddress,
         fundingAddress,
         bzzAmount: quote.totalBzz,
         nativeAmount: quote.nativeGasCost,
         chainId: expectedChainId,
-      });
+      }));
+      if (!result.accepted) { setFundError("failed"); return; }
       onFunded();
     } catch (error) {
       if (isWalletError(error)) setFundError(error.category);

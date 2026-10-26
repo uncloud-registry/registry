@@ -159,6 +159,7 @@ interface DerivedOperation {
   successSchema: string | null;
   requestSchema: string | null;
   errorStatuses: number[];
+  queryParameters: { name: string; required: boolean; schema: unknown }[];
 }
 
 function deriveOperations(doc: Record<string, unknown>): Record<string, DerivedOperation> {
@@ -194,6 +195,14 @@ function deriveOperations(doc: Record<string, unknown>): Record<string, DerivedO
         successSchema,
         requestSchema,
         errorStatuses: errorStatuses.sort((a, b) => a - b),
+        queryParameters: arr(op.parameters).flatMap((parameterRaw): { name: string; required: boolean; schema: unknown }[] => {
+          const rawParameter = rec(parameterRaw);
+          const reference = str(rawParameter.$ref);
+          const parameter = reference ? rec(rec(rec(doc.components).parameters)[reference.split("/").pop() ?? ""]) : rawParameter;
+          if (str(parameter.in) !== "query") return [];
+          const schema = rec(parameter.schema);
+          return [{ name: str(parameter.name) ?? "", required: parameter.required === true, schema: { kind: schema.type === "integer" ? "number" : schema.type, integer: schema.type === "integer", minimum: schema.minimum, maximum: schema.maximum } }];
+        }),
       };
     }
   }

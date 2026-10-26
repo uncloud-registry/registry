@@ -5,6 +5,7 @@ import {
   SCHEMAS,
   isSchema,
   parseSchema,
+  validateGeneratedSpec,
 } from "./types";
 import type {
   BatchId,
@@ -13,6 +14,8 @@ import type {
   OperationResponseMap,
   RequestOperationId,
   RequestTypeMap,
+  QueryParamsMap,
+  QueryOperationId,
   SchemaName,
   SchemaSpec,
 } from "./types";
@@ -46,6 +49,10 @@ export interface PathParamsMap {
 
 export type OperationWithPathParams = keyof PathParamsMap;
 
+type QueryParamsOption<K extends OperationId> = K extends QueryOperationId
+  ? { readonly query: QueryParamsMap[K] }
+  : { readonly query?: undefined };
+
 type PathParamsOption<K extends OperationId> = K extends OperationWithPathParams
   ? { readonly pathParams: PathParamsMap[K] }
   : { readonly pathParams?: undefined };
@@ -55,7 +62,7 @@ type BodyOption<K extends OperationId> = K extends RequestOperationId
   : { readonly body?: undefined };
 
 export type RequestOptions<K extends OperationId> = PathParamsOption<K> &
-  BodyOption<K> & { readonly signal?: AbortSignal };
+  BodyOption<K> & QueryParamsOption<K> & { readonly signal?: AbortSignal };
 
 export interface ApiClient {
   call<K extends OperationId>(
@@ -239,6 +246,36 @@ interface ResolvedRequestOptions {
   readonly pathParams?: Record<string, unknown>;
   readonly body?: unknown;
   readonly signal?: AbortSignal;
+  readonly query?: Record<string, unknown>;
+}
+
+function buildQuery(meta: (typeof OPERATIONS)[OperationId], query: unknown): string {
+  const parameters = meta.queryParameters;
+  if (parameters.length === 0) {
+    if (query !== undefined) throw new ApiUsageError();
+    return "";
+  }
+  if (typeof query !== "object" || query === null || Array.isArray(query)) throw new ApiUsageError();
+  const record = query as Record<string, unknown>;
+  const names = parameters.map((parameter) => parameter.name);
+  if (Object.keys(record).some((key) => !names.includes(key))) throw new ApiUsageError();
+  for (const parameter of parameters) {
+    if (!Object.prototype.hasOwnProperty.call(record, parameter.name)) {
+      if (parameter.required) throw new ApiUsageError();
+      continue;
+    }
+    const value = record[parameter.name];
+    if (Array.isArray(value) || value === undefined || value === null) throw new ApiUsageError();
+    try { validateGeneratedSpec(parameter.schema, value); } catch { throw new ApiUsageError(); }
+  }
+  const encoded = new URLSearchParams();
+  for (const parameter of parameters) {
+    if (Object.prototype.hasOwnProperty.call(record, parameter.name)) {
+      encoded.set(parameter.name, String(record[parameter.name]));
+    }
+  }
+  const result = encoded.toString();
+  return result.length > 0 ? `?${result}` : "";
 }
 
 /**
@@ -285,6 +322,7 @@ export class FetchApiClient implements ApiClient {
     if (signal?.aborted) throw new ApiAbortError();
 
     const path = buildPath(meta.path, request.pathParams);
+    const query = buildQuery(meta, request.query);
 
     const hasBody = request.body !== undefined;
     if (meta.requestSchema === null && hasBody) throw new ApiUsageError();
@@ -312,7 +350,7 @@ export class FetchApiClient implements ApiClient {
 
     let response: Response;
     try {
-      response = await this.fetchImpl(path, {
+      response = await this.fetchImpl(`${path}${query}`, {
         method: meta.method.toUpperCase(),
         headers,
         body: serializedBody,

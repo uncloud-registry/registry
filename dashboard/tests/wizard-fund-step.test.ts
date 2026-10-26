@@ -4,7 +4,8 @@ import { FundStep } from "../components/wizard/FundStep";
 import { registryDetail, registryQuote, sepoliaChain } from "../lib/api/fixtures";
 import { useWalletStore } from "../lib/stores/wallet";
 import { FakeWalletProvider } from "../lib/wallet/fake";
-import { act, query, render } from "./support/react";
+import { activationCoordinator } from "../lib/activation-coordinator";
+import { act, deferred, query, render } from "./support/react";
 
 const CHAIN = sepoliaChain;
 const QUOTE = registryQuote;
@@ -107,6 +108,26 @@ describe("FundStep", () => {
     expect(fake.sent[1]?.to).toBe(FUNDING);
     expect(fake.sent[1]?.amount).toBe(4200000000000000n);
     expect(onFunded).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let FundStep activate during an unresolved top-up send, then releases", async () => {
+    const fake = new FakeWalletProvider({ address: FUNDING, chainId: 11155111n });
+    await useWalletStore.getState().connect(fake);
+    const gate = deferred<void>();
+    fake.holdNextSend(gate.promise);
+    const topUpSend = activationCoordinator.run(() => useWalletStore.getState().sendToken({
+      token: CHAIN.bzzContractAddress,
+      to: FUNDING,
+      amount: "1",
+      chainId: 11155111n,
+    }));
+    const { view } = mount(fake);
+    await act(async () => { query<HTMLButtonElement>(view.container, '[data-testid="wizard-fund-send"]').click(); await Promise.resolve(); });
+    expect(fake.started).toBe(1);
+    gate.resolve();
+    await topUpSend;
+    await send(view);
+    expect(fake.sent.map((tx) => tx.kind)).toEqual(["token", "token", "native"]);
   });
 
   it("surfaces a wallet rejection as a bounded, recoverable error", async () => {

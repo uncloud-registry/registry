@@ -14,6 +14,9 @@ import { serializeSessionTransition } from "../lib/session-transitions";
 import { attachRegistryPoller } from "../lib/stores/registry-lifecycle";
 import { useRegistryStore } from "../lib/stores/registry";
 import { useSessionStore } from "../lib/stores/session";
+import { RegistryShell } from "../components/registry/RegistryShell";
+import { RepositoryTable } from "../components/repositories/RepositoryTable";
+import { StorageView } from "../components/storage/StorageView";
 
 const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
 const SESSION_UNAVAILABLE_NOTICE =
@@ -275,27 +278,27 @@ export default function Home() {
         );
       case "registry-repositories":
         return (
-          <p data-testid="route-registry-repositories">
-            Repositories for registry {route.registryId}
-          </p>
+          <RegistryShell key={route.registryId} registryId={route.registryId} section="repositories" onNavigate={navigate}>
+            <RepositoryTable registryId={route.registryId} />
+          </RegistryShell>
         );
       case "registry-members":
         return (
-          <p data-testid="route-registry-members">
-            Members for registry {route.registryId}
-          </p>
+          <RegistryShell key={route.registryId} registryId={route.registryId} section="members" onNavigate={navigate}>
+            <p data-testid="route-registry-members">Members for registry {route.registryId}</p>
+          </RegistryShell>
         );
       case "registry-storage":
         return (
-          <p data-testid="route-registry-storage">
-            Storage for registry {route.registryId}
-          </p>
+          <RegistryShell key={route.registryId} registryId={route.registryId} section="storage" onNavigate={navigate}>
+            <StorageView registryId={route.registryId} />
+          </RegistryShell>
         );
       case "registry-settings":
         return (
-          <p data-testid="route-registry-settings">
-            Settings for registry {route.registryId}
-          </p>
+          <RegistryShell key={route.registryId} registryId={route.registryId} section="settings" onNavigate={navigate}>
+            <p data-testid="route-registry-settings">Settings for registry {route.registryId}</p>
+          </RegistryShell>
         );
       case "accept":
         return <p data-testid="route-accept">Accept invitation</p>;

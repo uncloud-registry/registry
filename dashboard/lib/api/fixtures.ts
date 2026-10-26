@@ -1,12 +1,12 @@
-import chainJson from "../../../api/fixtures/chain.json";
-import errorsJson from "../../../api/fixtures/errors.json";
-import membersInvitesJson from "../../../api/fixtures/members-invites.json";
-import quoteJson from "../../../api/fixtures/quote.json";
-import registriesJson from "../../../api/fixtures/registries.json";
-import registryLifecycleJson from "../../../api/fixtures/registry-lifecycle.json";
-import repositoriesJson from "../../../api/fixtures/repositories.json";
-import sessionJson from "../../../api/fixtures/session-authenticated.json";
-import stampsJson from "../../../api/fixtures/stamps.json";
+import chainJson from "../../../api/fixtures/chain.json" with { type: "json" };
+import errorsJson from "../../../api/fixtures/errors.json" with { type: "json" };
+import membersInvitesJson from "../../../api/fixtures/members-invites.json" with { type: "json" };
+import quoteJson from "../../../api/fixtures/quote.json" with { type: "json" };
+import registriesJson from "../../../api/fixtures/registries.json" with { type: "json" };
+import registryLifecycleJson from "../../../api/fixtures/registry-lifecycle.json" with { type: "json" };
+import repositoriesJson from "../../../api/fixtures/repositories.json" with { type: "json" };
+import sessionJson from "../../../api/fixtures/session-authenticated.json" with { type: "json" };
+import stampsJson from "../../../api/fixtures/stamps.json" with { type: "json" };
 import { parseSchema } from "./types";
 import type { ErrorEnvelope } from "./types";
 
@@ -41,6 +41,10 @@ export const repositoryList = parseSchema(
 export const dedicatedRepository = parseSchema(
   "Repository",
   repositoriesJson.dedicatedRepository,
+);
+export const managementRepository = parseSchema(
+  "Repository",
+  repositoriesJson.managementRepository,
 );
 
 export const memberList = parseSchema("MemberList", membersInvitesJson.memberList);

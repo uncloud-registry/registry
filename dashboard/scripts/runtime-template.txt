@@ -251,6 +251,10 @@ export function parseSchema<K extends SchemaName>(
   return value as SchemaTypes[K];
 }
 
+export function validateGeneratedSpec(spec: SchemaSpec, value: unknown): void {
+  validateSpec(spec, value, "$");
+}
+
 export function isSchema<K extends SchemaName>(
   schemaName: K,
   value: unknown,

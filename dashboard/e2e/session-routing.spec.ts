@@ -87,6 +87,15 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await expect(page.getByTestId("route-registry-members")).toContainText("7");
   await expect.poll(() => registryFetches).toBe(1);
 
+  await page.goto("/registries/7/members/");
+  await expect(page.getByTestId("route-registry-members")).toContainText("7");
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toBeFocused();
+  const trailingSlashRoutes = ["/login/", "/register/", "/registries/", "/accept/"];
+  for (const path of trailingSlashRoutes) {
+    await page.goto(path);
+    await expect(page.getByTestId(path === "/login/" ? "route-login" : path === "/register/" ? "route-register" : path === "/registries/" ? "route-registries" : "route-accept")).toBeVisible();
+  }
+
   await navigate("/accept?token=top-secret-invite");
   await expect(page.getByTestId("route-accept")).toBeVisible();
   await expect(page.locator("body")).not.toContainText("top-secret-invite");

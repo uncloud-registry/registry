@@ -39,6 +39,11 @@ async function readFirst(candidates) {
   return null;
 }
 
+function isDashboardShellPath(urlPath) {
+  const path = (urlPath ?? "/").split("?")[0];
+  return /^\/(login|register|registries(?:\/new|\/[1-9][0-9]*\/(repositories|members|storage|settings))?|accept)\/?$/.test(path);
+}
+
 const server = createServer(async (request, response) => {
   const resolved = resolveRequestPath(request.url);
   if (!resolved) {
@@ -49,7 +54,9 @@ const server = createServer(async (request, response) => {
   const candidates = resolved.endsWith(sep)
     ? [join(resolved, "index.html")]
     : [resolved, join(resolved, "index.html")];
-  const found = await readFirst(candidates);
+  const found = await readFirst(
+    isDashboardShellPath(request.url) ? [...candidates, join(root, "index.html")] : candidates,
+  );
   if (!found) {
     response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
     response.end("not found");

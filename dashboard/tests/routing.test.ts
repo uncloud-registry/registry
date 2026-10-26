@@ -26,12 +26,27 @@ describe("parseRoute", () => {
     expect(parseRoute("/accept")).toEqual({ kind: "accept" });
   });
 
+  it.each([
+    ["/login", { kind: "login" }],
+    ["/register", { kind: "register" }],
+    ["/registries", { kind: "registries" }],
+    ["/registries/new", { kind: "registries-new" }],
+    ["/registries/7/repositories", { kind: "registry-repositories", registryId: 7 }],
+    ["/registries/7/members", { kind: "registry-members", registryId: 7 }],
+    ["/registries/7/storage", { kind: "registry-storage", registryId: 7 }],
+    ["/registries/7/settings", { kind: "registry-settings", registryId: 7 }],
+    ["/accept", { kind: "accept" }],
+  ] as const)("accepts exactly one trailing slash for %s", (path, route) => {
+    expect(parseRoute(`${path}/`)).toEqual(route);
+    expect(parseRoute(`${path}//`)).toEqual({ kind: "not-found" });
+  });
+
   it("treats root and bare registry ids as unknown", () => {
     expect(parseRoute("/")).toEqual({ kind: "not-found" });
     expect(parseRoute("")).toEqual({ kind: "not-found" });
     expect(parseRoute("/registries/7")).toEqual({ kind: "not-found" });
     expect(parseRoute("/registries/7/")).toEqual({ kind: "not-found" });
-    expect(parseRoute("/registries/")).toEqual({ kind: "not-found" });
+    expect(parseRoute("/registries//")).toEqual({ kind: "not-found" });
   });
 
   it("rejects non-canonical positive registry ids", () => {

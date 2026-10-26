@@ -62,7 +62,9 @@ function isServicePrefix(path: string): boolean {
  * query strings, so the /accept token cannot leak through the returned value.
  */
 export function parseRoute(input: string): Route {
-  const path = stripQueryAndFragment(input);
+  const rawPath = stripQueryAndFragment(input);
+  if (rawPath.includes("//")) return NOT_FOUND;
+  const path = rawPath.length > 1 && rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
   if (!path.startsWith("/")) return NOT_FOUND;
   if (isServicePrefix(path)) return NOT_FOUND;
 

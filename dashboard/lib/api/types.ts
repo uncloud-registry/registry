@@ -531,6 +531,13 @@ export interface RequestTypeMap {
 }
 export type RequestOperationId = keyof RequestTypeMap;
 
+export interface QueryParamsMap {
+  getTopUpQuote: {
+  days: number;
+  };
+}
+export type QueryOperationId = keyof QueryParamsMap;
+
 export const REQUEST_SCHEMAS: { readonly [K in RequestOperationId]: SchemaName } = {
   createRegistry: "RegistryCreateRequest",
   updateRegistrySettings: "RegistrySettingsUpdate",
@@ -572,26 +579,27 @@ export interface OperationMeta {
   readonly successSchema: SchemaName;
   readonly requestSchema: SchemaName | null;
   readonly errorStatuses: readonly number[];
+  readonly queryParameters: readonly { readonly name: string; readonly required: boolean; readonly schema: SchemaSpec }[];
 }
 export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
-  getSession: { method: "get", path: "/api/v1/session", tags: ["session"], successStatus: 200, successSchema: "Session", requestSchema: null, errorStatuses: [401] },
-  getChain: { method: "get", path: "/api/v1/chain", tags: ["chain"], successStatus: 200, successSchema: "Chain", requestSchema: null, errorStatuses: [401, 503] },
-  listRegistries: { method: "get", path: "/api/v1/registries", tags: ["registries"], successStatus: 200, successSchema: "RegistryList", requestSchema: null, errorStatuses: [401] },
-  createRegistry: { method: "post", path: "/api/v1/registries", tags: ["registries"], successStatus: 201, successSchema: "RegistryDetail", requestSchema: "RegistryCreateRequest", errorStatuses: [400, 401, 403, 409, 503] },
-  getRegistry: { method: "get", path: "/api/v1/registries/{registryId}", tags: ["registries"], successStatus: 200, successSchema: "RegistryDetail", requestSchema: null, errorStatuses: [401, 404] },
-  updateRegistrySettings: { method: "patch", path: "/api/v1/registries/{registryId}", tags: ["registries"], successStatus: 200, successSchema: "RegistrySummary", requestSchema: "RegistrySettingsUpdate", errorStatuses: [400, 401, 403, 404] },
-  getRegistryQuote: { method: "get", path: "/api/v1/registries/{registryId}/quote", tags: ["registry-lifecycle"], successStatus: 200, successSchema: "RegistryQuote", requestSchema: null, errorStatuses: [401, 404, 503] },
-  retryRegistry: { method: "post", path: "/api/v1/registries/{registryId}/retry", tags: ["registry-lifecycle"], successStatus: 202, successSchema: "RegistryRetryResult", requestSchema: null, errorStatuses: [400, 401, 403, 404, 409, 503] },
-  listStamps: { method: "get", path: "/api/v1/registries/{registryId}/stamps", tags: ["storage"], successStatus: 200, successSchema: "StampList", requestSchema: null, errorStatuses: [401, 404] },
-  getTopUpQuote: { method: "get", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote", tags: ["storage"], successStatus: 200, successSchema: "TopUpQuote", requestSchema: null, errorStatuses: [400, 401, 404, 503] },
-  startTopUp: { method: "post", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup", tags: ["storage"], successStatus: 202, successSchema: "Operation", requestSchema: "TopUpStartRequest", errorStatuses: [400, 401, 402, 403, 404, 409, 410, 423] },
-  listRepositories: { method: "get", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 200, successSchema: "RepositoryList", requestSchema: null, errorStatuses: [401, 404] },
-  createRepository: { method: "post", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 201, successSchema: "Repository", requestSchema: "RepositoryCreateRequest", errorStatuses: [400, 401, 403, 404, 409] },
-  listMembers: { method: "get", path: "/api/v1/registries/{registryId}/members", tags: ["members"], successStatus: 200, successSchema: "MemberList", requestSchema: null, errorStatuses: [401, 404] },
-  updateMemberRole: { method: "patch", path: "/api/v1/registries/{registryId}/members/{memberId}", tags: ["members"], successStatus: 200, successSchema: "Member", requestSchema: "MemberRoleUpdateRequest", errorStatuses: [400, 401, 403, 404, 409] },
-  createInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites", tags: ["members"], successStatus: 201, successSchema: "Invite", requestSchema: "InviteCreateRequest", errorStatuses: [400, 401, 403, 404, 409, 502] },
-  resendInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites/{inviteId}/resend", tags: ["members"], successStatus: 200, successSchema: "Invite", requestSchema: null, errorStatuses: [400, 401, 403, 404, 409, 502] },
-  acceptInvite: { method: "post", path: "/api/v1/invites/accept", tags: ["invites"], successStatus: 200, successSchema: "InviteAcceptResult", requestSchema: "InviteAcceptRequest", errorStatuses: [400, 401, 403, 404, 409] },
+  getSession: { method: "get", path: "/api/v1/session", tags: ["session"], successStatus: 200, successSchema: "Session", requestSchema: null, errorStatuses: [401], queryParameters: [], },
+  getChain: { method: "get", path: "/api/v1/chain", tags: ["chain"], successStatus: 200, successSchema: "Chain", requestSchema: null, errorStatuses: [401, 503], queryParameters: [], },
+  listRegistries: { method: "get", path: "/api/v1/registries", tags: ["registries"], successStatus: 200, successSchema: "RegistryList", requestSchema: null, errorStatuses: [401], queryParameters: [], },
+  createRegistry: { method: "post", path: "/api/v1/registries", tags: ["registries"], successStatus: 201, successSchema: "RegistryDetail", requestSchema: "RegistryCreateRequest", errorStatuses: [400, 401, 403, 409, 503], queryParameters: [], },
+  getRegistry: { method: "get", path: "/api/v1/registries/{registryId}", tags: ["registries"], successStatus: 200, successSchema: "RegistryDetail", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
+  updateRegistrySettings: { method: "patch", path: "/api/v1/registries/{registryId}", tags: ["registries"], successStatus: 200, successSchema: "RegistrySummary", requestSchema: "RegistrySettingsUpdate", errorStatuses: [400, 401, 403, 404], queryParameters: [], },
+  getRegistryQuote: { method: "get", path: "/api/v1/registries/{registryId}/quote", tags: ["registry-lifecycle"], successStatus: 200, successSchema: "RegistryQuote", requestSchema: null, errorStatuses: [401, 404, 503], queryParameters: [], },
+  retryRegistry: { method: "post", path: "/api/v1/registries/{registryId}/retry", tags: ["registry-lifecycle"], successStatus: 202, successSchema: "RegistryRetryResult", requestSchema: null, errorStatuses: [400, 401, 403, 404, 409, 503], queryParameters: [], },
+  listStamps: { method: "get", path: "/api/v1/registries/{registryId}/stamps", tags: ["storage"], successStatus: 200, successSchema: "StampList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
+  getTopUpQuote: { method: "get", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote", tags: ["storage"], successStatus: 200, successSchema: "TopUpQuote", requestSchema: null, errorStatuses: [400, 401, 404, 503], queryParameters: [{"name":"days","required":true,"schema":{"kind":"number","integer":true,"minimum":1,"maximum":3650}}], },
+  startTopUp: { method: "post", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup", tags: ["storage"], successStatus: 202, successSchema: "Operation", requestSchema: "TopUpStartRequest", errorStatuses: [400, 401, 402, 403, 404, 409, 410, 423], queryParameters: [], },
+  listRepositories: { method: "get", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 200, successSchema: "RepositoryList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
+  createRepository: { method: "post", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 201, successSchema: "Repository", requestSchema: "RepositoryCreateRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
+  listMembers: { method: "get", path: "/api/v1/registries/{registryId}/members", tags: ["members"], successStatus: 200, successSchema: "MemberList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
+  updateMemberRole: { method: "patch", path: "/api/v1/registries/{registryId}/members/{memberId}", tags: ["members"], successStatus: 200, successSchema: "Member", requestSchema: "MemberRoleUpdateRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
+  createInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites", tags: ["members"], successStatus: 201, successSchema: "Invite", requestSchema: "InviteCreateRequest", errorStatuses: [400, 401, 403, 404, 409, 502], queryParameters: [], },
+  resendInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites/{inviteId}/resend", tags: ["members"], successStatus: 200, successSchema: "Invite", requestSchema: null, errorStatuses: [400, 401, 403, 404, 409, 502], queryParameters: [], },
+  acceptInvite: { method: "post", path: "/api/v1/invites/accept", tags: ["invites"], successStatus: 200, successSchema: "InviteAcceptResult", requestSchema: "InviteAcceptRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
 };
 
 export interface OperationResponseMap {
@@ -949,6 +957,10 @@ export function parseSchema<K extends SchemaName>(
 ): SchemaTypes[K] {
   validateSpec(SCHEMAS[schemaName], value, "$");
   return value as SchemaTypes[K];
+}
+
+export function validateGeneratedSpec(spec: SchemaSpec, value: unknown): void {
+  validateSpec(spec, value, "$");
 }
 
 export function isSchema<K extends SchemaName>(

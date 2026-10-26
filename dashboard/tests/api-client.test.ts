@@ -338,8 +338,9 @@ describe("FetchApiClient path parameters", () => {
 
     await client.call("getTopUpQuote", {
       pathParams: { registryId: 1, batchId: BATCH_ID },
+      query: { days: 30 },
     });
-    expect(calls[0].url).toBe(`/api/v1/registries/1/stamps/${BATCH_ID}/topup-quote`);
+    expect(calls[0].url).toBe(`/api/v1/registries/1/stamps/${BATCH_ID}/topup-quote?days=30`);
   });
 
   it("rejects a missing or extra path-parameter key", async () => {

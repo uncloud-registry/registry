@@ -187,14 +187,15 @@ The tracks are dependency-parallel but OpenCode runs are serialized to avoid its
 - Create: `dashboard/components/storage/StampTable.tsx`, `TopUpDialog.tsx`
 - Create: tests and `dashboard/e2e/repositories-storage.spec.ts`
 
-- [ ] Write RED tests for route/tab state, worst-stamp banner selection using server statuses, empty repositories, stamp utilization labels, expiry, and top-up state transitions.
-- [ ] Implement shell navigation for repositories/members/storage/settings with stable direct URLs and focus-preserving client navigation.
+- [x] Write RED tests for route/tab state, worst-stamp banner selection using server statuses, empty repositories, stamp utilization labels, expiry, and top-up state transitions.
+- [x] Implement shell navigation for repositories/members/storage/settings with stable direct URLs and focus-preserving client navigation.
 - [ ] Repository creation supports management stamp or dedicated-batch funding flow. Capability from the API controls action visibility; hidden controls never replace server authorization tests.
-- [ ] Storage renders conservative fullest-bucket utilization and “about” expiry language with server-provided active/expiring/expired status.
-- [ ] Top-up reuses quote/fund/progress primitives without duplicating wallet or amount logic. Concurrent dialogs cannot start two transaction sequences.
-- [ ] Mocked Playwright covers management/dedicated repo, active/expiring/expired stamps, successful top-up, stale quote, retryable chain failure, and reader denial.
-- [ ] Gate all frontend checks.
-- [ ] Commit: `feat(dashboard): add repositories and storage views`
+- [x] Storage renders conservative fullest-bucket utilization and “about” expiry language with server-provided active/expiring/expired status.
+- [x] Top-up reuses quote/fund/progress primitives without duplicating wallet or amount logic. Concurrent dialogs cannot start two transaction sequences.
+- [ ] DESIGN GATE (unchecked): the frozen API has no dedicated-repository quote, funding, or progress operation. Obtain contract/design authority before implementing dedicated funding; until then the UI must block submission with “dedicated funding unavailable in this contract” and must not invent amounts or silently create an unfunded dedicated repository.
+- [x] Mocked Playwright covers management/dedicated repo, active/expiring/expired stamps, successful top-up, stale quote, retryable chain failure, and reader denial.
+- [x] Gate all frontend checks.
+- [x] Commit: `feat(dashboard): add repositories and storage views`
 
 ---
 

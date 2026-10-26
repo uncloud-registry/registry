@@ -69,11 +69,21 @@ interface OperationObject {
   tags?: string[];
   responses?: Record<string, ResponseObject>;
   requestBody?: { required?: boolean; content?: Record<string, MediaTypeObject> };
+  parameters?: ParameterObject[];
+}
+
+interface ParameterObject {
+  $ref?: string;
+  name?: string;
+  in?: string;
+  required?: boolean;
+  schema?: JsonSchema;
 }
 
 interface ComponentsObject {
   schemas?: Record<string, JsonSchema>;
   responses?: Record<string, ResponseObject>;
+  parameters?: Record<string, ParameterObject>;
 }
 
 interface OpenApiDocument {
@@ -106,6 +116,7 @@ interface OperationMeta {
   successSchema: string | null;
   requestSchema: string | null;
   errorStatuses: number[];
+  queryParameters: { name: string; required: boolean; schema: JsonSchema }[];
 }
 
 function refName(ref: string): string {
@@ -206,6 +217,13 @@ function collectOperations(doc: OpenApiDocument): OperationMeta[] {
         successSchema,
         requestSchema: operation.requestBody ? schemaRefName(operation.requestBody) : null,
         errorStatuses: errorStatuses.sort((a, b) => a - b),
+        queryParameters: (operation.parameters ?? [])
+          .map((parameter) => parameter.$ref
+            ? (doc.components?.parameters?.[refName(parameter.$ref)] ?? parameter)
+            : parameter)
+          .filter((parameter): parameter is ParameterObject & { name: string; schema: JsonSchema } =>
+            parameter.in === "query" && typeof parameter.name === "string" && parameter.schema !== undefined)
+          .map((parameter) => ({ name: parameter.name, required: parameter.required === true, schema: parameter.schema })),
       });
     }
   }
@@ -505,6 +523,18 @@ export function renderTypes(doc: OpenApiDocument, contractHash: string): string 
   lines.push("}");
   lines.push("export type RequestOperationId = keyof RequestTypeMap;");
   lines.push("");
+
+  const queryOperations = operations.filter((operation) => operation.queryParameters.length > 0);
+  lines.push("export interface QueryParamsMap {");
+  for (const operation of queryOperations) {
+    const members = operation.queryParameters.map((parameter) =>
+      `  ${parameter.name}${parameter.required ? "" : "?"}: ${tsType(parameter.schema, 1)};`,
+    );
+    lines.push(`  ${operation.operationId}: {\n${members.join("\n")}\n  };`);
+  }
+  lines.push("}");
+  lines.push("export type QueryOperationId = keyof QueryParamsMap;");
+  lines.push("");
   lines.push(
     "export const REQUEST_SCHEMAS: { readonly [K in RequestOperationId]: SchemaName } = {",
   );
@@ -524,6 +554,7 @@ export function renderTypes(doc: OpenApiDocument, contractHash: string): string 
   lines.push("  readonly successSchema: SchemaName;");
   lines.push("  readonly requestSchema: SchemaName | null;");
   lines.push("  readonly errorStatuses: readonly number[];");
+  lines.push("  readonly queryParameters: readonly { readonly name: string; readonly required: boolean; readonly schema: SchemaSpec }[];");
   lines.push("}");
   lines.push("export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {");
   for (const operation of operations) {
@@ -532,7 +563,7 @@ export function renderTypes(doc: OpenApiDocument, contractHash: string): string 
       ? JSON.stringify(operation.requestSchema)
       : "null";
     lines.push(
-      `  ${operation.operationId}: { method: ${JSON.stringify(operation.method)}, path: ${JSON.stringify(operation.path)}, tags: [${tags}], successStatus: ${operation.successStatus}, successSchema: ${JSON.stringify(operation.successSchema)}, requestSchema: ${request}, errorStatuses: [${operation.errorStatuses.join(", ")}] },`,
+      `  ${operation.operationId}: { method: ${JSON.stringify(operation.method)}, path: ${JSON.stringify(operation.path)}, tags: [${tags}], successStatus: ${operation.successStatus}, successSchema: ${JSON.stringify(operation.successSchema)}, requestSchema: ${request}, errorStatuses: [${operation.errorStatuses.join(", ")}], queryParameters: ${JSON.stringify(operation.queryParameters.map((parameter) => ({ name: parameter.name, required: parameter.required, schema: schemaSpec(parameter.schema) })))}, },`,
     );
   }
   lines.push("};");
