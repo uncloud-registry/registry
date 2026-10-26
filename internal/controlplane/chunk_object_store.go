@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
@@ -118,6 +119,30 @@ func (o *ChunkObjectStore) Put(ctx context.Context, data []byte, batchID string)
 		return "", dataFreeObject("put", err)
 	}
 	return ref, nil
+}
+
+// PutStream and OpenObject expose the same bounded streaming capabilities the
+// registry data plane uses, while retaining this control-plane graph's exact
+// stamper, batch ownership, and chunk source.
+func (o *ChunkObjectStore) PutStream(ctx context.Context, src io.Reader, size int64, batchID string) (string, error) {
+	if o == nil || o.files == nil {
+		return "", fmt.Errorf("%w: chunk object store is not configured", resolve.ErrUploaderPreSideEffect)
+	}
+	return o.files.PutStream(ctx, src, size, batchID)
+}
+
+func (o *ChunkObjectStore) Read(ctx context.Context, ref string) ([]byte, error) {
+	if o == nil || o.files == nil {
+		return nil, resolve.ErrDocumentNotFound
+	}
+	return o.files.Read(ctx, ref)
+}
+
+func (o *ChunkObjectStore) OpenObject(ctx context.Context, ref string, maxBytes int64) (io.ReadCloser, error) {
+	if o == nil || o.files == nil {
+		return nil, resolve.ErrDocumentNotFound
+	}
+	return o.files.OpenObject(ctx, ref, maxBytes)
 }
 
 // PutForRegistry is Put scoped to the acting registry: the batch must be owned

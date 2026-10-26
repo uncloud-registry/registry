@@ -39,7 +39,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	comps, err := prepareControlPlane(cfg, defaultDeps())
+	comps, err := assembleProductionControlPlane(cfg, defaultDeps())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -326,6 +326,8 @@ type controlPlaneDeps struct {
 	loadInternalSecret     func(path string) ([]byte, error)
 	readSMTPPasswordFile   func(path string) (string, error)
 	newSMTPSender          func(host, port, username, password, from string) (*controlplane.SMTPSender, error)
+	newChainClient         func(chainpkg.Config, *http.Client) (*chainpkg.Client, error)
+	dependencyHTTPClient   func() *http.Client
 }
 
 func defaultDeps() controlPlaneDeps {
@@ -342,6 +344,8 @@ func defaultDeps() controlPlaneDeps {
 		loadInternalSecret:     credential.LoadSecretFile,
 		readSMTPPasswordFile:   config.ReadSMTPPasswordFile,
 		newSMTPSender:          controlplane.NewSMTPSender,
+		newChainClient:         chainpkg.NewClientWithHTTPClient,
+		dependencyHTTPClient:   buildDependencyHTTPClient,
 	}
 }
 
@@ -390,7 +394,7 @@ type controlPlaneComponents struct {
 // buildChainExecutor constructs the persisted chain executor for a configured
 // postage chain. It performs no network access, signing, broadcast, or spend:
 // chain.NewClient dials lazily and the signer only constructs when called.
-func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Store, service *controlplane.Service) (*controlplane.ChainExecutor, *chainpkg.Client, error) {
+func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Store, service *controlplane.Service, newClient func(chainpkg.Config, *http.Client) (*chainpkg.Client, error), httpClient *http.Client) (*controlplane.ChainExecutor, *chainpkg.Client, error) {
 	if cfg.ChainRPCURL == "" {
 		return nil, nil, nil
 	}
@@ -402,7 +406,7 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 	if err != nil {
 		return nil, nil, errors.New("chain configuration: invalid explorer url")
 	}
-	client, err := chainpkg.NewClient(chainpkg.Config{
+	client, err := newClient(chainpkg.Config{
 		ChainID:         cfg.ChainID,
 		Name:            cfg.ChainName,
 		RPCURL:          rpcURL,
@@ -414,7 +418,7 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 		QuoteTTL:        cfg.ChainQuoteTTL,
 		GasMarginBPS:    cfg.ChainGasMarginBPS,
 		ReceiptTimeout:  cfg.ChainReceiptTimeout,
-	})
+	}, httpClient)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -438,17 +442,22 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 	return exec, client, nil
 }
 
-// prepareControlPlane assembles every component strictly in dependency order:
+// assembleProductionControlPlane is the one production control-plane graph
+// constructor. main and the assembly acceptance tests use this exact helper;
+// keeping the graph here prevents a second, test-shaped graph from drifting
+// from the process that is actually served.
+//
+// It assembles every component strictly in dependency order:
 // session manager → master-key file → registry seed → TLS keypair (direct) →
 // database → service → optional legacy migration → publisher → HTTP handler.
 // Every invalid value returns an error BEFORE the database is opened (the only
 // persistent side effect), so a misconfiguration never touches storage or
 // listens. Errors contain no secret material and no file paths.
-func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) (*controlPlaneComponents, error) {
+func assembleProductionControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) (*controlPlaneComponents, error) {
 	if deps.newSessionManager == nil || deps.loadMasterKey == nil || deps.parseRegistrySeed == nil ||
 		deps.newRegistryIssuer == nil || deps.loadTLSKeyPair == nil || deps.loadInternalTLSKeyPair == nil ||
 		deps.openStore == nil || deps.loadInternalSecret == nil || deps.readSMTPPasswordFile == nil ||
-		deps.newSMTPSender == nil {
+		deps.newSMTPSender == nil || deps.newChainClient == nil || deps.dependencyHTTPClient == nil {
 		return nil, errors.New("startup dependencies must be fully supplied")
 	}
 
@@ -580,7 +589,7 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// configured, assemble the durable executor over the existing bounded
 	// JSON-RPC client and pinned ABI signer. No worker starts and no endpoint
 	// is exposed; lifecycle tasks call the executor explicitly.
-	chainExecutor, chainClient, err := buildChainExecutor(cfg, store, service)
+	chainExecutor, chainClient, err := buildChainExecutor(cfg, store, service, deps.newChainClient, deps.dependencyHTTPClient())
 	if err != nil {
 		return nil, err
 	}
@@ -724,6 +733,12 @@ func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) 
 	// process lifetime.
 	releaseStore = false
 	return comps, nil
+}
+
+// prepareControlPlane remains a narrow compatibility wrapper for the
+// startup-order tests. It is deliberately not a second assembly path.
+func prepareControlPlane(cfg *config.ControlPlaneConfig, deps controlPlaneDeps) (*controlPlaneComponents, error) {
+	return assembleProductionControlPlane(cfg, deps)
 }
 
 // validateStorageServiceWiring fails startup on a partially wired storage

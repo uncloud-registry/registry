@@ -34,6 +34,10 @@ import (
 // committed-state provider; no real Bee node or gateway write is involved.
 // ---------------------------------------------------------------------------
 
+// chunkCommittedProver intentionally retains the read-only gateway fixture:
+// cleanup tests need to inject oversized/corrupt committed documents without
+// modeling Bee's write contract; writes are covered by internal/beeharness.
+//
 // chunkCommittedProver builds a committedRefProvider backed by the chunk
 // gateway fixture: documents and feeds are read over the HTTP gateway from the
 // in-memory chunk store, exactly as newChunkBackend wires production reads.

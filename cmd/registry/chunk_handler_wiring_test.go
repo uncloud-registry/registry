@@ -18,6 +18,10 @@ import (
 	"github.com/uncloud-registry/registry/internal/spec"
 )
 
+// The seed gateway fixture is retained for read-only wiring because it tests
+// pre-existing arbitrary objects/feeds without a stamp issuer; the production
+// chunk/SOC write path is covered by internal/controlplane/phase4_integration_test.go.
+//
 // TestChunkHandlerPullsManifest is the end-to-end wiring check: a full
 // chunk-mode handler serves GET /v2/<repo>/manifests/<tag> for a manifest
 // seeded in the in-memory gateway, with no Bee node API in the path.

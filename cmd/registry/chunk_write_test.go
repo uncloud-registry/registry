@@ -20,11 +20,11 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethersphere/bee/v2/pkg/cac"
 	beecrypto "github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/uncloud-registry/registry/internal/auth"
+	"github.com/uncloud-registry/registry/internal/beeharness"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/publish"
@@ -42,107 +42,29 @@ const (
 	chunkManifest   = "application/vnd.oci.image.manifest.v1+json"
 )
 
-// dummyStamp is a structurally valid, non-nil postage stamp. Nothing on the
-// read path interprets it; chunkstore.Memory only requires it to be present.
-func dummyStamp() swarm.Stamp {
-	return postage.NewStamp(make([]byte, 32), make([]byte, 8), make([]byte, 8), make([]byte, 65))
-}
+// beeGateway is the production chunk gateway pointed at the shared Bee
+// harness. The only wrapper methods are assertions/fault configuration; all
+// request parsing, storage, stamp validation, and response behavior come from
+// internal/beeharness.
+type beeGateway struct{ *beeharness.Server }
 
-// ---------------------------------------------------------------------------
-// Fake gateway: stores POSTed CAC chunks in a chunkstore.Memory and serves them
-// back on GET /chunks/{addr}. Every request is counted; anything that is not a
-// chunk PUT/GET is counted as unexpected.
-// ---------------------------------------------------------------------------
-
-type writeGateway struct {
-	mem *chunkstore.Memory
-	srv *httptest.Server
-
-	mu         sync.Mutex
-	puts       int
-	gets       int
-	unexpected int
-
-	// failPutsAfter, when >= 0, answers 400 to every chunk PUT after that many
-	// successful ones. -1 disables.
-	failPutsAfter int
-	putAttempts   int
-}
-
-func newWriteGateway(t *testing.T) *writeGateway {
-	t.Helper()
-	g := &writeGateway{mem: chunkstore.NewMemory(), failPutsAfter: -1}
-	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
-	t.Cleanup(g.srv.Close)
-	return g
-}
-
-func (g *writeGateway) handle(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/chunks/"):
-		raw, err := hex.DecodeString(strings.TrimPrefix(r.URL.Path, "/chunks/"))
-		if err != nil || len(raw) != swarm.HashSize {
-			g.noteUnexpected()
-			http.NotFound(w, r)
-			return
+func (g *beeGateway) putCount() int {
+	n := 0
+	for _, r := range g.Requests() {
+		if r.Method == http.MethodPost && r.Path == "/chunks" && r.Status == http.StatusCreated {
+			n++
 		}
-		ch, err := g.mem.Get(r.Context(), swarm.NewAddress(raw))
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		g.mu.Lock()
-		g.gets++
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(ch.Data())
-	case r.Method == http.MethodPost && r.URL.Path == "/chunks":
-		body, _ := io.ReadAll(r.Body)
-		// Decide atomically: chunk PUTs arrive concurrently, so counting
-		// successes would let every in-flight request pass the check.
-		g.mu.Lock()
-		g.putAttempts++
-		reject := g.failPutsAfter >= 0 && g.putAttempts > g.failPutsAfter
-		g.mu.Unlock()
-		if reject {
-			http.Error(w, "rejected", http.StatusBadRequest)
-			return
-		}
-		ch, err := cac.NewWithDataSpan(body)
-		if err != nil {
-			http.Error(w, "bad chunk", http.StatusBadRequest)
-			return
-		}
-		if err := g.mem.Put(r.Context(), ch.WithStamp(dummyStamp())); err != nil {
-			http.Error(w, "store", http.StatusInternalServerError)
-			return
-		}
-		g.mu.Lock()
-		g.puts++
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-	default:
-		g.noteUnexpected()
-		http.NotFound(w, r)
 	}
+	return n
 }
-
-func (g *writeGateway) noteUnexpected() {
-	g.mu.Lock()
-	g.unexpected++
-	g.mu.Unlock()
-}
-
-func (g *writeGateway) putCount() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.puts
-}
-
-func (g *writeGateway) unexpectedCount() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.unexpected
+func (g *beeGateway) unexpectedCount() int {
+	n := 0
+	for _, r := range g.Requests() {
+		if r.Status >= http.StatusBadRequest && r.Path != "/chunks" {
+			n++
+		}
+	}
+	return n
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +239,7 @@ func strconvQuote(s string) string {
 // ---------------------------------------------------------------------------
 
 type chunkWriteStack struct {
-	gw       *writeGateway
+	gw       *beeGateway
 	stamps   *fakeStamps
 	store    *chunkstore.Gateways
 	files    *docstore.Files
@@ -330,9 +252,11 @@ type chunkWriteStack struct {
 
 func newChunkWriteStack(t *testing.T) *chunkWriteStack {
 	t.Helper()
-	gw := newWriteGateway(t)
 	fs := newFakeStamps(t)
-	store := chunkstore.NewGateways([]*chunkstore.Gateway{chunkstore.NewGateway(gw.srv.URL, nil)}, chunkstore.DefaultConfig())
+	bee := beeharness.New(beeharness.Options{BatchID: fs.batch, BatchOwner: fs.owner})
+	t.Cleanup(bee.Close)
+	gw := &beeGateway{bee}
+	store := chunkstore.NewGateways([]*chunkstore.Gateway{chunkstore.NewGateway(bee.URL(), nil)}, chunkstore.DefaultConfig())
 	files := &docstore.Files{Getter: store}
 	writer := newChunkWriter(store, fs.srv.URL, []byte(fs.secret), nil)
 	files.NewPutter = writer.newPutter
@@ -737,7 +661,7 @@ func TestChunkWriteInterruptedPushReferencesNothing(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestChunkWriteRequiresControlPlaneAtStartup(t *testing.T) {
-	f := newWriteGateway(t)
+	f := newChunkGatewayFixture(t)
 	t.Setenv("REGISTRY_BACKEND", "chunk")
 	t.Setenv("CHUNKSTORE_GATEWAYS", f.srv.URL)
 	t.Setenv("CONTROLPLANE_URL", "")
@@ -800,9 +724,7 @@ func TestChunkWriterClientCache(t *testing.T) {
 // duplicate write).
 func TestChunkWriteGatewayFailureAfterFirstChunkIsNotPreSideEffect(t *testing.T) {
 	st := newChunkWriteStack(t)
-	st.gw.mu.Lock()
-	st.gw.failPutsAfter = 2
-	st.gw.mu.Unlock()
+	st.gw.SetFault(beeharness.Fault{Method: http.MethodPost, PathPrefix: "/chunks", After: 2, Status: http.StatusBadRequest})
 
 	// Distinct chunks: identical ones would dedupe below the failure threshold.
 	data := make([]byte, 6*4096)

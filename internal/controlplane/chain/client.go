@@ -75,8 +75,19 @@ type Client struct {
 // an immutable string so later mutation of the caller's URL cannot change
 // where requests go or race with calls.
 func NewClient(cfg Config) (*Client, error) {
+	return NewClientWithHTTPClient(cfg, &http.Client{})
+}
+
+// NewClientWithHTTPClient is the same production JSON-RPC client with an
+// explicit transport seam. Production callers use NewClient; deterministic
+// local integration tests use this constructor to route the exact HTTP
+// protocol through an in-process scripted handler.
+func NewClientWithHTTPClient(cfg Config, client *http.Client) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if client == nil {
+		return nil, errors.New("chain: http client is required")
 	}
 	return &Client{
 		cfg:               cfg,
@@ -84,7 +95,7 @@ func NewClient(cfg Config) (*Client, error) {
 		postage:           cfg.PostageContract,
 		bzz:               cfg.BZZToken,
 		batchCreatedTopic: postageABI.Events["BatchCreated"].ID,
-		httpClient:        &http.Client{},
+		httpClient:        client,
 	}, nil
 }
 

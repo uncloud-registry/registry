@@ -6,8 +6,8 @@ workflows (`.github/workflows/ci.yml`, `release.yml`); this document is the
 human-readable sign-off record that ties them together.
 
 **Honesty rule:** a release is NOT green unless every gate below passes from a
-clean clone. The two gates marked **(Phase 4)** are Bee-E2E-dependent and are
-**deferred until a Bee full node is available** (`docs/compatibility.md` §8);
+clean clone. The real Bee/Sepolia and client gates marked **(Phase 6)** are
+**deferred until a funded Bee full node and approved chain run are available** (`docs/compatibility.md` §8);
 they must be re-run and recorded before a production sign-off.
 
 ## 0. Clean clone
@@ -49,11 +49,18 @@ they must be re-run and recorded before a production sign-off.
 
 ## 5. Reference deployment (Phase 4, deferred for feed E2E)
 
+- [x] Task 4.10 local acceptance — production control-plane/registry assembly,
+      scripted funding and receipts, authenticated internal stamps/feeds,
+      multi-chunk push/pull, invite/role policy changes, top-up, deterministic
+      faults, and close/reopen convergence pass against the Bee harness.
+- [x] Task 4.10 race gates — the complete focused acceptance set passed five
+      consecutive runs under `-race`; `go test ./... -race -count=1 -timeout
+      60m` also passed.
 - [ ] `bash scripts/e2e/compose-smoke.sh` — exit 0; reports the feed stage as an
       explicit SKIP (not asserted green) until a full node is present.
-- [ ] **(Phase 4)** `bash scripts/e2e/docker-roundtrip.sh` — real Docker push/pull
+- [ ] **(Phase 6)** `bash scripts/e2e/docker-roundtrip.sh` — real Docker push/pull
       round trip against a Bee full node.
-- [ ] **(Phase 4)** `bash scripts/e2e/podman-roundtrip.sh` — real Podman round trip.
+- [ ] **(Phase 6)** `bash scripts/e2e/podman-roundtrip.sh` — real Podman round trip.
 
 ## 6. Operational drills
 
@@ -62,9 +69,9 @@ they must be re-run and recorded before a production sign-off.
 - [ ] `bash scripts/operations/restore.sh` into an isolated destination — PASS;
       re-open with the real constructors and decrypt the feed key
       (`docs/evidence/phase-5-recovery.md`).
-- [ ] **(Phase 4)** Full push→backup→destroy→restore→pull drill against the live
+- [ ] **(Phase 6)** Full push→backup→destroy→restore→pull drill against the live
       reference stack.
-- [ ] **(Phase 4)** Live upgrade + rollback drill (`docs/operations/upgrade-rollback.md`).
+- [ ] **(Phase 6)** Live upgrade + rollback drill (`docs/operations/upgrade-rollback.md`).
 
 ## 7. Release artifacts
 
@@ -85,5 +92,5 @@ Fill in and commit before declaring the release:
 - [ ] Backup identifier + restore result: `________________`
 - [ ] Rollback result: `________________`
 - [ ] Traceability checker exit code: `0`
-- [ ] Bee-E2E status: **deferred to Phase 4** (honest), or **green** once a full
-      node run is recorded.
+- [ ] Bee-E2E status: **deferred to Phase 6** (honest), or **green** once a
+      funded full-node run is recorded.

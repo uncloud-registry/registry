@@ -10,6 +10,7 @@
 package beeharness
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -76,7 +77,12 @@ func (s *Server) URL() string {
 	s.urlMu.Lock()
 	defer s.urlMu.Unlock()
 	if s.srv == nil {
-		s.srv = httptest.NewServer(s.Handler())
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		s.srv = &httptest.Server{Listener: listener, Config: &http.Server{Handler: s.Handler()}}
+		s.srv.Start()
 	}
 	return s.srv.URL
 }
@@ -102,11 +108,20 @@ func (s *Server) Requests() []Request {
 	return out
 }
 
-// SetFault installs f and resets the matching request counter. A zero Status
-// means 500.
+// SetFault installs f and resets the matching request counter. An empty Fault
+// matches every request immediately and returns 500.
 func (s *Server) SetFault(f Fault) {
 	s.mu.Lock()
 	s.fault = &f
+	s.faultHits = 0
+	s.mu.Unlock()
+}
+
+// ClearFault removes any installed fault and resets the matching request
+// counter.
+func (s *Server) ClearFault() {
+	s.mu.Lock()
+	s.fault = nil
 	s.faultHits = 0
 	s.mu.Unlock()
 }

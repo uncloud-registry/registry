@@ -107,9 +107,23 @@ type lifecycleHarness struct {
 }
 
 func newLifecycleHarness(t *testing.T) *lifecycleHarness {
+	return newLifecycleHarnessAt(t, "")
+}
+
+func newLifecycleHarnessAt(t *testing.T, path string) *lifecycleHarness {
 	t.Helper()
 	ctx := context.Background()
-	store := newChainOperationTestStore(t)
+	var store *Store
+	var err error
+	if path == "" {
+		store = newChainOperationTestStore(t)
+	} else {
+		store, err = OpenSQLite(path)
+		if err != nil {
+			t.Fatalf("open lifecycle store: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+	}
 	cipher := newTestFeedKeyCipher(t)
 	uploader := &memoryUploader{refs: map[string][]byte{}}
 	feeds := &MemoryRegistryFeedStore{Feeds: map[string]string{}}

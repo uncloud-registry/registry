@@ -678,6 +678,32 @@ func TestFaultInjectsBeforeStorage(t *testing.T) {
 	}
 }
 
+func TestSetFaultEmptyIsWildcardAndClearFaultRestoresNormalBehavior(t *testing.T) {
+	s, signer, opts := newHarness(t)
+
+	post := func(payload string) int {
+		ch := mustCAC(t, []byte(payload))
+		st := stampFor(t, signer, opts.BatchID, ch.Address())
+		req := newRequest(t, http.MethodPost, s.URL()+"/chunks", ch.Data())
+		req.Header.Set("Swarm-Postage-Stamp", stampHeaderValue(t, st))
+		req.Header.Set("Swarm-Deferred-Upload", "false")
+		return doRequest(t, req).StatusCode
+	}
+
+	s.SetFault(Fault{})
+	if got := post("empty fault"); got != http.StatusInternalServerError {
+		t.Fatalf("empty SetFault status = %d, want 500", got)
+	}
+	if n := storedCount(s); n != 0 {
+		t.Fatalf("stored chunks = %d, want 0 after wildcard fault", n)
+	}
+
+	s.ClearFault()
+	if got := post("cleared fault"); got != http.StatusCreated {
+		t.Fatalf("after ClearFault status = %d, want 201", got)
+	}
+}
+
 func TestFaultAfterCount(t *testing.T) {
 	s, signer, opts := newHarness(t)
 	s.SetFault(Fault{Method: http.MethodPost, PathPrefix: "/chunks", After: 1, Status: http.StatusServiceUnavailable})

@@ -255,18 +255,26 @@ Pull content is **pre-verified before any success byte leaves the handler**:
   isolated light node (`--full-node=false`, no bootnodes/peers), and a light
   node cannot pushsync chunks, so the control-plane reconciler's feed updates
   never become retrievable and feed-dependent requests answer retryable
-  dependency errors. Feed-dependent E2E verification (feed readability via
-  Bee, and the registry auth path whose pull-policy decisions resolve the
-  auth policy feed) is therefore deferred to the Phase 4 / real-Bee E2E gate;
+  dependency errors. Feed-dependent behavior is verified locally through the
+  deterministic Bee harness, including production control-plane/registry
+  assembly, internal stamp and feed HTTP, restart recovery, and policy-backed
+  registry authorization. Real Bee/Sepolia propagation and routing remain
+  Phase 6 gates;
   the Docker/Podman round-trip scripts (`docker-roundtrip.sh`,
   `podman-roundtrip.sh`) are likewise blocked at their first-push stage until
-  a full node is available. `scripts/e2e/compose-smoke.sh` reports this stage
+  a full node is available in Phase 6. `scripts/e2e/compose-smoke.sh` reports this stage
   as an explicit SKIP (exit 0) rather than asserting it green.
-- **Task 3.10 (real Bee/gateway integration) is approved-deferred.** Running
-  the real-network integration, taking real-network measurements, deploying the
-  stack, and any funded-postage-batch work wait until the operator provides a
-  funded Bee node, after all required local changes are implemented and
-  reviewed. No Bee node is deployed or accessed as part of that work here.
+- **Phase 4 local flow is verified.** Deterministic tests cover scripted-chain
+  funding and quotes, approve/create receipts with `BatchCreated`, production
+  control-plane and registry assembly, authenticated internal stamp/feed HTTP,
+  direct chunk/SOC publication, multi-chunk push/pull, invites, role-policy
+  changes, top-up, and close/reopen convergence after pending, reverted,
+  chunk-write, feed-write, SMTP, and policy-publication failures. Every Bee
+  write is direct (`Swarm-Deferred-Upload: false`) and the harness rejects
+  legacy or undeclared routes. This is not evidence of a real Bee/Sepolia
+  funded purchase, propagation, stock-Bee stamp acceptance, Docker/Podman
+  round trips, production SMTP, or gas adequacy; those remain explicit Phase 6
+  gates. No live service is accessed here.
 
 ## 9. Error codes
 

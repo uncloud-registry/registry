@@ -507,14 +507,14 @@ Required routes:
 
 **Interfaces:** Uses production constructors and dependency types for control plane, registry handler, chain scripted server, transaction executor, stamper, docstore, and Bee harness. Test-only seams are limited to chain network/mailer/wall clock.
 
-- [ ] Build one production-shaped fixture: create/login, quote, fund balances in scripted chain, approve/create receipt with BatchCreated, lifecycle to ready, create repository, push multi-chunk manifest/blob through registry HTTP, pull by digest, invite/accept, role update, top-up, and pull again.
-- [ ] Assert every chunk write has `Swarm-Deferred-Upload: false`; assert zero `/bytes`, `/bzz`, `/feeds`, `/stamps`, or unexpected routes.
-- [ ] Add deterministic failures at chunk object PUT, feed SOC PUT, receipt pending/revert, SMTP failure, and policy republish; restart the worker between durable stages and prove convergence without duplicate batch/top-up transactions.
-- [ ] Replace duplicated registry gateway fixtures where the harness is behaviorally equivalent. Retain narrow fixtures only when they model a transport behavior outside the harness contract.
-- [ ] Mark compatibility docs precisely: local Phase 4 flow verified; real Bee/Sepolia, funded purchase, propagation, Docker/Podman release round trips, and gas adequacy remain unverified Phase 6 gates.
-- [ ] Run targeted integration test five times under race, then formatting, `git diff --check`, `go mod verify`, build, vet, and the full race suite alone.
-- [ ] Obtain broad final review against this plan and the approved spec.
-- [ ] Commit: `test(phase4): verify local funded registry flow`
+- [x] Build one production-shaped fixture: create/login, quote, fund balances in scripted chain, approve/create receipt with BatchCreated, lifecycle to ready, create repository, push multi-chunk manifest/blob through registry HTTP, pull by digest, invite/accept, role update, top-up, and pull again.
+- [x] Assert every chunk write has `Swarm-Deferred-Upload: false`; assert zero `/bytes`, `/bzz`, `/feeds`, `/stamps`, or unexpected routes.
+- [x] Add deterministic failures at chunk object PUT, feed SOC PUT, receipt pending/revert, SMTP failure, and policy republish; restart the worker between durable stages and prove convergence without duplicate batch/top-up transactions.
+- [x] Replace duplicated registry gateway fixtures where the harness is behaviorally equivalent. Retain narrow fixtures only when they model a transport behavior outside the harness contract.
+- [x] Mark compatibility docs precisely: local Phase 4 flow verified; real Bee/Sepolia, funded purchase, propagation, Docker/Podman release round trips, and gas adequacy remain unverified Phase 6 gates.
+- [x] Run targeted integration test five times under race, then formatting, `git diff --check`, `go mod verify`, build, vet, and the full race suite alone.
+- [x] Obtain broad final review against this plan and the approved spec.
+- [x] Commit: `test(phase4): verify local funded registry flow`
 
 ## Phase exit criteria
 

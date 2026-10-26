@@ -26,6 +26,7 @@ import (
 	"github.com/uncloud-registry/registry/internal/policy"
 	"github.com/uncloud-registry/registry/internal/publish"
 	"github.com/uncloud-registry/registry/internal/registry"
+	"github.com/uncloud-registry/registry/internal/registryassembly"
 	"github.com/uncloud-registry/registry/internal/resolve"
 	"github.com/uncloud-registry/registry/internal/server"
 	"github.com/uncloud-registry/registry/internal/staging"
@@ -69,7 +70,7 @@ func buildHandler() (http.Handler, error) {
 	case "memory":
 		return buildMemoryHandler()
 	case "chunk":
-		return buildChunkHandler()
+		return buildProductionChunkHandler()
 	default:
 		return nil, fmt.Errorf("unsupported REGISTRY_BACKEND %q", os.Getenv("REGISTRY_BACKEND"))
 	}
@@ -178,6 +179,14 @@ func releaseStaging(store staging.RegistryStore) {
 // buildChunkHandler builds the production chunk-gateway handler using the real
 // durable staging service constructor.
 func buildChunkHandler() (http.Handler, error) {
+	return buildProductionChunkHandler()
+}
+
+// buildProductionChunkHandler is the single production chunk-mode assembly
+// used by main and the production-assembly acceptance test. Keeping this
+// constructor package-level lets the test exercise the exact handler graph
+// main serves without reproducing it with test-only wiring.
+func buildProductionChunkHandler() (http.Handler, error) {
 	return buildChunkHandlerWithStaging(buildStagingService)
 }
 
@@ -348,39 +357,35 @@ func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor) (http.Ha
 		stageStore = &cancelOnCloseStore{RegistryStore: stageStore, cancel: cancelCleanup, done: cleanupDone, close: closeSvc}
 	}
 
-	handler := registry.NewHandler(
-		resolver,
-		objects,
-		objects,
-		policy.PullAuthorizer{Policies: policy.AuthPolicyResolver{Docs: docs, Feeds: feeds}},
-		policy.PushAuthorizer{
-			AuthPolicies:  policy.AuthPolicyResolver{Docs: docs, Feeds: feeds},
-			StampPolicies: policy.StampPolicyResolver{Docs: docs, Feeds: feeds},
-		},
-		authenticator,
-		stageStore,
-		publish.Publisher{
-			Builder: publish.DefaultBuilder{},
-			Objects: objects,
-			Commits: committer,
-		},
-		binder,
-		authRealm,
-	)
-	if rh, ok := handler.(*registry.Handler); ok {
-		rh.MaxUploadBytes = stageCfg.MaxUploadBytes
-		rh.SessionTTL = stageCfg.UploadTTL
-		rh.PingChallenge = envOrDefault("REGISTRY_PING_CHALLENGE", "") == "true"
-		// Task 23 telemetry + readiness wiring: the request middleware, the
-		// operational endpoints, the staged-bytes/sessions gauges (durable
-		// staging source), and the storage readiness probe (the passive
-		// gateway-health check in chunk mode).
-		rh.Metrics = metrics
-		rh.Logger = logger
-		if err := metrics.RegisterStaging(stageStats); err != nil {
-			return nil, fmt.Errorf("register staging metrics source: %w", err)
-		}
-		rh.BeeProbe = backend.probe
+	assembled, err := registryassembly.Assemble(registryassembly.Config{
+		Resolver:       resolver,
+		Objects:        objects,
+		Uploader:       objects,
+		PullAuthorizer: policy.PullAuthorizer{Policies: policy.AuthPolicyResolver{Docs: docs, Feeds: feeds}},
+		PushAuthorizer: policy.PushAuthorizer{AuthPolicies: policy.AuthPolicyResolver{Docs: docs, Feeds: feeds}, StampPolicies: policy.StampPolicyResolver{Docs: docs, Feeds: feeds}},
+		Authenticator:  authenticator,
+		Staging:        stageStore,
+		Publisher:      publish.Publisher{Builder: publish.DefaultBuilder{}, Objects: objects, Commits: committer},
+		Preflight:      binder,
+		AuthRealm:      authRealm,
+		MaxUploadBytes: stageCfg.MaxUploadBytes,
+		SessionTTL:     stageCfg.UploadTTL,
+		Metrics:        metrics,
+		Logger:         logger,
+		BeeProbe:       backend.probe,
+	})
+	if err != nil {
+		return nil, err
+	}
+	handler := assembled.Handler
+	rh := handler
+	rh.PingChallenge = envOrDefault("REGISTRY_PING_CHALLENGE", "") == "true"
+	// Task 23 telemetry + readiness wiring: the request middleware, the
+	// operational endpoints, the staged-bytes/sessions gauges (durable
+	// staging source), and the storage readiness probe (the passive
+	// gateway-health check in chunk mode).
+	if err := metrics.RegisterStaging(stageStats); err != nil {
+		return nil, fmt.Errorf("register staging metrics source: %w", err)
 	}
 	// The handler now owns the (cancelOnCloseStore-wrapped) staging store via
 	// its Close; disable the startup-failure deferred close.

@@ -20,6 +20,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/uncloud-registry/registry/internal/beeharness"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/resolve"
@@ -83,6 +84,11 @@ func canonicalChunkFeed(owner common.Address, topic []byte) string {
 	return "feed://" + hex.EncodeToString(owner.Bytes()) + "/" + hex.EncodeToString(topic)
 }
 
+// chunkGatewayFixture is intentionally retained as a narrow transport fixture:
+// these tests exercise backend selection and read-only failure/counting
+// behavior, not the production Bee chunk/SOC contract. Full contract coverage
+// uses internal/beeharness in the Phase 4 round trip.
+//
 // chunkGatewayFixture is a tiny Bee gateway that serves chunks from an
 // in-memory store via GET /chunks/{addr}. A non-zero status overrides every
 // response; POST requests are counted so a test can prove no write happened.
@@ -272,9 +278,10 @@ func TestChunkBackendReads(t *testing.T) {
 // gateway store used for reads, and the object round-trips back through the
 // backend.
 func TestChunkBackendWiresChunkWriter(t *testing.T) {
-	gw := newWriteGateway(t)
 	fs := newFakeStamps(t)
-	t.Setenv("CHUNKSTORE_GATEWAYS", gw.srv.URL)
+	bee := beeharness.New(beeharness.Options{BatchID: fs.batch, BatchOwner: fs.owner})
+	t.Cleanup(bee.Close)
+	t.Setenv("CHUNKSTORE_GATEWAYS", bee.URL())
 	backend, err := newChunkBackend(chunkControlPlane{url: fs.srv.URL, secret: []byte(fs.secret)})
 	if err != nil {
 		t.Fatalf("newChunkBackend: %v", err)
@@ -291,8 +298,26 @@ func TestChunkBackendWiresChunkWriter(t *testing.T) {
 	if ref == "" {
 		t.Fatal("PutStream returned an empty reference")
 	}
-	if n := gw.putCount(); n == 0 {
-		t.Fatal("gateway saw no chunk PUTs")
+	requests := bee.Requests()
+	if len(requests) == 0 {
+		t.Fatal("gateway saw no requests")
+	}
+	for _, request := range requests {
+		if request.Method != http.MethodPost || request.Path != "/chunks" {
+			continue
+		}
+		if request.Status != http.StatusCreated {
+			t.Fatalf("chunk PUT status = %d, want 201", request.Status)
+		}
+		if request.StampHeader == "" {
+			t.Fatal("chunk PUT missing Swarm-Postage-Stamp header")
+		}
+		if request.DeferredUpload != "false" {
+			t.Fatalf("Swarm-Deferred-Upload = %q, want false", request.DeferredUpload)
+		}
+	}
+	if n := countChunkPuts(requests); n == 0 {
+		t.Fatal("gateway saw no successful chunk PUTs")
 	}
 	if n := fs.requestCount(); n == 0 {
 		t.Fatal("stamps endpoint saw no requests")
@@ -304,6 +329,16 @@ func TestChunkBackendWiresChunkWriter(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatalf("round trip returned %d bytes, want %d identical", len(got), len(data))
 	}
+}
+
+func countChunkPuts(requests []beeharness.Request) int {
+	n := 0
+	for _, request := range requests {
+		if request.Method == http.MethodPost && request.Path == "/chunks" && request.Status == http.StatusCreated {
+			n++
+		}
+	}
+	return n
 }
 
 // TestChunkBackendProbe pins the passive readiness probe: ready when a gateway
