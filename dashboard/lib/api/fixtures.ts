@@ -50,6 +50,8 @@ export const managementRepository = parseSchema(
 export const memberList = parseSchema("MemberList", membersInvitesJson.memberList);
 export const adminMember = parseSchema("Member", membersInvitesJson.adminMember);
 export const sentInvite = parseSchema("InviteSent", membersInvitesJson.sentInvite);
+export const failedInvite = parseSchema("InviteFailed", membersInvitesJson.failedInvite);
+export const manualInvite = parseSchema("InviteManual", membersInvitesJson.manualInvite);
 export const inviteAcceptResult = parseSchema(
   "InviteAcceptResult",
   membersInvitesJson.inviteAcceptResult,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AuthForm } from "../components/auth/AuthForm";
 import type { AuthMode, Credentials } from "../components/auth/AuthForm";
 import { RegistryList } from "../components/registries/RegistryList";
@@ -17,6 +17,9 @@ import { useSessionStore } from "../lib/stores/session";
 import { RegistryShell } from "../components/registry/RegistryShell";
 import { RepositoryTable } from "../components/repositories/RepositoryTable";
 import { StorageView } from "../components/storage/StorageView";
+import { MemberTable } from "../components/members/MemberTable";
+import { RegistrySettings } from "../components/settings/RegistrySettings";
+import { AcceptInvite } from "../components/invites/AcceptInvite";
 
 const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
 const SESSION_UNAVAILABLE_NOTICE =
@@ -26,6 +29,17 @@ const LOGOUT_FAILURE_MESSAGE =
   "We couldn't sign you out. You are still signed in. Please try again.";
 const LOGOUT_UNKNOWN_MESSAGE =
   "We couldn't confirm whether you were signed out. Check your connection and try logging out again.";
+
+let boundaryInviteToken: string | null = null;
+function captureInviteTokenAtRouteBoundary(): string | null {
+  if (typeof window === "undefined" || window.location.pathname !== "/accept") return null;
+  const token = new URLSearchParams(window.location.search).get("token");
+  if (token && boundaryInviteToken === null) {
+    boundaryInviteToken = token;
+    window.history.replaceState({}, "", "/accept");
+  }
+  return boundaryInviteToken;
+}
 
 const PROTECTED_ROUTE_KINDS = new Set<Route["kind"]>([
   "registries",
@@ -43,10 +57,32 @@ function isProtectedRoute(route: Route): boolean {
 /** Only an approved dashboard route can be a post-auth return target. */
 function safeReturnPath(candidate: string | null): string | null {
   if (candidate === null || candidate.length === 0) return null;
+  if (candidate === "/accept") return candidate;
   return isProtectedRoute(parseRoute(candidate)) ? candidate : null;
 }
 
+function preservesInviteBoundary(path: string): boolean {
+  const parsed = new URL(path, window.location.origin);
+  if (parsed.pathname === "/accept") return true;
+  return (parsed.pathname === "/login" || parsed.pathname === "/register") &&
+    safeReturnPath(parsed.searchParams.get("returnTo")) === "/accept";
+}
+
 export default function Home() {
+  // This executes during the route boundary render, before any effect (including
+  // session bootstrap) can issue a request or render a child.
+  // Do not use a lazy state initializer here: hydration reuses the server state
+  // and would skip the client-side capture entirely.
+  const capturedInviteToken = captureInviteTokenAtRouteBoundary();
+  const [acceptToken, setAcceptToken] = useState<string | null>(capturedInviteToken);
+  useLayoutEffect(() => {
+    // The app router may restore the requested query while hydration commits.
+    // Redact it again before passive effects (including session bootstrap) run.
+    if (window.location.pathname === "/accept" && window.location.search) {
+      window.history.replaceState({}, "", "/accept");
+    }
+  }, []);
+  const consumeInviteToken = useCallback(() => { boundaryInviteToken = null; setAcceptToken(null); }, []);
   const [route, setRoute] = useState<Route | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
@@ -70,6 +106,10 @@ export default function Home() {
 
   const navigate = useCallback((path: string) => {
     authAttempt.current += 1;
+    if (window.location.pathname !== "/accept" && !preservesInviteBoundary(path)) {
+      boundaryInviteToken = null;
+      setAcceptToken(null);
+    }
     window.history.pushState({}, "", path);
     setRoute(parseRoute(window.location.pathname));
   }, []);
@@ -77,6 +117,10 @@ export default function Home() {
   useEffect(() => {
     const sync = () => {
       authAttempt.current += 1;
+      if (window.location.pathname !== "/accept" && !preservesInviteBoundary(window.location.href)) {
+        boundaryInviteToken = null;
+        setAcceptToken(null);
+      }
       setRoute(parseRoute(window.location.pathname));
     };
     sync();
@@ -285,7 +329,7 @@ export default function Home() {
       case "registry-members":
         return (
           <RegistryShell key={route.registryId} registryId={route.registryId} section="members" onNavigate={navigate}>
-            <p data-testid="route-registry-members">Members for registry {route.registryId}</p>
+            <div data-testid="route-registry-members"><MemberTable registryId={route.registryId} /></div>
           </RegistryShell>
         );
       case "registry-storage":
@@ -297,11 +341,11 @@ export default function Home() {
       case "registry-settings":
         return (
           <RegistryShell key={route.registryId} registryId={route.registryId} section="settings" onNavigate={navigate}>
-            <p data-testid="route-registry-settings">Settings for registry {route.registryId}</p>
+            <div data-testid="route-registry-settings"><RegistrySettings registryId={route.registryId} /></div>
           </RegistryShell>
         );
       case "accept":
-        return <p data-testid="route-accept">Accept invitation</p>;
+        return <div data-testid="route-accept"><AcceptInvite token={acceptToken} onConsumed={consumeInviteToken} /></div>;
       case "not-found":
       default:
         return <p data-testid="route-not-found">Not Found</p>;

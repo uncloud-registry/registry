@@ -207,15 +207,16 @@ The tracks are dependency-parallel but OpenCode runs are serialized to avoid its
 - Create: `dashboard/components/settings/RegistrySettings.tsx`
 - Create: tests and `dashboard/e2e/members-settings.spec.ts`
 
-- [ ] Write RED role-helper tests for admin/maintainer/writer/reader capabilities and immutable owner behavior; helpers drive presentation only and mirror generated contract enums.
-- [ ] Render active and invited rows with role, expiry, sent/failed/manual delivery, policy-update-pending, and bounded resend state.
-- [ ] Invite submits `{email, role}`. Email mode never expects a token; manual mode shows the one-time link once with explicit copy acknowledgement and never logs/persists it.
-- [ ] Role changes are optimistic only until the API answers; then show policy pending until polling reports verified. Failure restores server truth.
-- [ ] Accept reads `token` once, calls `history.replaceState` before API submission/render, and presents one generic invalid/expired/wrong-recipient failure.
-- [ ] Settings handles anonymous pull, immutable redundancy display, custody statement, and capability-gated actions. No withdraw/delete behavior is invented.
-- [ ] Mocked Playwright covers invite sent/manual/failed/resend, old token invalidation fixture, accept success/failure, role pending/success/failure, owner protection, and reader view.
-- [ ] Gate all frontend checks.
-- [ ] Commit: `feat(dashboard): add members invites and settings`
+- [x] Write RED role-helper tests for admin/maintainer/writer/reader capabilities and immutable owner behavior; helpers drive presentation only and mirror generated contract enums.
+- [x] Render active and invited rows with role, expiry, sent/failed/manual delivery, policy-update-pending, and bounded resend state.
+- [x] Invite submits `{email, role}`. Email mode never expects a token; manual mode shows the one-time link once with explicit copy acknowledgement and never logs/persists it.
+- [x] Role changes are optimistic only until the API answers; then show policy pending until polling reports verified. Failure restores server truth.
+- [x] Accept reads `token` once, calls `history.replaceState` before API submission/render, and presents one generic invalid/expired/wrong-recipient failure.
+- [x] Settings handles anonymous pull, immutable redundancy display, custody statement, and capability-gated actions. No withdraw/delete behavior is invented.
+- [ ] **Design gate (frozen contract):** authoritative invited rows after reload are blocked. The frozen API has no invite-list operation and `MemberList` has no invite inventory; render only secret-free invite projections created/resend during the current mount. Do not invent list routes, fields, or persistence semantics. This gate requires contract authority before it can be checked off.
+- [x] Mocked Playwright covers invite sent/manual/failed/resend, old token invalidation fixture, accept success/failure, role pending/success/failure, owner protection, and reader view.
+- [x] Gate all frontend checks.
+- [x] Commit: `feat(dashboard): add members invites and settings`
 
 ---
 
