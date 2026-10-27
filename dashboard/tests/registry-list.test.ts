@@ -57,6 +57,17 @@ function watchStorage(): string[] {
 }
 
 describe("RegistryList", () => {
+  it("renders the shared loading-state boundary while the registry request is pending", () => {
+    const client = {
+      call: vi.fn(() => new Promise<never>(() => undefined)),
+    } as unknown as ApiClient;
+
+    const { view } = mount(client, vi.fn());
+
+    expect(view.container.querySelector('[data-testid="loading-state"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-testid="registries-loading"]')).not.toBeNull();
+  });
+
   it("shows a loading state before the list arrives", async () => {
     let resolve!: (value: RegistryListDto) => void;
     const client = {

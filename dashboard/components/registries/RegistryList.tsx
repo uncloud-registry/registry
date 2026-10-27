@@ -5,8 +5,10 @@ import { isApiError } from "../../lib/api/errors";
 import type { ApiClient } from "../../lib/api/client";
 import type { RegistrySummary } from "../../lib/api/types";
 import { getDefaultClient } from "../../lib/stores/session";
-import { Button } from "../ui/Button";
 import { RegistryCard } from "./RegistryCard";
+import { EmptyState } from "../ui/EmptyState";
+import { ErrorState } from "../ui/ErrorState";
+import { LoadingState } from "../ui/LoadingState";
 
 type Phase = "loading" | "ready" | "empty" | "error" | "unauthenticated";
 
@@ -64,46 +66,19 @@ export function RegistryList({ client, onNavigate }: RegistryListProps) {
   );
 
   if (phase === "loading") {
-    return (
-      <div className="state-panel" data-testid="registries-loading" role="status" aria-live="polite">
-        Loading registries…
-      </div>
-    );
+    return <div data-testid="registries-loading"><LoadingState message="Loading registries…" /></div>;
   }
 
   if (phase === "error") {
-    return (
-      <div className="state-panel" data-testid="registries-error" role="alert">
-        <p>We couldn&apos;t load your registries.</p>
-        <Button
-          variant="secondary"
-          data-testid="registries-retry"
-          onClick={() => {
-            setPhase("loading");
-            setReloadKey((key) => key + 1);
-          }}
-        >
-          Retry
-        </Button>
-      </div>
-    );
+    return <ErrorState testId="registries-error" retryTestId="registries-retry" message="We couldn't load your registries." retry={() => { setPhase("loading"); setReloadKey((key) => key + 1); }} />;
   }
 
   if (phase === "unauthenticated") {
-    return (
-      <div className="state-panel" data-testid="registries-unauthenticated" role="alert">
-        Your session expired. Sign in again to continue.
-      </div>
-    );
+    return <ErrorState testId="registries-unauthenticated" terminal message="Your session expired. Sign in again to continue." />;
   }
 
   if (phase === "empty") {
-    return (
-      <div className="state-panel" data-testid="registries-empty">
-        <p>No registries yet. Create your first registry to get started.</p>
-        <p>{createAction}</p>
-      </div>
-    );
+    return <EmptyState testId="registries-empty" message="No registries yet. Create your first registry to get started." action={<p>{createAction}</p>} />;
   }
 
   return (

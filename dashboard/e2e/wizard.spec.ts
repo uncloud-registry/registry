@@ -33,6 +33,18 @@ const chainFixture = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../api/fixtures/chain.json", import.meta.url)), "utf8"),
 ) as { mainnetChain: Record<string, unknown>; sepoliaChain: Record<string, unknown> };
 
+const repositoriesFixture = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../api/fixtures/repositories.json", import.meta.url)), "utf8"),
+) as { repositoryList: unknown };
+
+const membersFixture = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../api/fixtures/members-invites.json", import.meta.url)), "utf8"),
+) as { memberList: unknown };
+
+const stampsFixture = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../api/fixtures/stamps.json", import.meta.url)), "utf8"),
+) as { stampList: unknown };
+
 const CHAIN = chainFixture.mainnetChain;
 const FUNDING_ADDRESS = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 const WALLET_ADDRESS = "0x1111111111111111111111111111111111111111";
@@ -187,6 +199,15 @@ async function setupRoutes(page: Page, options: WizardRoutes): Promise<void> {
     return json(route, 202, lifecycleFixture.retryResult);
   });
   await page.route("**/api/v1/registries/42", (route) => json(route, 200, options.getRegistry()));
+  await page.route("**/api/v1/registries/42/repos", (route) =>
+    json(route, 200, repositoriesFixture.repositoryList),
+  );
+  await page.route("**/api/v1/registries/42/members", (route) =>
+    json(route, 200, membersFixture.memberList),
+  );
+  await page.route("**/api/v1/registries/42/stamps", (route) =>
+    json(route, 200, stampsFixture.stampList),
+  );
 }
 
 function observe(page: Page): { consoleErrors: string[]; requests: string[] } {
@@ -246,9 +267,10 @@ test("creates, quotes, funds, and buys a registry to readiness", async ({ page }
   await page.getByTestId("wizard-fund-send").click();
 
   await expect(page.getByTestId("wizard-buy-step")).toBeVisible();
-  await expect(page.getByTestId("route-registry-repositories")).toContainText("42", {
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("Registry 42", {
     timeout: 15_000,
   });
+  await expect(page.getByTestId("repository-table")).toBeVisible();
 
   const sends = await sent(page);
   expect(sends).toHaveLength(2);
@@ -404,9 +426,10 @@ test("maps a server failure to a retry action that resumes the lifecycle", async
 
   await expect(page.getByTestId("wizard-buy-failed")).toBeVisible({ timeout: 15_000 });
   await page.getByTestId("wizard-buy-retry").click();
-  await expect(page.getByTestId("route-registry-repositories")).toContainText("42", {
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("Registry 42", {
     timeout: 15_000,
   });
+  await expect(page.getByTestId("repository-table")).toBeVisible();
   expect(retried).toBe(1);
   expect(observed.consoleErrors).toEqual([]);
 });

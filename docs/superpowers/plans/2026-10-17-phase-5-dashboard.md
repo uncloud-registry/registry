@@ -228,14 +228,14 @@ The tracks are dependency-parallel but OpenCode runs are serialized to avoid its
 - Create: `dashboard/e2e/full-flow.spec.ts`, `accessibility.spec.ts`, `resilience.spec.ts`
 - Create: `docs/evidence/phase5-mocked-dashboard.md`
 
-- [ ] Inventory every screen state: loading, empty, success, retryable error, terminal error, unauthorized/session-expired, wrong network, quote expired, no wallet, and narrow/mobile layout. Add an explicit fixture and assertion for each.
-- [ ] Apply one coherent high-contrast dark hierarchy, spacing scale, typography scale, data-table behavior, dialogs, focus rings, and responsive breakpoints. Do not redesign business flows.
-- [ ] Add automated keyboard/focus tests: dialog trap/return, skip link, route heading focus, error-summary focus, visible focus, Escape behavior, and no inaccessible color-only state.
-- [ ] Test reduced motion, 200% zoom, 320 CSS-pixel width, slow API, aborted API, duplicate clicks, stale poll response, wallet account change, and session expiry mid-flow.
-- [ ] Run the complete mocked flow: register/login→create→quote→fund→ready→create repo→storage/top-up→invite→accept→role change→logout/login.
-- [ ] Record exact commands, browser version, fixture contract hash, screenshots for key states, and limitations. State clearly that no real API/wallet/network was tested.
-- [ ] Gate all frontend checks with zero console errors/unhandled rejections.
-- [ ] Commit: `test(dashboard): verify mocked user journeys`
+- [x] Inventory every screen state: loading, empty, success, retryable error, terminal error, unauthorized/session-expired, wrong network, quote expired, no wallet, and narrow/mobile layout. Add an explicit fixture and assertion for each.
+- [x] Apply one coherent high-contrast dark hierarchy, spacing scale, typography scale, data-table behavior, dialogs, focus rings, and responsive breakpoints. Do not redesign business flows.
+- [x] Add automated keyboard/focus tests: dialog trap/return, skip link, route heading focus, error-summary focus, visible focus, Escape behavior, and no inaccessible color-only state.
+- [x] Test reduced motion, 200% reflow, 320 CSS-pixel width, slow API, aborted API, duplicate clicks, stale poll response, wallet account change, and session expiry mid-flow.
+- [x] Run the complete mocked flow: register/login→create→quote→fund→ready→create repo→storage/top-up→invite→accept→role change→logout/login.
+- [x] Record exact commands, browser version, fixture contract hash, screenshots for key states, and limitations. State clearly that no real API/wallet/network was tested.
+- [x] Gate all frontend checks with zero console errors/unhandled rejections.
+- [x] Commit: `test(dashboard): verify mocked user journeys`
 
 ---
 

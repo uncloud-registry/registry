@@ -111,12 +111,16 @@ export default function Home() {
       setAcceptToken(null);
     }
     window.history.pushState({}, "", path);
+    const token = captureInviteTokenAtRouteBoundary();
+    if (token !== null) setAcceptToken(token);
     setRoute(parseRoute(window.location.pathname));
   }, []);
 
   useEffect(() => {
     const sync = () => {
       authAttempt.current += 1;
+      const token = captureInviteTokenAtRouteBoundary();
+      if (token !== null) setAcceptToken(token);
       if (window.location.pathname !== "/accept" && !preservesInviteBoundary(window.location.href)) {
         boundaryInviteToken = null;
         setAcceptToken(null);
@@ -354,10 +358,10 @@ export default function Home() {
 
   return (
     <>
-      <a className="skip-link" href="#main-content">
+      <a className="skip-link" data-testid="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <main id="main-content">
+      <main id="main-content" tabIndex={-1}>
         <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>
         <section data-testid="session-state" data-session-status={status}>
           {status === "authenticated" && user ? (

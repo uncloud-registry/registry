@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
+import { inviteAcceptResult, mainnetChain, memberList, registryList, stampList } from "../lib/api/fixtures";
 
 const origin = "http://127.0.0.1:4318";
 const sessionFixture = JSON.parse(
@@ -68,6 +69,21 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
       body: JSON.stringify(registryDetailFor(7)),
     });
   });
+  await page.route("**/api/v1/chain", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(mainnetChain) }),
+  );
+  await page.route("**/api/v1/registries/7/members", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...memberList, registryId: 7 }) }),
+  );
+  await page.route("**/api/v1/registries/7/stamps", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...stampList, registryId: 7 }) }),
+  );
+  await page.route("**/api/v1/registries", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(registryList) }),
+  );
+  await page.route("**/api/v1/invites/accept", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(inviteAcceptResult) }),
+  );
 
   await page.goto("/");
   await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
@@ -84,11 +100,13 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await expect(page.getByTestId("route-login")).toBeVisible();
 
   await navigate("/registries/7/members");
-  await expect(page.getByTestId("route-registry-members")).toContainText("7");
-  await expect.poll(() => registryFetches).toBe(1);
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("Registry 7");
+  await expect(page.getByTestId("member-table")).toBeVisible();
+  await expect.poll(() => registryFetches).toBe(2);
 
   await page.goto("/registries/7/members/");
-  await expect(page.getByTestId("route-registry-members")).toContainText("7");
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("Registry 7");
+  await expect(page.getByTestId("member-table")).toBeVisible();
   await expect(page.locator('[data-testid="registry-shell"] h1')).toBeFocused();
   const trailingSlashRoutes = ["/login/", "/register/", "/registries/", "/accept/"];
   for (const path of trailingSlashRoutes) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ApiClient } from "../../lib/api/client";
 import type { Member, Role } from "../../lib/api/types";
 import { Dialog } from "../ui/Dialog";
@@ -18,10 +18,13 @@ export function RoleDialog({ registryId, member, client, onClose, onOptimistic, 
   const [role, setRole] = useState<Role>(member.role);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitInFlight = useRef(false);
 
   async function submit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
+    if (submitInFlight.current) return;
     if (member.isOwner || role === member.role) { onClose(); return; }
+    submitInFlight.current = true;
     setPending(true); setError(null); onOptimistic(member.id, role);
     try {
       const result = await client.call("updateMemberRole", {
@@ -32,7 +35,7 @@ export function RoleDialog({ registryId, member, client, onClose, onOptimistic, 
     } catch {
       setError("We couldn't update this member's role. The server state was restored.");
       onFailure(member.id);
-    } finally { setPending(false); }
+    } finally { submitInFlight.current = false; setPending(false); }
   }
 
   return <Dialog labelledBy="role-dialog-title" onClose={onClose} pending={pending}>
