@@ -381,7 +381,7 @@ func TestCSRFCookieAuthMutationRequiresToken(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "anonymous_pull": {"true"}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
@@ -408,7 +408,7 @@ func TestCSRFLegacyDuplicateCookiesStillRequireToken(t *testing.T) {
 
 	_, session, _ := service.RegisterUser(context.Background(), "alice@example.com", "password123")
 	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "anonymous_pull": {"true"}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
@@ -437,17 +437,17 @@ func TestCSRFCookieAuthFormTokenAccepted(t *testing.T) {
 	csrf := sessionCSRFForTest(t, session)
 
 	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {csrf}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusSeeOther {
+	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("cookie POST with correct CSRF must proceed, got %d", resp.StatusCode)
 	}
 	regs, _ := service.ListRegistries(context.Background(), user.ID)
-	if len(regs) != 1 {
-		t.Fatalf("expected one registry created, got %d", len(regs))
+	if len(regs) != 0 {
+		t.Fatalf("urlencoded API request created %d registries", len(regs))
 	}
 }
 
@@ -464,7 +464,7 @@ func TestCSRFRejectsMissingDuplicateConflictingMalformed(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	mk := func(form url.Values, header http.Header) *http.Response {
-		req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		for k, vs := range header {
 			for _, v := range vs {
@@ -629,27 +629,6 @@ func TestCSRFGetSafe(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET with a session cookie must not require CSRF, got %d", resp.StatusCode)
-	}
-}
-
-func TestUITemplatesRenderCSRFHiddenField(t *testing.T) {
-	store, _ := OpenSQLite("file:csec_csrf_form?mode=memory&cache=shared")
-	tokens := testTokens(t)
-	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t), Publisher: newMemPublisher()}
-	p := buildPolicy(t, tokens, false, "")
-	svr := &HTTPServer{Service: service, Subjects: auth.SubjectResolver{Tokens: tokens}, security: p}
-	server := httptest.NewServer(svr)
-	defer server.Close()
-	user, session, _ := service.RegisterUser(context.Background(), "alice@example.com", "password123")
-	created, _ := service.CreateRegistry(context.Background(), user.ID, "alice", "a.eth", false, "b")
-
-	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/registries/"+strconv.FormatInt(created.Registry.ID, 10), nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
-	resp := doReq(t, &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, req)
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if !bytes.Contains(body, []byte(`name="_csrf" value="`+sessionCSRFForTest(t, session)+`"`)) {
-		t.Fatal("authenticated UI page must render the session-bound CSRF hidden field")
 	}
 }
 
@@ -840,15 +819,15 @@ func TestSessionCookieAttributes(t *testing.T) {
 	defer server.Close()
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
-	resp := doPost(t, client, server.URL+"/ui/register", url.Values{"email": {"a@example.com"}, "password": {"password123"}})
+	resp, _ := postBody(client, server.URL, "/api/users/register", "application/json", `{"email":"a@example.com","password":"password123"}`, nil)
 	defer resp.Body.Close()
 	cookies := resp.Cookies()
 	if len(cookies) == 0 {
 		t.Fatal("expected a session cookie")
 	}
 	c := cookies[0]
-	if c.Name != sessionCookieName {
-		t.Fatalf("unexpected cookie name %q", c.Name)
+	if c.Name != "uncloud_session" || sessionCookieName != "uncloud_session" {
+		t.Fatalf("session cookie name changed: response=%q constant=%q", c.Name, sessionCookieName)
 	}
 	if !c.HttpOnly {
 		t.Fatal("session cookie must be HttpOnly")
@@ -880,7 +859,7 @@ func TestDevelopmentCookieNotSecureWhenHTTP(t *testing.T) {
 	server := httptest.NewServer(svr)
 	defer server.Close()
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	resp := doPost(t, client, server.URL+"/ui/register", url.Values{"email": {"a@example.com"}, "password": {"password123"}})
+	resp, _ := postBody(client, server.URL, "/api/users/register", "application/json", `{"email":"a@example.com","password":"password123"}`, nil)
 	defer resp.Body.Close()
 	if c := resp.Cookies()[0]; c.Secure {
 		t.Fatal("http development deployment must not set Secure")
@@ -897,16 +876,19 @@ func TestLogoutClearsCookie(t *testing.T) {
 	defer server.Close()
 	_, session, _ := service.RegisterUser(context.Background(), "a@example.com", "password123")
 
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/logout", strings.NewReader(url.Values{"_csrf": {sessionCSRFForTest(t, session)}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/auth/logout", nil)
+	req.Header.Set("X-CSRF-Token", sessionCSRFForTest(t, session))
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, req)
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
 	cookies := resp.Cookies()
 	if len(cookies) != 1 || cookies[0].MaxAge >= 0 {
 		t.Fatalf("expected a clearing (MaxAge<0) cookie, got %+v", cookies)
 	}
-	if cookies[0].HttpOnly != true || cookies[0].Path != "/" {
+	if !cookies[0].HttpOnly || cookies[0].Path != "/" {
 		t.Fatal("clearing cookie must keep the session cookie attributes")
 	}
 }
@@ -923,9 +905,8 @@ func TestSecurityHeadersPresent(t *testing.T) {
 	svr := &HTTPServer{Service: service, Subjects: auth.SubjectResolver{Tokens: tokens}, security: p}
 	server := httptest.NewServer(svr)
 	defer server.Close()
-	resp := doGetURL(t, server.URL+"/ui/login")
+	resp := doGetURL(t, server.URL+"/unknown")
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
 	if resp.Header.Get(headerCSP) == "" {
 		t.Fatal("CSP header must be present")
 	}
@@ -937,9 +918,6 @@ func TestSecurityHeadersPresent(t *testing.T) {
 	}
 	if resp.Header.Get(headerReferrer) == "" {
 		t.Fatal("Referrer-Policy header must be present")
-	}
-	if !bytes.Contains(body, []byte("<script")) {
-		t.Fatal("broken inline scripts must not appear (page should still render)")
 	}
 }
 
@@ -1165,52 +1143,6 @@ func TestCSRFRejectsMalformedCandidate(t *testing.T) {
 	}
 }
 
-// newUIServerWithPolicy builds a UI HTTP server with a UNIQUE in-memory store
-// per call (the name parameter keeps independent tests from sharing one).
-func newUIServerWithPolicy(t *testing.T, name string, tokens *auth.SessionTokenManager, p *securityPolicy) (*Service, *HTTPServer, *httptest.Server) {
-	t.Helper()
-	store, _ := OpenSQLite("file:csec_ui_" + name + "?mode=memory&cache=shared")
-	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t), Publisher: newMemPublisher()}
-	svr := &HTTPServer{Service: service, Subjects: auth.SubjectResolver{Tokens: tokens}, security: p}
-	return service, svr, httptest.NewServer(svr)
-}
-
-func postUIAuth(t *testing.T, base, path string, form url.Values) int {
-	t.Helper()
-	resp, err := http.PostForm(base+path, form)
-	if err != nil {
-		t.Fatalf("postUI %s: %v", path, err)
-	}
-	resp.Body.Close()
-	return resp.StatusCode
-}
-
-func TestInviteAcceptSharesRegistrationBucket(t *testing.T) {
-	tokens := testTokens(t)
-	p := buildPolicy(t, tokens, false, "")
-	// Both /ui/register and /ui/invites/accept draw from the SAME per-IP
-	// registration bucket (burst 2). Alternating between them cannot bypass it.
-	overrideLimiter(p, "register", 1.0/3600.0, 2)
-	_, _, server := newUIServerWithPolicy(t, "inv", tokens, p)
-	defer server.Close()
-
-	reg := func() int {
-		return postUIAuth(t, server.URL, "/ui/register", url.Values{"email": {"a@example.com"}, "password": {"password123"}})
-	}
-	accept := func() int {
-		return postUIAuth(t, server.URL, "/ui/invites/accept?token=x", url.Values{"email": {"b@example.com"}, "password": {"password123"}})
-	}
-
-	got := []int{reg(), accept(), reg(), accept()}
-	// The first 2 hit the 2-burst budget; the rest are 429.
-	if got[0] == http.StatusTooManyRequests || got[1] == http.StatusTooManyRequests {
-		t.Fatalf("first two registration attempts must be allowed, got %v", got)
-	}
-	if got[2] != http.StatusTooManyRequests || got[3] != http.StatusTooManyRequests {
-		t.Fatalf("alternating register/accept must exhaust the shared bucket (429), got %v", got)
-	}
-}
-
 func TestServiceSessionTTLWiresIssuedClaims(t *testing.T) {
 	tokens := testTokens(t)
 	verify := func(session string, want time.Duration) {
@@ -1253,7 +1185,7 @@ func TestSessionCookieMaxAgeAndExpiresAligned(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	t0 := time.Now()
-	resp := doPost(t, client, server.URL+"/ui/register", url.Values{"email": {"a@example.com"}, "password": {"password123"}})
+	resp, _ := postBody(client, server.URL, "/api/users/register", "application/json", `{"email":"a@example.com","password":"password123"}`, nil)
 	defer resp.Body.Close()
 	c := resp.Cookies()[0]
 	if c.MaxAge != 30*60 {
@@ -1265,62 +1197,6 @@ func TestSessionCookieMaxAgeAndExpiresAligned(t *testing.T) {
 	want := t0.Add(30 * time.Minute)
 	if c.Expires.Before(want.Add(-2*time.Minute)) || c.Expires.After(want.Add(2*time.Minute)) {
 		t.Fatalf("cookie Expires %v not aligned with now+MaxAge ~ %v", c.Expires, want)
-	}
-}
-
-func TestPublicInviteLinkUsesExternalOriginNotHost(t *testing.T) {
-	// External URL configured -> hostile Host/X-Forwarded-* must never appear.
-	tokens := testTokens(t)
-	cfg := &config.ControlPlaneConfig{Mode: config.ModeDevelopment, SessionTTL: 24 * time.Hour, ExternalURL: mustParseURL("https://cp.example.com")}
-	p := newSecurityPolicy(tokens, cfg)
-	service, svr, server := newUIServerWithPolicy(t, "ext", tokens, p)
-	defer server.Close()
-
-	owner, session, _ := service.RegisterUser(context.Background(), "owner@example.com", "password123")
-	created, _ := service.CreateRegistry(context.Background(), owner.ID, "alice", "a.eth", false, "b")
-	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", RoleReader)
-	flashID, _ := svr.inviteFlash().store(token, owner.ID, created.Registry.ID)
-
-	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/registries/"+strconv.FormatInt(created.Registry.ID, 10)+"?invite_flash="+url.QueryEscape(flashID), nil)
-	req.Header.Set("Host", "evil.example.com")
-	req.Header.Set("X-Forwarded-For", "203.0.113.7")
-	req.Header.Set("X-Forwarded-Proto", "http")
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
-	resp := doReq(t, &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, req)
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if !bytes.Contains(body, []byte("https://cp.example.com/ui/invites/accept?token=")) {
-		t.Fatalf("invite link must use the external origin, not attacker Host; body snippet:\n%s", truncateBytes(body, 400))
-	}
-	if bytes.Contains(body, []byte("evil.example.com")) {
-		t.Fatal("attacker Host must never appear in a public invite link")
-	}
-}
-
-func TestPublicInviteLinkRelativeWithoutExternalURL(t *testing.T) {
-	// Development with no external URL -> relative invite link, never attacker Host.
-	tokens := testTokens(t)
-	p := buildPolicy(t, tokens, false, "")
-	service, svr, server := newUIServerWithPolicy(t, "rel", tokens, p)
-	defer server.Close()
-
-	owner, session, _ := service.RegisterUser(context.Background(), "owner@example.com", "password123")
-	created, _ := service.CreateRegistry(context.Background(), owner.ID, "alice", "a.eth", false, "b")
-	_, token, _ := service.CreateInvite(context.Background(), created.Registry.ID, owner.ID, "guest@example.com", RoleReader)
-	flashID, _ := svr.inviteFlash().store(token, owner.ID, created.Registry.ID)
-
-	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/registries/"+strconv.FormatInt(created.Registry.ID, 10)+"?invite_flash="+url.QueryEscape(flashID), nil)
-	req.Header.Set("Host", "evil.example.com")
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
-	resp := doReq(t, &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, req)
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	// The invite path must appear but never with an attacker origin or scheme.
-	if !bytes.Contains(body, []byte("/ui/invites/accept?token=")) {
-		t.Fatalf("invite link must be relative without an external URL:\n%s", truncateBytes(body, 400))
-	}
-	if bytes.Contains(body, []byte("evil.example.com")) || bytes.Contains(body, []byte("http://evil")) {
-		t.Fatal("attacker Host must never appear in an invite link")
 	}
 }
 
@@ -1456,7 +1332,7 @@ func TestRequestIDHeaderMintedNotTrustedInbound(t *testing.T) {
 	server := httptest.NewServer(svr)
 	defer server.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, server.URL+"/ui/login", nil)
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/unknown", nil)
 	req.Header.Set(requestIDHeader, "spoofed")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

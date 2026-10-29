@@ -30,7 +30,7 @@ const EXPECTED_MOCK_FAILURE_PATHS = new Set([
   "/api/v1/registries",
   "/api/auth/login",
   "/api/users/register",
-  "/ui/logout",
+  "/api/auth/logout",
 ]);
 
 function isExpectedMockFailure(message: ConsoleMessage): boolean {
@@ -94,7 +94,7 @@ test("signs in with a safe return target, lists registries, and logs out", async
     authenticated = true;
     return json(route, 200, { user: sessionFixture.sessionUser, token: "session-token" });
   });
-  await page.route("**/ui/logout", (route) => {
+  await page.route("**/api/auth/logout", (route) => {
     authenticated = false;
     return route.fulfill({ status: 204, body: "" });
   });
@@ -327,7 +327,7 @@ test("retains the session and shows an accessible failure when logout is rejecte
 
   await page.route("**/api/v1/session", (route) => json(route, 200, sessionFixture.authenticatedSession));
   await page.route("**/api/v1/registries", (route) => json(route, 200, registriesFixture.registryList));
-  await page.route("**/ui/logout", (route) =>
+  await page.route("**/api/auth/logout", (route) =>
     json(route, 500, { error: { code: "internal", message: "down", retryable: true } }),
   );
 

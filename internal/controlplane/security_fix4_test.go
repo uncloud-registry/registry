@@ -19,7 +19,7 @@ import (
 //
 // The round-3 media-type gate rejected an absent/empty Content-Type with 415
 // because mime.ParseMediaType("") errors. That is the blanket-415 regression
-// this round closes: a request with NO Content-Type (a bodyless POST /ui/logout,
+// this round closes: a request with NO Content-Type (a bodyless POST to logout,
 // a JSON login/register body sent without a header, or an unknown unsafe route)
 // is a legitimate, common request and must reach routing/CSRF/handler. Only a
 // PRESENT value must parse canonically and be non-multipart; ambiguity (multiple
@@ -40,9 +40,7 @@ func doDirect(t *testing.T, p *securityPolicy, service *Service, tokens *auth.Se
 }
 
 func TestAbsentContentTypeBodylessLogoutClearsCookie(t *testing.T) {
-	// A bodyless POST /ui/logout with a valid cookie and the correct CSRF
-	// header and NO Content-Type must execute (303) and clear the cookie —
-	// never a blanket 415.
+	// A bodyless logout with no Content-Type must execute, never a blanket 415.
 	store, _ := OpenSQLite("file:csec_fix4_logout?mode=memory&cache=shared")
 	tokens := testTokens(t)
 	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t), Publisher: newMemPublisher()}
@@ -50,13 +48,13 @@ func TestAbsentContentTypeBodylessLogoutClearsCookie(t *testing.T) {
 	_, session, _ := service.RegisterUser(context.Background(), "alice@example.com", "password123")
 	csrf := sessionCSRFForTest(t, session)
 
-	req := httptest.NewRequest(http.MethodPost, "/ui/logout", nil) // bodyless, NO Content-Type
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil) // bodyless, NO Content-Type
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	req.Header.Set("X-CSRF-Token", csrf)
 	rec := doDirect(t, p, service, tokens, req)
 
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("bodyless logout with no Content-Type must proceed (303), got %d", rec.Code)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("bodyless logout with no Content-Type must proceed (204), got %d", rec.Code)
 	}
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 || cookies[0].MaxAge >= 0 {
@@ -75,13 +73,13 @@ func TestBlankContentTypeTreatedAsAbsent(t *testing.T) {
 	csrf := sessionCSRFForTest(t, session)
 
 	for _, ct := range []string{"   ", "\t", ""} {
-		req := httptest.NewRequest(http.MethodPost, "/ui/logout", nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 		req.Header.Set("X-CSRF-Token", csrf)
 		req.Header.Set("Content-Type", ct)
 		rec := doDirect(t, p, service, tokens, req)
-		if rec.Code != http.StatusSeeOther {
-			t.Errorf("Content-Type %q (blank) must be treated as absent: logout proceeds (303), got %d", ct, rec.Code)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("Content-Type %q (blank) must be treated as absent: logout proceeds (204), got %d", ct, rec.Code)
 			continue
 		}
 		if cookies := rec.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge >= 0 {
@@ -252,9 +250,8 @@ func TestOversizedBodyDominatesAnyContentTypeState(t *testing.T) {
 	}
 }
 
-// Guard: the standard urlencoded form POST (with Content-Type and a form CSRF)
-// must still work after the gate change — one canonical form value parses and
-// proceeds, exactly as round 3 established.
+// Guard: a canonical urlencoded POST with form CSRF passes the media/CSRF
+// gates, then the surviving JSON API rejects its non-JSON body.
 func TestCanonicalUrlencodedFormStillProceeds(t *testing.T) {
 	store, _ := OpenSQLite("file:csec_fix4_form?mode=memory&cache=shared")
 	tokens := testTokens(t)
@@ -264,14 +261,14 @@ func TestCanonicalUrlencodedFormStillProceeds(t *testing.T) {
 	csrf := sessionCSRFForTest(t, session)
 
 	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {csrf}}
-	req := httptest.NewRequest(http.MethodPost, "/ui/registries/new", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/api/registries", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	rec := doDirect(t, p, service, tokens, req)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("canonical urlencoded form must proceed (303), got %d", rec.Code)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("canonical urlencoded form must reach JSON decoding (400), got %d", rec.Code)
 	}
-	if regs, _ := service.ListRegistries(context.Background(), 1); len(regs) != 1 {
-		t.Fatalf("expected one registry created, got %d", len(regs))
+	if regs, _ := service.ListRegistries(context.Background(), 1); len(regs) != 0 {
+		t.Fatalf("urlencoded API request created %d registries", len(regs))
 	}
 }

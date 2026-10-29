@@ -147,8 +147,8 @@ func NewPublicInvite(invite Invite) PublicInvite {
 	}
 }
 
-// PublicRegistryDashboard is the UI view-model for the registry settings page.
-// It carries public DTOs only so persistence records never reach the template.
+// PublicRegistryDashboard is the public view-model for registry settings.
+// It carries public DTOs only so persistence records never cross the API boundary.
 type PublicRegistryDashboard struct {
 	Registry    PublicRegistry     `json:"registry"`
 	Memberships []PublicMembership `json:"memberships"`

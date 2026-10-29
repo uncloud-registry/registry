@@ -32,7 +32,7 @@ import (
 // (a shared dsn would collide on the second RegisterUser with the same email).
 var uniStoreSeq atomic.Uint64
 
-// unicodeWSLogout runs a real bodyless authenticated POST /ui/logout carrying
+// unicodeWSLogout runs a real bodyless authenticated logout carrying
 // the given Content-Type header value through the REAL wrap() middleware path
 // (doDirect -> HTTPServer.ServeHTTP), asserts it is rejected 415 (the
 // Unicode-whitespace bytes are PRESENT/malformed, so the handler never runs),
@@ -48,7 +48,7 @@ func unicodeWSLogout(t *testing.T, ct string) {
 	_, session, _ := service.RegisterUser(context.Background(), "uni@example.com", "password123")
 	csrf := sessionCSRFForTest(t, session)
 
-	req := httptest.NewRequest(http.MethodPost, "/ui/logout", nil) // bodyless
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil) // bodyless
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("Content-Type", ct)
@@ -114,18 +114,18 @@ func TestASCIIOWSOnlyContentTypeStillAbsent(t *testing.T) {
 		}
 	}
 
-	// Real path: ASCII OWS-only bodyless logout still clears the cookie (303).
+	// Real path: ASCII OWS-only bodyless logout still clears the cookie.
 	store, _ := OpenSQLite("file:csec_fix5_ascii?mode=memory&cache=shared")
 	tokens := testTokens(t)
 	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", Publisher: newMemPublisher()}
 	p := buildPolicy(t, tokens, false, "")
 	_, session, _ := service.RegisterUser(context.Background(), "a@example.com", "password123")
 	csrf := sessionCSRFForTest(t, session)
-	req := httptest.NewRequest(http.MethodPost, "/ui/logout", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	req.Header.Set("X-CSRF-Token", csrf)
 	req.Header.Set("Content-Type", "\t ")
-	if rec := doDirect(t, p, service, tokens, req); rec.Code != http.StatusSeeOther {
-		t.Fatalf("ASCII OWS-only logout must still proceed (303), got %d", rec.Code)
+	if rec := doDirect(t, p, service, tokens, req); rec.Code != http.StatusNoContent {
+		t.Fatalf("ASCII OWS-only logout must proceed (204), got %d", rec.Code)
 	}
 }

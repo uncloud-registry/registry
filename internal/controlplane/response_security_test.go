@@ -3,7 +3,6 @@ package controlplane
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -16,8 +15,8 @@ import (
 
 const knownRegistryPrivateKey = "surveillance-ciphertext-0123456789abcdef"
 
-// TestPublicResponsesDoNotExposeSecrets drives the real HTTP API and UI render
-// boundaries against secret names and deterministic secret values. RED reference:
+// TestPublicResponsesDoNotExposeSecrets drives real HTTP API boundaries against
+// secret names and deterministic secret values. RED reference:
 // Task 1 deferred this test so Task 3 could observe it failing before the fix.
 func TestPublicResponsesDoNotExposeSecrets(t *testing.T) {
 	t.Parallel()
@@ -88,17 +87,6 @@ func TestPublicResponsesDoNotExposeSecrets(t *testing.T) {
 	assertNoSecretField(t, listBody,
 		[]byte(knownRegistryPrivateKey), []byte("EncryptedFeedPrivateKey"), []byte("encryptedFeedPrivateKey"))
 
-	// UI registries dashboard: secret must not survive template rendering.
-	uiListBody := getWithCookie(t, client, server.URL, "/ui/registries", aliceSession)
-	assertNoSecretField(t, uiListBody, []byte(knownRegistryPrivateKey), []byte("EncryptedFeedPrivateKey"))
-
-	// UI registry detail: secret must not render, memberships (public boundary) must.
-	uiDetailBody := getWithCookie(t, client, server.URL, "/ui/registries/"+strconv.FormatInt(created.ID, 10), aliceSession)
-	assertNoSecretField(t, uiDetailBody, []byte(knownRegistryPrivateKey), []byte("EncryptedFeedPrivateKey"))
-	if !bytes.Contains(uiDetailBody, []byte("alice@example.com")) {
-		t.Fatalf("expected member email rendered in detail page (public boundary), body: %s", uiDetailBody)
-	}
-
 	// API invite create: one-time raw token in its own field, digest never.
 	inviteBody := postJSON(t, client, server.URL, "/api/registries/"+strconv.FormatInt(created.ID, 10)+"/invites",
 		map[string]any{"email": "bob@example.com", "canPull": true, "canPush": true}, aliceSession)
@@ -123,85 +111,6 @@ func TestPublicResponsesDoNotExposeSecrets(t *testing.T) {
 	acceptBody := postJSON(t, client, server.URL, "/api/invites/accept",
 		map[string]string{"token": rawToken}, bobSession)
 	assertNoSecretField(t, acceptBody, []byte("TokenHash"), []byte("tokenHash"), []byte("TokenDigest"), []byte("tokenDigest"))
-}
-
-// TestUIRegistryDetailDoesNotReconstructInviteToken proves the one-time raw
-// invite token is exposed exactly once (in the invite-creation response) and is
-// never reconstructed from the persisted TokenHash on any subsequent registry
-// detail request. The detail page must render pending-invite public metadata
-// (email/permissions/status) but no reusable accept link or token.
-func TestUIRegistryDetailDoesNotReconstructInviteToken(t *testing.T) {
-	t.Parallel()
-
-	store, err := OpenSQLite("file:controlplane_invboundary_test?mode=memory&cache=shared")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	tokens := newTestSessionManager(t)
-	service := &Service{Store: store, Tokens: tokens, RegistryDomain: "uncloud-registry.com", FeedKeys: newTestFeedKeyCipher(t), Publisher: newMemPublisher()}
-	server := httptest.NewServer(NewHTTPServer(service, auth.SubjectResolver{Tokens: tokens}))
-	defer server.Close()
-	client := &http.Client{
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	}
-
-	if _, _, err := service.RegisterUser(context.Background(), "alice@example.com", "password123"); err != nil {
-		t.Fatalf("register alice: %v", err)
-	}
-	alice, aliceSession, err := service.Login(context.Background(), "alice@example.com", "password123")
-	if err != nil {
-		t.Fatalf("login alice: %v", err)
-	}
-
-	created, err := store.CreateRegistry(context.Background(), Registry{
-		Slug: "alice", Host: "alice.uncloud-registry.com", ENSName: "alice.eth",
-		OwnerUserID: alice.ID, FeedOwnerAddress: "0xfeed", DefaultStampBatchID: "batch-1",
-		AnonymousPull: false,
-	}, nil, nil)
-	if err != nil {
-		t.Fatalf("create registry: %v", err)
-	}
-	if _, err := store.CreateMembership(context.Background(), Membership{
-		RegistryID: created.ID, UserID: alice.ID, Role: "owner", CanPull: true, CanPush: true,
-	}); err != nil {
-		t.Fatalf("create membership: %v", err)
-	}
-
-	// Create an invite through the API boundary and capture the separate one-time raw token.
-	inviteBody := postJSON(t, client, server.URL, "/api/registries/"+strconv.FormatInt(created.ID, 10)+"/invites",
-		map[string]any{"email": "bob@example.com", "canPull": true, "canPush": true}, aliceSession)
-	var invited map[string]any
-	if err := json.Unmarshal(inviteBody, &invited); err != nil {
-		t.Fatalf("decode invite response: %v", err)
-	}
-	rawToken, _ := invited["token"].(string)
-	if rawToken == "" {
-		t.Fatalf("expected one-time raw token in creation response, body: %s", inviteBody)
-	}
-
-	// Persisted TokenDigest is the one-way SHA-256 of the raw token; capture it
-	// from the store. It is exactly 32 bytes and can never be reversed into the
-	// token.
-	pending, err := store.ListInvitesForRegistry(context.Background(), created.ID)
-	if err != nil || len(pending) == 0 {
-		t.Fatalf("no persisted invite found: %v", err)
-	}
-	persistedDigest := pending[0].TokenDigest
-	if len(persistedDigest) != 32 || !bytes.Equal(persistedDigest, DigestInviteToken(rawToken)) {
-		t.Fatalf("expected persisted digest to be SHA-256(raw token), got %x", persistedDigest)
-	}
-	digestHex := hex.EncodeToString(persistedDigest)
-
-	// Request the registry-detail UI and prove the one-time token is not re-exposed.
-	detailBody := getWithCookie(t, client, server.URL, "/ui/registries/"+strconv.FormatInt(created.ID, 10), aliceSession)
-	assertNoSecretField(t, detailBody, []byte(rawToken), []byte(digestHex), []byte("/ui/invites/accept?token="), []byte("token="), []byte("Copy invite link"))
-	// Pending-invite public metadata must remain visible.
-	if !bytes.Contains(detailBody, []byte("bob@example.com")) {
-		t.Fatalf("expected pending invite email visible in detail page, body: %s", detailBody)
-	}
-	if !bytes.Contains(detailBody, []byte("Read &#43; Write")) {
-		t.Fatalf("expected pending invite permissions visible in detail page, body: %s", detailBody)
-	}
 }
 
 func postJSON(t *testing.T, client *http.Client, base string, path string, body any, bearer string) []byte {
@@ -240,16 +149,6 @@ func getWithAuth(t *testing.T, client *http.Client, base string, path string, be
 		t.Fatalf("new request: %v", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
-	return doGet(t, client, req, path)
-}
-
-func getWithCookie(t *testing.T, client *http.Client, base string, path string, session string) []byte {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, base+path, nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	return doGet(t, client, req, path)
 }
 

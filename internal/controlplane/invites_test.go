@@ -3766,12 +3766,9 @@ func TestAPIInviteAcceptGenericFailures(t *testing.T) {
 	}
 }
 
-// TestUIRevokeAndPendingList renders the detail page pending-invite list
-// (recipient, permissions, state, expiry, revoke control — never a token or
-// digest) and drives the UI revocation flow end-to-end: the revoked invite
-// disappears from the list, the accept page becomes a generic 404, and a
-// non-owner revoke is a generic redirect with no ownership signal.
-func TestUIRevokeAndPendingList(t *testing.T) {
+// TestRetiredUIInviteRoutesDoNotMutate proves historical invite routes remain
+// unknown and cannot reveal or revoke an invite.
+func TestRetiredUIInviteRoutesDoNotMutate(t *testing.T) {
 	t.Parallel()
 
 	store, service := newInviteTestService(t, "controlplane_invite_ui_revoke_test")
@@ -3808,28 +3805,22 @@ func TestUIRevokeAndPendingList(t *testing.T) {
 
 	detailPath := "/ui/registries/" + strconv.FormatInt(created.Registry.ID, 10)
 
-	// 1. Detail page: pending row shows recipient, permissions, status, expiry,
-	//    and a revoke form — but never the raw token, digest, or accept link.
+	// The retired detail route is an ordinary 404 and leaks no credential.
 	detail := getRaw(t, client, server.URL, detailPath, aliceSession)
-	if detail.status != http.StatusOK {
+	if detail.status != http.StatusNotFound {
 		t.Fatalf("detail status: %d", detail.status)
 	}
-	for _, want := range []string{"carol@example.com", "Write", "pending", "Expires (UTC)", "/invites/" + strconv.FormatInt(invite.ID, 10) + "/revoke", "Revoke"} {
-		if !bytes.Contains(detail.body, []byte(want)) {
-			t.Fatalf("detail page missing %q: %s", want, detail.body)
-		}
-	}
-	for _, leak := range [][]byte{[]byte(token), []byte(digestHex), []byte("/ui/invites/accept")} {
+	for _, leak := range [][]byte{[]byte(token), []byte(digestHex), []byte("carol@example.com")} {
 		if bytes.Contains(detail.body, leak) {
 			t.Fatalf("detail page leaks invite credential %q", leak)
 		}
 	}
 
-	// 2. A NON-owner (plain member) revoke is a generic redirect: no signal.
+	// Neither a member nor the owner can mutate through the retired route.
 	revokePath := fmt.Sprintf("%s/invites/%d/revoke", detailPath, invite.ID)
 	status, location, body := postForm(t, client, server.URL, revokePath, url.Values{}, bobSession)
-	if status != http.StatusSeeOther {
-		t.Fatalf("non-owner revoke must redirect generically, got %d body=%s", status, body)
+	if status != http.StatusNotFound {
+		t.Fatalf("non-owner retired revoke must be 404, got %d body=%s", status, body)
 	}
 	_ = location
 	invitesAfter, err := store.ListInvitesForRegistry(ctx, created.Registry.ID)
@@ -3837,23 +3828,22 @@ func TestUIRevokeAndPendingList(t *testing.T) {
 		t.Fatalf("non-owner revoke must not change state: %v %+v", err, invitesAfter)
 	}
 
-	// 3. Owner revokes via the UI form.
 	status, location, body = postForm(t, client, server.URL, revokePath, url.Values{}, aliceSession)
-	if status != http.StatusSeeOther || !strings.Contains(location, "invite_revoked=1") {
-		t.Fatalf("owner revoke must redirect with invite_revoked, got %d %s body=%s", status, location, body)
+	if status != http.StatusNotFound || location != "" {
+		t.Fatalf("owner retired revoke must be 404 without redirect, got %d %s body=%s", status, location, body)
 	}
 	invitesAfter, err = store.ListInvitesForRegistry(ctx, created.Registry.ID)
-	if err != nil || len(invitesAfter) != 1 || invitesAfter[0].Status != "revoked" {
-		t.Fatalf("owner revoke must revoke the invite: %v %+v", err, invitesAfter)
+	if err != nil || len(invitesAfter) != 1 || invitesAfter[0].Status != "pending" {
+		t.Fatalf("retired revoke route changed invite state: %v %+v", err, invitesAfter)
 	}
 
-	// 4. Detail page no longer lists it as pending.
+	// Re-reading the retired route remains a data-free 404.
 	detail = getRaw(t, client, server.URL, detailPath, aliceSession)
-	if bytes.Contains(detail.body, []byte("carol@example.com")) || !bytes.Contains(detail.body, []byte("No pending invites.")) {
-		t.Fatalf("revoked invite must leave the pending list: %s", detail.body)
+	if detail.status != http.StatusNotFound || bytes.Contains(detail.body, []byte("carol@example.com")) {
+		t.Fatalf("retired detail route exposed invite state: %d %s", detail.status, detail.body)
 	}
 
-	// 5. Accept page and API acceptance are generic 404s afterwards.
+	// The retired acceptance page is also an ordinary 404.
 	getResp, err := client.Get(server.URL + "/ui/invites/accept?token=" + url.QueryEscape(token))
 	if err != nil {
 		t.Fatalf("get accept page: %v", err)
@@ -3872,16 +3862,13 @@ func TestUIRevokeAndPendingList(t *testing.T) {
 	acceptBody, _ := io.ReadAll(acceptResp.Body)
 	acceptResp.Body.Close()
 	if acceptResp.StatusCode != http.StatusNotFound || !bytes.Contains(acceptBody, []byte("invite is not valid or has expired")) {
-		t.Fatalf("api accept after revoke must be generic 404, got %d %s", acceptResp.StatusCode, acceptBody)
+		t.Fatalf("recipient-mismatched API accept must remain generic 404, got %d %s", acceptResp.StatusCode, acceptBody)
 	}
 }
 
-// TestUIInviteAcceptRejectsWhitespacePaddedToken proves the UI passes the raw
-// token EXACTLY as received — no TrimSpace or any other mutation before the
-// strict canonical parse. Whitespace-padded query/form values are rejected
-// with the generic 404 on GET and POST, produce no membership and no state
-// change, and the exact token keeps working afterwards.
-func TestUIInviteAcceptRejectsWhitespacePaddedToken(t *testing.T) {
+// TestRetiredUIInviteAcceptDoesNotConsumeTokens proves historical acceptance
+// routes are data-free 404s and cannot consume even malformed token variants.
+func TestRetiredUIInviteAcceptDoesNotConsumeTokens(t *testing.T) {
 	t.Parallel()
 
 	store, service := newInviteTestService(t, "controlplane_invite_ui_ws_test")
@@ -3911,7 +3898,7 @@ func TestUIInviteAcceptRejectsWhitespacePaddedToken(t *testing.T) {
 	}
 	for i, p := range padded {
 		path := "/ui/invites/accept?token=" + url.QueryEscape(p)
-		// GET: generic 404, never a rendered acceptance page.
+		// GET and POST remain ordinary 404s.
 		resp, err := client.Get(server.URL + path)
 		if err != nil {
 			t.Fatalf("case %d: get: %v", i, err)
@@ -3924,7 +3911,7 @@ func TestUIInviteAcceptRejectsWhitespacePaddedToken(t *testing.T) {
 		if bytes.Contains(body, []byte(token)) {
 			t.Fatalf("case %d: 404 body leaks the token", i)
 		}
-		// POST (signed in): generic 404, no membership, no state change.
+
 		status, _, body := postForm(t, client, server.URL, path, url.Values{}, bobSession)
 		if status != http.StatusNotFound {
 			t.Fatalf("case %d: POST with padded token %q must 404, got %d", i, p, status)

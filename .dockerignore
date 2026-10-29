@@ -1,0 +1,8 @@
+dashboard/node_modules
+dashboard/.next
+dashboard/out
+dashboard/test-results
+**/*.test.ts
+**/*_test.go
+.git
+.git/**

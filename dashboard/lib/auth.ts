@@ -16,7 +16,7 @@ export type AuthMode = "login" | "register";
 export const AUTH_ENDPOINTS = {
   login: "/api/auth/login",
   register: "/api/users/register",
-  logout: "/ui/logout",
+  logout: "/api/auth/logout",
 } as const;
 
 export type AuthFailureKind =

@@ -369,6 +369,13 @@ func TestTopUpQuoteStartStatusAndForwardOnlyExpiry(t *testing.T) {
 	if op.State != "succeeded" || op.RegistryID != h.reg.ID || op.Kind != ChainOperationKindTopUp {
 		t.Fatalf("operation = %+v", op)
 	}
+	_, polled, err := svc.registryLifecycle(ctx, h.reg)
+	if err != nil {
+		t.Fatalf("registryLifecycle: %v", err)
+	}
+	if polled == nil || polled.ID != op.ID || polled.State != "succeeded" {
+		t.Fatalf("terminal top-up poll = %+v, want operation %d succeeded", polled, op.ID)
+	}
 	ops, err := h.store.ListChainOperationsForRegistry(ctx, h.reg.ID)
 	if err != nil {
 		t.Fatalf("list operations: %v", err)

@@ -12,7 +12,7 @@ import (
 // Invite tokens are single-use, recipient-bound credentials. The server
 // persists ONLY a one-way SHA-256 digest of the canonical raw token; the raw
 // token itself exists exactly twice: in the invite-creation response and in the
-// principal/registry-bound one-time UI flash page (see invite_flash.go). No
+// principal/registry-bound one-time dashboard flow. No
 // other path — listing, detail, restart, or error — can ever reconstruct it.
 //
 // Canonical token syntax is strict: exactly 24 random bytes encoded with

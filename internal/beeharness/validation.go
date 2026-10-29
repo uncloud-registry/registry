@@ -67,18 +67,21 @@ func stampBytes(r *http.Request) ([]byte, bool) {
 // validateStamp decodes raw, requires the configured batch, and requires the
 // recovered signer to be the configured owner for addr.
 func (s *Server) validateStamp(raw []byte, addr swarm.Address) (*postage.Stamp, bool) {
+	s.optsMu.RLock()
+	batchID, batchOwner := s.opts.BatchID, s.opts.BatchOwner
+	s.optsMu.RUnlock()
 	var st postage.Stamp
 	if err := st.UnmarshalBinary(raw); err != nil {
 		return nil, false
 	}
-	if !bytes.Equal(st.BatchID(), s.opts.BatchID[:]) {
+	if !bytes.Equal(st.BatchID(), batchID[:]) {
 		return nil, false
 	}
 	owner, err := postage.RecoverBatchOwner(addr, &st)
 	if err != nil {
 		return nil, false
 	}
-	if !bytes.Equal(owner, s.opts.BatchOwner.Bytes()) {
+	if !bytes.Equal(owner, batchOwner.Bytes()) {
 		return nil, false
 	}
 	return &st, true

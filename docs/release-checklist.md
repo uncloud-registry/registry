@@ -56,6 +56,14 @@ they must be re-run and recorded before a production sign-off.
 - [x] Task 4.10 race gates — the complete focused acceptance set passed five
       consecutive runs under `-race`; `go test ./... -race -count=1 -timeout
       60m` also passed.
+- [ ] `cd dashboard && npm ci && npm run build:embedded && npm run check:embedded` — the
+      export and embedded tree match byte-for-byte; run the focused dashboard
+      route/security tests and the local real-API Playwright suite.
+- [ ] Build `Dockerfile.controlplane` locally and confirm its pinned Node stage
+      regenerates the same embedded tree before the Go build.
+- [x] Task 5.8 Go template UI removal — legacy template routes/rendering,
+      template-only state, and UI-only tests removed after API/dashboard parity;
+      historical `/ui` paths return ordinary unknown/protected-path responses.
 - [ ] `bash scripts/e2e/compose-smoke.sh` — exit 0; reports the feed stage as an
       explicit SKIP (not asserted green) until a full node is present.
 - [ ] **(Phase 6)** `bash scripts/e2e/docker-roundtrip.sh` — real Docker push/pull

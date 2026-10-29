@@ -102,7 +102,7 @@ test("same-turn duplicate role mutation produces exactly one request", async ({ 
   const dialog = page.getByRole("dialog");
   await dialog.locator("select").selectOption("reader");
   const save = dialog.getByRole("button", { name: "Save role" });
-  await Promise.all([save.click(), save.click()]);
+  await save.evaluate((element) => { const button = element as HTMLButtonElement; button.click(); button.click(); });
   await expect(dialog).toBeHidden();
   expect(mutationCount).toBe(1);
   expect(pageErrors).toEqual([]);
@@ -184,7 +184,7 @@ test("wallet account changes become the active sender during the funding flow", 
   await page.route("**/api/v1/registries/42", (route) => body(route, 200, parsed("RegistryDetail", registries.registryDetail)));
   await page.route("**/api/v1/registries/42/quote", (route) => body(route, 200, parsed("RegistryQuote", quote.registryQuote)));
   await page.route("**/api/v1/registries/42/members", (route) => body(route, 200, parsed("MemberList", members.memberList)));
-  await page.route("**/api/v1/registries/42/stamps", (route) => body(route, 200, parsed("StampList", { stamps: [] })));
+  await page.route("**/api/v1/registries/42/stamps", (route) => body(route, 200, parsed("StampList", { registryId: 42, stamps: [] })));
   await page.route("**/api/v1/registries/42/repos", (route) => body(route, 200, parsed("RepositoryList", { registryId: 42, repositories: [] })));
   await page.route("**/api/v1/registries/42/stamps/*/topup-quote**", (route) => body(route, 200, parsed("TopUpQuote", quote.topUpQuote)));
   await page.route("**/api/v1/registries/42/stamps/*/topup", (route) => body(route, 202, parsed("Operation", stamps.topUpOperation)));
@@ -201,7 +201,7 @@ test("wallet account changes become the active sender during the funding flow", 
   await page.evaluate(() => (window as unknown as Window & { changeWalletAccount: (value: string) => void }).changeWalletAccount("0xabcdefabcdefabcdefabcdefabcdefabcdefabcd"));
   await expect(page.getByTestId("wizard-connected")).toBeVisible();
   await page.getByTestId("wizard-fund-send").click();
-  await expect(page.getByTestId("wizard-buy-loading")).toBeVisible();
+  await expect(page.getByTestId("repository-table")).toBeVisible();
   const sentFrom = await page.evaluate(() => (window as unknown as Window & { walletSentFrom?: string[] }).walletSentFrom ?? []);
   expect(sentFrom).toContain("0xabcdefabcdefabcdefabcdefabcdefabcdefabcd");
   expect(pageErrors).toEqual([]);

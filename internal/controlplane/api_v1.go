@@ -1524,6 +1524,13 @@ func (s *Service) registryLifecycle(ctx context.Context, reg Registry) (v1Regist
 	if activeOp != nil {
 		op := v1OperationFromChainOp(*activeOp)
 		operation = &op
+	} else if latestOp != nil && latestOp.Kind == ChainOperationKindTopUp {
+		// Top-up clients receive an operation ID from startTopUp and poll this
+		// detail resource until that exact operation reaches a terminal state.
+		// Retain the latest terminal top-up projection so a fast confirmation
+		// cannot disappear between the mutation response and the first poll.
+		op := v1OperationFromChainOp(*latestOp)
+		operation = &op
 	}
 	return lifecycle, operation, nil
 }

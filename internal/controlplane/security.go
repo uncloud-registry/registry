@@ -26,6 +26,8 @@ import (
 	"github.com/uncloud-registry/registry/internal/config"
 )
 
+const sessionCookieName = "uncloud_session"
+
 // This file implements the control plane's hard security boundary: production
 // configuration defaults, session-bound CSRF, secure cookies, same-origin
 // checks, trusted-proxy client-IP resolution, bounded rate limiting, generic
@@ -814,8 +816,7 @@ func (p *securityPolicy) checkOrigin(w http.ResponseWriter, r *http.Request) boo
 }
 
 func isLoginRegisterRoute(path string) bool {
-	return path == "/api/auth/login" || path == "/api/users/register" ||
-		path == "/ui/login" || path == "/ui/register" || path == "/ui/invites/accept"
+	return path == "/api/auth/login" || path == "/api/users/register"
 }
 
 func constantEqual(a, b string) bool {
@@ -841,16 +842,11 @@ const (
 
 func classifyRoute(method string, path string) routeClass {
 	switch path {
-	case "/api/auth/login", "/ui/login":
+	case "/api/auth/login":
 		if method == http.MethodPost {
 			return routeLogin
 		}
-	case "/api/users/register", "/ui/register", "/ui/invites/accept":
-		// /ui/invites/accept can create an account (RegisterAndAcceptInvite),
-		// so it always draws from the same per-IP registration bucket as
-		// /ui/register and cannot bypass it by alternating routes. Even when a
-		// signed-in user just accepts an invite, the registration cap still
-		// applies to this account-creation-capable route.
+	case "/api/users/register":
 		if method == http.MethodPost {
 			return routeReg
 		}
@@ -1134,11 +1130,9 @@ const (
 	headerReferrer = "Referrer-Policy"
 )
 
-// securityHeaders are applied to every response. The CSP is tuned for the
-// control plane's own templates, which render a single inline <style> and
-// inline <script> (no third-party assets).
+// securityHeaders are applied to every response.
 func securityHeaders(h http.Header) {
-	h.Set(headerCSP, "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'")
+	h.Set(headerCSP, "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'")
 	h.Set(headerNoSniff, "nosniff")
 	h.Set(headerFrame, "DENY")
 	h.Set(headerReferrer, "strict-origin-when-cross-origin")
@@ -1247,15 +1241,4 @@ func (p *securityPolicy) wrap(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// sessionCSRF returns the verified CSRF claim for the request's session cookie
-// (empty when there is no valid cookie). UI rendering uses it to stamp every
-// form with its session-bound token.
-func (p *securityPolicy) sessionCSRF(r *http.Request) string {
-	claims, ok := p.sessionClaimsFromCookie(r)
-	if !ok {
-		return ""
-	}
-	return claims.CSRF
 }

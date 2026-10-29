@@ -119,7 +119,7 @@ type Service struct {
 var errInvalidCredentials = errors.New("invalid email or password")
 
 // Member-management authorization sentinels. They are stable and data-free so
-// the API/UI can map them to a clear response without leaking internals.
+// the API/dashboard can map them to a clear response without leaking internals.
 var (
 	errMemberManagementForbidden = errors.New("user is not allowed to manage registry members")
 	errOwnerMembershipImmutable  = errors.New("registry owner membership is immutable")
@@ -372,7 +372,7 @@ func (s *Service) UpdateRegistrySettings(ctx context.Context, userID int64, regi
 // the invite is persisted with delivery=sent/failed — the raw token is never
 // returned. With a nil Mailer (manual mode) the invite is persisted with
 // delivery=manual and the raw one-time token is returned to the inviter
-// explicitly (the current behaviour; the UI/API turn it into the one-time
+// explicitly (the current behaviour; the API/dashboard turn it into the one-time
 // link).
 func (s *Service) CreateInvite(ctx context.Context, registryID int64, inviterUserID int64, email string, role string) (Invite, string, error) {
 	ok, err := s.AuthorizeCapability(ctx, inviterUserID, registryID, CapManageMembers)

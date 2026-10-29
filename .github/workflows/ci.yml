@@ -63,6 +63,28 @@ jobs:
           fi
           echo "no trailing whitespace in tracked files"
 
+  dashboard:
+    name: Dashboard quality + browser acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Pin npm
+        run: npm install --global npm@10.9.7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install pinned Playwright browser
+        working-directory: dashboard
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Run dashboard and browser gates
+        run: bash scripts/ci/check-dashboard.sh
+
   secrets:
     name: Secret scan
     # gitleaks/gitleaks-action@v2 is intentionally NOT used here: it requires

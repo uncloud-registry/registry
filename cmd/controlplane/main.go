@@ -665,6 +665,7 @@ func assembleProductionControlPlane(cfg *config.ControlPlaneConfig, deps control
 	if hs, ok := handler.(*controlplane.HTTPServer); ok {
 		hs.Metrics = metrics
 		hs.Logger = logger
+		hs.EnableDashboard()
 	}
 
 	comps := &controlPlaneComponents{handler: handler, tlsCert: tlsCert, chunk: chunk, service: service}

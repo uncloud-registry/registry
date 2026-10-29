@@ -254,15 +254,15 @@ The tracks are dependency-parallel but OpenCode runs are serialized to avoid its
 - Create: `dashboard/e2e/real-api.spec.ts`
 - Modify: `docs/compatibility.md`, `docs/release-checklist.md`
 
-- [ ] Add a build reproducibility check: `npm ci && npm run build` produces exactly the embedded tree; stale/missing assets fail the Go build or generation check rather than silently serving an old UI.
-- [ ] Serve immutable hashed assets with long caching, HTML with no-cache, CSP/no inline scripts, nosniff, frame/referrer policy, and one shell fallback only for approved dashboard route prefixes.
-- [ ] Write Go route tests proving API/token/internal/health/metrics/unknown paths never receive dashboard HTML and direct dashboard routes do.
-- [ ] Run generated client contract tests against the real Phase 4.9 handler, comparing status, error envelope, CSRF, and response shapes for every operation.
-- [ ] Run Playwright against a local production control-plane/registry stack with scripted chain, fake mailer, fake wallet, and Bee harness. Exercise the full Task 5.7 flow without live services.
-- [ ] Only after parity passes, remove Go template routes/code/tests and update links to SPA routes. Preserve login, registry, settings, invite, and accept behavior at the API level.
-- [ ] Build all Docker targets, run Go formatting/build/vet, frontend gates, focused Go race tests, `go mod verify`, `git diff --check`, and the full Go race suite alone.
-- [ ] Obtain a broad cross-Phase 4/5 review against both approved specs and the frozen OpenAPI contract.
-- [ ] Commit: `feat(dashboard): embed control plane application`
+- [x] Add a build reproducibility check: `npm ci && npm run build` produces exactly the embedded tree; stale/missing assets fail the Go build or generation check rather than silently serving an old UI.
+- [x] Serve immutable hashed assets with long caching, HTML with no-cache, CSP/no inline scripts, nosniff, frame/referrer policy, and one shell fallback only for approved dashboard route prefixes.
+- [x] Write Go route tests proving API/token/internal/health/metrics/unknown paths never receive dashboard HTML and direct dashboard routes do.
+- [x] Run generated client contract tests against the real Phase 4.9 handler, comparing status, error envelope, CSRF, and response shapes for every operation.
+- [x] Run Playwright against a local production control-plane/registry stack with scripted chain, fake mailer, fake wallet, and Bee harness. Exercise the full Task 5.7 flow without live services.
+- [x] Only after parity passes, remove Go template routes/code/tests and update links to SPA routes. Preserve login, registry, settings, invite, and accept behavior at the API level.
+- [x] Build all Docker targets, run Go formatting/build/vet, frontend gates, focused Go race tests, `go mod verify`, `git diff --check`, and the full Go race suite alone.
+- [x] Obtain a broad cross-Phase 4/5 review against both approved specs and the frozen OpenAPI contract.
+- [x] Commit: `feat(dashboard): embed control plane application`
 
 ## Phase exit criteria
 

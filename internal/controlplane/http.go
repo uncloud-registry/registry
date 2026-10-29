@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/uncloud-registry/registry/internal/auth"
@@ -29,6 +28,11 @@ type HTTPServer struct {
 	// Nil disables metrics; /metrics then answers 404.
 	Metrics *observability.Instrumentation
 
+	// dashboardEnabled controls the embedded SPA fallback. It is dispatched
+	// after the operational endpoints are excluded and inside security and
+	// telemetry middleware.
+	dashboardEnabled bool
+
 	// security enforces the request-time controls (CSRF, rate limits, origin,
 	// client-IP resolution, headers). It is always present; development mode
 	// relaxes only the caps.
@@ -37,11 +41,6 @@ type HTTPServer struct {
 	// ChainInfo carries the frozen /api/v1/chain deployment configuration.
 	// Nil means no postage chain is configured and GET /api/v1/chain 503s.
 	ChainInfo *V1ChainInfo
-
-	// inviteFlashStore is lazily initialised on first use so a zero-value
-	// *HTTPServer is safe before any flash traffic arrives.
-	flashInitMu sync.Mutex
-	flashes     *inviteFlashStore
 }
 
 // NewHTTPServer returns a handler with the default development security policy
@@ -64,16 +63,10 @@ func NewHTTPServerWithConfig(service *Service, subjects auth.SubjectResolver, cf
 	return s
 }
 
-// inviteFlash returns the server's one-time invite flash store, lazily creating it
-// on first use so a zero-value *HTTPServer is safe and no flash memory is allocated
-// on servers that never create invites.
-func (s *HTTPServer) inviteFlash() *inviteFlashStore {
-	s.flashInitMu.Lock()
-	defer s.flashInitMu.Unlock()
-	if s.flashes == nil {
-		s.flashes = newInviteFlashStore()
-	}
-	return s.flashes
+// EnableDashboard installs the embedded dashboard fallback in this server's
+// ordinary secured and instrumented request path.
+func (s *HTTPServer) EnableDashboard() {
+	s.dashboardEnabled = true
 }
 
 func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +84,12 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inner := http.Handler(http.HandlerFunc(s.route))
+	inner := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.dashboardEnabled && serveDashboardRequest(w, r) {
+			return
+		}
+		s.route(w, r)
+	}))
 	if s.security != nil {
 		inner = s.security.wrap(inner)
 	}
@@ -158,18 +156,16 @@ func controlplaneLogDependency(status int) string {
 }
 
 // controlplaneOperationLabel classifies a controlplane path into the bounded
-// operation vocabulary used by metrics and logs. The set is fixed: root, UI
-// and API surface buckets, auth buckets, token issue, and unknown. It never
+// operation vocabulary used by metrics and logs. The set is fixed: root, the
+// dashboard and API surface buckets, auth buckets, token issue, and unknown. It never
 // carries entities, IDs, or emails.
 func controlplaneOperationLabel(r *http.Request) string {
 	path := r.URL.Path
 	switch {
 	case path == "/":
 		return "root"
-	case path == "/ui/login", path == "/ui/register", path == "/ui/logout", path == "/ui/invites/accept":
-		return "ui_auth"
-	case strings.HasPrefix(path, "/ui/"):
-		return "ui"
+	case isDashboardShellPath(path), strings.HasPrefix(path, "/_next/static/"):
+		return observability.OperationUI
 	case path == "/api/auth/login", path == "/api/users/register":
 		return "api_auth"
 	case strings.HasPrefix(path, "/api/"):
@@ -184,34 +180,12 @@ func controlplaneOperationLabel(r *http.Request) string {
 // route dispatches to the concrete handler for a path/method pair.
 func (s *HTTPServer) route(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.Method == http.MethodGet && r.URL.Path == "/":
-		s.handleUIRoot(w, r)
-	case r.Method == http.MethodPost && r.URL.Path == "/ui/logout":
-		s.handleLogout(w, r)
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && r.URL.Path == "/ui/login":
-		s.handleUILogin(w, r)
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && r.URL.Path == "/ui/register":
-		s.handleUIRegister(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/ui/registries":
-		s.handleUIRegistries(w, r)
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && r.URL.Path == "/ui/registries/new":
-		s.handleUICreateRegistry(w, r)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/ui/registries/") && strings.HasSuffix(r.URL.Path, "/settings"):
-		s.handleUIUpdateRegistrySettings(w, r)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/ui/registries/") && strings.HasSuffix(r.URL.Path, "/invites"):
-		s.handleUICreateInvite(w, r)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/ui/registries/") && strings.HasSuffix(r.URL.Path, "/revoke"):
-		s.handleUIRevokeInvite(w, r)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/ui/registries/") && strings.HasSuffix(r.URL.Path, "/permissions"):
-		s.handleUIUpdateCollaboratorPermissions(w, r)
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && r.URL.Path == "/ui/invites/accept":
-		s.handleUIAcceptInvite(w, r)
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/ui/registries/"):
-		s.handleUIRegistryDetail(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/users/register":
 		s.handleRegister(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/auth/login":
 		s.handleLogin(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout":
+		s.handleLogout(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/registries":
 		s.handleListRegistries(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/registries":
@@ -246,6 +220,7 @@ func (s *HTTPServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	s.setSessionCookie(w, token)
 	writeJSON(w, http.StatusCreated, map[string]any{"user": NewPublicUser(user), "token": token})
 }
 
@@ -263,7 +238,46 @@ func (s *HTTPServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": errInvalidCredentials.Error()})
 		return
 	}
+	s.setSessionCookie(w, token)
 	writeJSON(w, http.StatusOK, map[string]any{"user": NewPublicUser(user), "token": token})
+}
+
+func (s *HTTPServer) handleLogout(w http.ResponseWriter, _ *http.Request) {
+	http.SetCookie(w, s.sessionCookie("", -1))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *HTTPServer) setSessionCookie(w http.ResponseWriter, token string) {
+	ttl := s.sessionTTL()
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	var maxAge int
+	if seconds := ttl.Seconds(); seconds > float64(int(^uint(0)>>1)) {
+		maxAge = int(^uint(0) >> 1)
+	} else {
+		maxAge = int(ttl.Seconds())
+	}
+	http.SetCookie(w, s.sessionCookie(token, maxAge))
+}
+
+func (s *HTTPServer) sessionTTL() time.Duration {
+	if s.security != nil && s.security.sessionTTL > 0 {
+		return s.security.sessionTTL
+	}
+	return 24 * time.Hour
+}
+
+func (s *HTTPServer) sessionCookie(token string, maxAge int) *http.Cookie {
+	secure := s.security != nil && s.security.secureCookie
+	expires := time.Unix(1, 0)
+	if maxAge > 0 {
+		expires = time.Now().Add(time.Duration(maxAge) * time.Second)
+	}
+	return &http.Cookie{
+		Name: sessionCookieName, Value: token, Path: "/", HttpOnly: true,
+		Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge, Expires: expires,
+	}
 }
 
 type createRegistryRequest struct {
@@ -370,16 +384,12 @@ func (s *HTTPServer) handleAcceptInvite(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, NewPublicInvite(invite))
 }
 
-// parseInviteRevokePath extracts registryID and inviteID from the revoke routes
-// /api/registries/{registryID}/invites/{inviteID}/revoke and
-// /ui/registries/{registryID}/invites/{inviteID}/revoke.
+// parseInviteRevokePath extracts registryID and inviteID from the API revoke route.
 func parseInviteRevokePath(path string) (int64, int64, bool) {
 	rest := path
 	switch {
 	case strings.HasPrefix(path, "/api/registries/"):
 		rest = strings.TrimPrefix(path, "/api/registries/")
-	case strings.HasPrefix(path, "/ui/registries/"):
-		rest = strings.TrimPrefix(path, "/ui/registries/")
 	default:
 		return 0, 0, false
 	}

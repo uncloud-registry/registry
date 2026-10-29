@@ -16,6 +16,25 @@ to the matrix before it can be called supported.
 
 ## 1. Supported endpoints
 
+### 1.0 Control-plane dashboard delivery
+
+The control-plane binary embeds the deterministic dashboard export produced by
+the pinned `dashboard/package-lock.json`. Only the approved SPA routes
+(`/login`, `/register`, `/registries`, `/registries/new`, `/registries/<positive
+id>/{repositories,members,storage,settings}`, and `/accept`, with at most one
+trailing slash) receive the shell. API, token, internal, health, metrics,
+unknown, malformed, and missing-static paths retain their own status and
+content type. Hashed `_next/static` assets are immutable-cacheable; shell HTML
+is `no-cache` and uses a self-only CSP with `nosniff`, frame denial, and a
+strict referrer policy.
+The root path `/` redirects to `/registries`; historical `/ui` paths are not
+aliases and follow the ordinary protected/unknown-path behavior (normally
+404), with no template rendering or state mutation.
+Dashboard authentication continues through the legacy JSON registration and
+login endpoints, with `POST /api/auth/logout` providing the CSRF-protected,
+cookie-clearing logout boundary; these endpoints remain outside frozen
+`/api/v1`.
+
 Every request is scoped to a repository under a registry host resolved from
 the request `Host`. Auth scope is `pull` (reads) or `push` (writes); the
 policy decides which principals each repository grants.

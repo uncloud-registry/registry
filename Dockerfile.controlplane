@@ -8,6 +8,14 @@
 # No secrets are baked: every credential is mounted at runtime from the
 # compose secrets bind (${SECRETS_DIR}).
 
+FROM node:22.22.2-alpine3.23 AS dashboard-build
+WORKDIR /dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci
+COPY dashboard ./
+COPY api /api
+RUN EMBED_TARGET=/out/dashboard_dist npm run build:embedded
+
 FROM golang:1.26.9-alpine AS build
 WORKDIR /src
 
@@ -18,6 +26,8 @@ RUN go mod download
 # Source: only the packages the binaries link against (no scripts/docs/tests).
 COPY cmd ./cmd
 COPY internal ./internal
+RUN rm -rf internal/controlplane/dashboard_dist
+COPY --from=dashboard-build /out/dashboard_dist ./internal/controlplane/dashboard_dist
 
 # modernc.org/sqlite (the control-plane store) is pure Go: no cgo or
 # cross-toolchain needed. -trimpath keeps build paths out of the binary.

@@ -50,7 +50,7 @@ func TestCSRFMultipartRejected415(t *testing.T) {
 			}
 		}
 		mw.Close()
-		req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", &buf)
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 		resp := doReq(t, client, req)
@@ -296,9 +296,9 @@ func TestOversizedURLEncodedLoginRejected413NoSideEffects(t *testing.T) {
 	server := httptest.NewServer(svr)
 	defer server.Close()
 
-	// Oversized urlencoded body on /ui/login.
+	// Oversized urlencoded body on an unknown route.
 	form := url.Values{"email": {strings.Repeat("a", maxBodyBytes) + "@example.com"}, "password": {"x"}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/login", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.ContentLength = int64(len(form.Encode()))
 	resp, err := http.DefaultClient.Do(req)
@@ -322,11 +322,13 @@ func TestOversizedMalformedFormReturns400NotMasked(t *testing.T) {
 	svr := &HTTPServer{Service: service, Subjects: auth.SubjectResolver{Tokens: tokens}, security: p}
 	server := httptest.NewServer(svr)
 	defer server.Close()
+	_, session, _ := service.RegisterUser(context.Background(), "malformed-form@example.com", "password123")
 
 	// A malformed urlencoded body (bare '%' invalid escape) under the limit must
 	// propagate a 400 parse error, never be swallowed.
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/login", strings.NewReader("email=x@e.com&password=%zz"))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader("email=x@e.com&password=%zz"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	req.ContentLength = int64(len("email=x@e.com&password=%zz"))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -380,7 +382,7 @@ func TestOversizedCookieFormPOST413NotCSRF403(t *testing.T) {
 
 	form := url.Values{"slug": {"x"}, "ens_name": {"x.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {sessionCSRFForTest(t, session)}}
 	overflow := form.Encode() + "&pad=" + strings.Repeat("y", maxBodyBytes)
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(overflow))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(overflow))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.ContentLength = int64(len(overflow))
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
@@ -408,7 +410,7 @@ func TestOversizedMultipartRejected413(t *testing.T) {
 	server := httptest.NewServer(svr)
 	defer server.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/login", strings.NewReader(strings.Repeat("a", maxBodyBytes+10)))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(strings.Repeat("a", maxBodyBytes+10)))
 	req.Header.Set("Content-Type", "multipart/form-data; boundary=xxx")
 	req.ContentLength = -1
 	resp, err := http.DefaultClient.Do(req)

@@ -565,7 +565,9 @@ The control plane is a separate binary. It manages:
 - collaborator invites
 - Docker token issuance
 - publication of auth and stamp policy topics
-- a server-rendered dashboard at `/ui/...`
+- an embedded SPA dashboard at `/login`, `/register`, `/registries`, and
+  `/accept` (with registry subroutes for repositories, members, storage, and
+  settings)
 
 Local SQLite mode:
 
@@ -597,14 +599,14 @@ Notes:
 
 ### Browser flow
 
-The control plane includes a server-rendered dashboard:
+The control plane includes an embedded SPA dashboard:
 
-- `/ui/register`
-- `/ui/login`
-- `/ui/registries`
-- `/ui/registries/new`
-- `/ui/registries/{id}`
-- `/ui/invites/accept?token=...`
+- `/register`
+- `/login`
+- `/registries`
+- `/registries/new`
+- `/registries/{id}/{repositories,members,storage,settings}`
+- `/accept`
 
 The registry detail page is the main settings surface. It includes:
 

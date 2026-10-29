@@ -52,7 +52,8 @@ type Fault struct {
 
 // Server is one in-process Bee-compatible chunk store.
 type Server struct {
-	opts Options
+	opts   Options
+	optsMu sync.RWMutex
 
 	mu        sync.Mutex
 	chunks    map[string]swarm.Chunk
@@ -62,6 +63,14 @@ type Server struct {
 
 	urlMu sync.Mutex
 	srv   *httptest.Server
+}
+
+// SetBatch changes the identity accepted by this deterministic harness. It is
+// used by lifecycle tests whose real chain chooses the batch nonce at runtime.
+func (s *Server) SetBatch(batchID [32]byte, owner common.Address) {
+	s.optsMu.Lock()
+	s.opts.BatchID, s.opts.BatchOwner = batchID, owner
+	s.optsMu.Unlock()
 }
 
 // New returns a Server holding opts. It starts no goroutine.

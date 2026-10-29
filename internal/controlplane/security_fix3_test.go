@@ -40,7 +40,7 @@ func TestContentTypeParsedCanonicallyNotSubstring(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	do := func(ct, body string) int {
-		req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(body))
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(body))
 		req.Header.Set("Content-Type", ct)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 		resp := doReq(t, client, req)
@@ -50,8 +50,9 @@ func TestContentTypeParsedCanonicallyNotSubstring(t *testing.T) {
 	okBody := url.Values{"slug": {"c1"}, "ens_name": {"c1.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {csrf}}.Encode()
 
 	// A mixed-case urlencoded Content-Type with OWS and a parameter is a real
-	// form (canonical media type, carried by ParseMediaType) -> 303, NOT 415.
-	if code := do(" Application/X-Www-Form-Urlencoded ; charset=utf-8  ", okBody); code != http.StatusSeeOther {
+	// form (canonical media type, carried by ParseMediaType) reaches the
+	// surviving JSON API handler, which rejects the non-JSON body with 400.
+	if code := do(" Application/X-Www-Form-Urlencoded ; charset=utf-8  ", okBody); code != http.StatusBadRequest {
 		t.Fatalf("mixed-case urlencoded form must proceed (canonical match), got %d", code)
 	}
 
@@ -83,10 +84,10 @@ func TestContentTypeParsedCanonicallyNotSubstring(t *testing.T) {
 		t.Fatalf("malformed content-type must be 415, got %d", code)
 	}
 
-	// Only the single canonical urlencoded form created a registry.
+	// Retiring the form UI means no urlencoded request creates a registry.
 	regs, _ := service.ListRegistries(context.Background(), 1)
-	if len(regs) != 1 {
-		t.Fatalf("expected exactly the canonical form to create one registry, got %d", len(regs))
+	if len(regs) != 0 {
+		t.Fatalf("urlencoded API requests created %d registries", len(regs))
 	}
 }
 
@@ -119,7 +120,7 @@ func TestMediaTypeGateAppliesAfterBodySize(t *testing.T) {
 	}
 
 	// Oversized multipart on a known route -> 413 (size first, not 415).
-	if code := post("/ui/login", "multipart/form-data; boundary=x", strings.Repeat("a", maxBodyBytes+5), -1); code != http.StatusRequestEntityTooLarge {
+	if code := post("/unknown", "multipart/form-data; boundary=x", strings.Repeat("a", maxBodyBytes+5), -1); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversized multipart must be 413, got %d", code)
 	}
 	// Oversized multipart on an UNKNOWN route -> 413 (size first).
@@ -155,7 +156,7 @@ func TestCSRFMalformedFormPartialTokenRejected400(t *testing.T) {
 
 	// Body: a VALID `_csrf` plus a malformed URL escape elsewhere.
 	body := "_csrf=" + url.QueryEscape(csrf) + "&bad=%zz"
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
@@ -186,7 +187,7 @@ func TestCSRFDuplicateEqualsStillConflicts(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	form := url.Values{"slug": {"x"}, "ens_name": {"x.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {csrf, csrf}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
@@ -213,7 +214,7 @@ func TestCSRFEmptyFormMissingToken(t *testing.T) {
 	_, session, _ := service.RegisterUser(context.Background(), "alice@example.com", "password123")
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(""))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(""))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
@@ -227,9 +228,8 @@ func TestCSRFEmptyFormMissingToken(t *testing.T) {
 }
 
 // TestCSRFHandlerSeesSameFormBytes proves checkCSRF's context-based inspection
-// never consumes the body: after a valid CSRF passes, the handler's own
-// ParseForm independently reads the same restored bytes and creates the
-// registry (the fields are still present).
+// never consumes the body: after valid form CSRF passes, the surviving JSON
+// handler still sees the restored form bytes and rejects them as non-JSON.
 func TestCSRFHandlerSeesSameFormBytes(t *testing.T) {
 	store, _ := OpenSQLite("file:csec_fix3_same?mode=memory&cache=shared")
 	tokens := testTokens(t)
@@ -244,16 +244,16 @@ func TestCSRFHandlerSeesSameFormBytes(t *testing.T) {
 	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
 	form := url.Values{"slug": {"alice"}, "ens_name": {"a.eth"}, "default_stamp_batch_id": {"b"}, "_csrf": {csrf}}
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/registries", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusSeeOther {
+	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("valid form must proceed to handler, got %d", resp.StatusCode)
 	}
-	if regs, _ := service.ListRegistries(context.Background(), 1); len(regs) != 1 {
-		t.Fatalf("handler must parse the same bounded bytes and create the registry, got %d registries", len(regs))
+	if regs, _ := service.ListRegistries(context.Background(), 1); len(regs) != 0 {
+		t.Fatalf("non-JSON form created %d registries", len(regs))
 	}
 }
 
@@ -372,7 +372,7 @@ func TestMultipartNeverParsedAsCSRF(t *testing.T) {
 	_ = w.WriteField("slug", "abc")
 	w.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, server.URL+"/ui/registries/new", strings.NewReader(buf.String()))
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/unknown", strings.NewReader(buf.String()))
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	resp := doReq(t, client, req)
