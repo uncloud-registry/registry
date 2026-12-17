@@ -957,7 +957,8 @@ func (c *ControlPlaneConfig) validateENSSuffix() error {
 		return nil
 	}
 	suffix := strings.ToLower(raw)
-	if raw != strings.TrimSpace(raw) || len(suffix) > 253 || !ensSuffixPattern.MatchString(suffix) {
+	// 189 = 253 (max ENS name) - 63 (max slug) - 1 (dot), so every derived name fits.
+	if raw != strings.TrimSpace(raw) || len(suffix) > 189 || !ensSuffixPattern.MatchString(suffix) {
 		return fmt.Errorf("CONTROLPLANE_ENS_SUFFIX must be a dotted name such as uncloud.eth")
 	}
 	c.ENSSuffix = suffix

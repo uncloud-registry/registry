@@ -469,6 +469,14 @@ func TestENSSuffixValidation(t *testing.T) {
 			t.Errorf("CONTROLPLANE_ENS_SUFFIX=%q must fail validation", bad)
 		}
 	}
+	// A 189-byte suffix leaves room for a 63-byte slug within 253 bytes.
+	longest := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 61)
+	if _, err := loadValidated(t, prodEnv(map[string]string{envENSSuffix: longest})); err != nil {
+		t.Fatalf("189-byte suffix must validate: %v", err)
+	}
+	if _, err := loadValidated(t, prodEnv(map[string]string{envENSSuffix: longest + "c"})); err == nil {
+		t.Fatal("190-byte suffix must fail validation")
+	}
 }
 
 func TestDBPathValidation(t *testing.T) {
