@@ -9,9 +9,9 @@ export function CommandBox({ value, label }: { readonly value: string; readonly 
 }
 
 function CommandLine({ value, label }: { readonly value: string; readonly label: string }) {
-  const [copied, setCopied] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
   async function copy() {
-    try { await navigator.clipboard.writeText(value); setCopied(true); } catch { setCopied(false); }
+    try { await navigator.clipboard.writeText(value); setAnnouncement("Copied"); } catch { setAnnouncement("Copy failed"); }
   }
-  return <div className={styles.container}><span className={styles.label}>{label}</span><div className={styles.box}><span className={styles.value} title={value}>{value}</span><button className={styles.copy} type="button" onClick={copy} aria-label={`Copy ${label}`}><Icon name={copied ? "check" : "copy"} /></button><span className={styles.announcement} aria-live="polite">{copied ? "Copied" : ""}</span></div></div>;
+  return <div className={styles.container}><span className={styles.label}>{label}</span><div className={styles.box}><span className={styles.value} title={value}>{value}</span><button className={styles.copy} type="button" onClick={copy} aria-label={`Copy ${label}`}><Icon name={announcement === "Copied" ? "check" : "copy"} /></button><span className={styles.announcement} aria-live="polite">{announcement}</span></div></div>;
 }

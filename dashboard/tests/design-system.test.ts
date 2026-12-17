@@ -46,4 +46,17 @@ describe("design system", () => {
     expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("");
     view.unmount();
   });
+
+  it("announces a rejected copy and leaves the command available to select", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard denied"));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const value = "docker pull example.registry/app:latest";
+    const view = render(createElement(CommandBox, { label: "Pull", value }));
+    await act(async () => { view.container.querySelector("button")?.click(); });
+    expect(writeText).toHaveBeenCalledWith(value);
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("Copy failed");
+    expect(view.container.textContent).not.toContain("Copied");
+    expect(view.container.querySelector('[title]')?.textContent).toBe(value);
+    view.unmount();
+  });
 });
