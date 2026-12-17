@@ -25,6 +25,7 @@ type Service struct {
 	Tokens         *auth.SessionTokenManager
 	RegistryTokens *auth.RegistryTokenIssuer
 	RegistryDomain string
+	ENSSuffix      string
 	Publisher      *Publisher
 	// Mailer delivers invite emails. A nil Mailer selects manual delivery:
 	// the one-time raw token is returned to the inviter instead of emailed.

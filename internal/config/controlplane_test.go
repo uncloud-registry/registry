@@ -35,7 +35,7 @@ func setEnv(t *testing.T, m map[string]string) {
 	t.Helper()
 	for _, k := range []string{
 		envMode, envListenAddr, envDBPath, envDBLockRoot, envSessionSecret, envSessionTTL,
-		envExternalURL, envRegistryDomain, envRegistryKey, envRegistryKeyID,
+		envExternalURL, envRegistryDomain, envENSSuffix, envRegistryKey, envRegistryKeyID,
 		envMasterKeyFile, chunkstore.EnvGateways, envTrustedProxies, envTLSTermination,
 		envTLSCertFile, envTLSKeyFile, envMigrateLegacy,
 		envInternalAddr, envInternalSecretFile, envInternalTLSCert, envInternalTLSKey,
@@ -441,6 +441,33 @@ func TestRegistryDomainValidation(t *testing.T) {
 		}
 		// Also the SQLite file-vs-host marker: a bare hyphen-only label is fine,
 		// but a host-form must not slip through as an IP.
+	}
+}
+
+func TestENSSuffixValidation(t *testing.T) {
+	cfg, err := loadValidated(t, prodEnv(map[string]string{}))
+	if err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+	if cfg.ENSSuffix != "" {
+		t.Fatalf("ENS suffix must default to empty (disabled), got %q", cfg.ENSSuffix)
+	}
+	for raw, want := range map[string]string{
+		"uncloud.eth":          "uncloud.eth",
+		"Registry.Uncloud.ETH": "registry.uncloud.eth",
+	} {
+		cfg, err := loadValidated(t, prodEnv(map[string]string{envENSSuffix: raw}))
+		if err != nil {
+			t.Fatalf("%q must validate: %v", raw, err)
+		}
+		if cfg.ENSSuffix != want {
+			t.Fatalf("%q canonical = %q, want %q", raw, cfg.ENSSuffix, want)
+		}
+	}
+	for _, bad := range []string{"eth", ".uncloud.eth", "uncloud.eth.", "un cloud.eth", "*.eth", "uncloud..eth", " uncloud.eth", "-a.eth"} {
+		if _, err := loadValidated(t, prodEnv(map[string]string{envENSSuffix: bad})); err == nil {
+			t.Errorf("CONTROLPLANE_ENS_SUFFIX=%q must fail validation", bad)
+		}
 	}
 }
 

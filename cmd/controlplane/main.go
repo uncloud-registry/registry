@@ -585,6 +585,7 @@ func assembleProductionControlPlane(cfg *config.ControlPlaneConfig, deps control
 		Tokens:         tokens,
 		RegistryTokens: registryTokens,
 		RegistryDomain: cfg.RegistryDomain,
+		ENSSuffix:      cfg.ENSSuffix,
 		FeedKeys:       feedKeyCipher,
 		SessionTTL:     cfg.SessionTTL,
 		Mailer:         mailer,

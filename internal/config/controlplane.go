@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,7 @@ type ControlPlaneConfig struct {
 	ExternalURL        *url.URL // nil when not configured
 	SecureCookie       bool
 	RegistryDomain     string
+	ENSSuffix          string
 	RegistryEd25519Key string
 	RegistryKeyID      string
 	MasterKeyFile      string
@@ -185,6 +187,7 @@ const (
 	envSessionTTL         = "CONTROLPLANE_SESSION_TTL"
 	envExternalURL        = "CONTROLPLANE_EXTERNAL_URL"
 	envRegistryDomain     = "CONTROLPLANE_REGISTRY_DOMAIN"
+	envENSSuffix          = "CONTROLPLANE_ENS_SUFFIX"
 	envRegistryKey        = "CONTROLPLANE_REGISTRY_ED25519_KEY"
 	envRegistryKeyID      = "CONTROLPLANE_REGISTRY_KEY_ID"
 	envMasterKeyFile      = "CONTROLPLANE_MASTER_KEY_FILE"
@@ -261,6 +264,7 @@ func Load() (*ControlPlaneConfig, error) {
 		SessionSecret:       rawEnv(envSessionSecret),
 		SessionTTL:          defaultSessionTTL,
 		RegistryDomain:      envOr(envRegistryDomain, defaultRegistryDomain),
+		ENSSuffix:           rawEnv(envENSSuffix),
 		RegistryEd25519Key:  trimmedEnv(envRegistryKey),
 		RegistryKeyID:       envOr(envRegistryKeyID, defaultRegistryKeyID),
 		MasterKeyFile:       trimmedEnv(envMasterKeyFile),
@@ -611,6 +615,9 @@ func (c *ControlPlaneConfig) Validate() error {
 	if err := c.validateRegistryDomain(); err != nil {
 		return err
 	}
+	if err := c.validateENSSuffix(); err != nil {
+		return err
+	}
 	if err := c.validateRegistryKey(); err != nil {
 		return err
 	}
@@ -936,6 +943,24 @@ func (c *ControlPlaneConfig) validateRegistryDomain() error {
 		}
 	}
 	c.RegistryDomain = domain
+	return nil
+}
+
+var ensSuffixPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+// validateENSSuffix accepts an empty suffix (ENS names disabled) or a
+// dotted lowercase name such as "uncloud.eth"; the canonical lowercase value
+// is stored so derived ENS names are unambiguous.
+func (c *ControlPlaneConfig) validateENSSuffix() error {
+	raw := c.ENSSuffix
+	if raw == "" {
+		return nil
+	}
+	suffix := strings.ToLower(raw)
+	if raw != strings.TrimSpace(raw) || len(suffix) > 253 || !ensSuffixPattern.MatchString(suffix) {
+		return fmt.Errorf("CONTROLPLANE_ENS_SUFFIX must be a dotted name such as uncloud.eth")
+	}
+	c.ENSSuffix = suffix
 	return nil
 }
 
