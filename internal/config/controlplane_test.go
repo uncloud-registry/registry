@@ -444,6 +444,16 @@ func TestRegistryDomainValidation(t *testing.T) {
 	}
 }
 
+func TestRegistryDomainLeavesRoomForSlug(t *testing.T) {
+	longest := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 61)
+	if _, err := loadValidated(t, prodEnv(map[string]string{envRegistryDomain: longest})); err != nil {
+		t.Fatalf("189-byte domain must validate: %v", err)
+	}
+	if _, err := loadValidated(t, prodEnv(map[string]string{envRegistryDomain: longest + "c"})); err == nil {
+		t.Fatal("190-byte domain must fail validation")
+	}
+}
+
 func TestENSSuffixValidation(t *testing.T) {
 	cfg, err := loadValidated(t, prodEnv(map[string]string{}))
 	if err != nil {

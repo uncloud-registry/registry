@@ -408,7 +408,7 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 		recognized, allowBadRegistryID = true, true
 	case len(sub) == 1 && sub[0] == "repos" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		recognized, allowBadRegistryID = true, r.Method == http.MethodPost
-	case len(sub) == 3 && sub[0] == "repos" && sub[2] == "tags" && r.Method == http.MethodGet:
+	case len(sub) >= 3 && sub[0] == "repos" && sub[len(sub)-1] == "tags" && r.Method == http.MethodGet:
 		recognized = true
 	case len(sub) == 1 && sub[0] == "members" && r.Method == http.MethodGet:
 		recognized = true
@@ -487,8 +487,8 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 			}
 			return
 		}
-		if len(sub) == 3 && sub[2] == "tags" && r.Method == http.MethodGet {
-			s.handleV1ListRepositoryTags(w, r, registryID, sub[1])
+		if len(sub) >= 3 && sub[len(sub)-1] == "tags" && r.Method == http.MethodGet {
+			s.handleV1ListRepositoryTags(w, r, registryID, strings.Join(sub[1:len(sub)-1], "/"))
 			return
 		}
 	case "members":
@@ -1970,10 +1970,7 @@ const (
 	v1TagPageMax     = 100
 )
 
-var (
-	v1RepoNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	v1TagPattern      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
-)
+var v1TagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
 // ListRepositoryTags pages a repository's tags in name order (any member).
 func (s *Service) ListRepositoryTags(ctx context.Context, userID, registryID int64, repo, cursor string, limit int) (v1TagPage, error) {
@@ -2096,8 +2093,8 @@ func (s *HTTPServer) handleV1ListRepositoryTags(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
-	if !v1RepoNamePattern.MatchString(repo) {
-		writeV1Error(w, http.StatusBadRequest, "validation_failed", "repository name must match ^[A-Za-z0-9._-]{1,100}$", false)
+	if !spec.IsValidRepoName(repo) {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "repository name must be at most 200 bytes of lowercase ASCII letters, digits, dots, underscores, and hyphens in non-empty slash-separated segments; segments must not start with punctuation or contain consecutive dots", false)
 		return
 	}
 	query := r.URL.Query()

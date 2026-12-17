@@ -898,7 +898,7 @@ func (c *ControlPlaneConfig) externalURLIsOriginOnly() error {
 // validateRegistryDomain enforces the canonical lowercase DNS hostname
 // contract: each label 1..63 chars of ASCII letters/digits/hyphens, starting
 // and ending with a letter or digit (internal hyphens only), a total length of
-// at most 253, no scheme/path/port/wildcard/IP literal/trailing dot, and
+// at most 189, no scheme/path/port/wildcard/IP literal/trailing dot, and
 // canonical lowercase. Raw bytes are preserved and the lowercased canonical
 // value is stored so host construction is unambiguous.
 func (c *ControlPlaneConfig) validateRegistryDomain() error {
@@ -919,8 +919,9 @@ func (c *ControlPlaneConfig) validateRegistryDomain() error {
 		return fmt.Errorf("CONTROLPLANE_REGISTRY_DOMAIN must be a bare DNS hostname with no scheme, port, or wildcard")
 	}
 	domain := strings.ToLower(raw)
-	if len(domain) > 253 {
-		return fmt.Errorf("CONTROLPLANE_REGISTRY_DOMAIN must be at most 253 characters")
+	// 189 = 253 (max host) - 63 (max slug) - 1 (dot), so every derived host fits.
+	if len(domain) > 189 {
+		return fmt.Errorf("CONTROLPLANE_REGISTRY_DOMAIN must be at most 189 characters")
 	}
 	for _, label := range strings.Split(domain, ".") {
 		if len(label) > 63 {

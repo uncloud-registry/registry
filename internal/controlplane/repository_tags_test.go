@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +117,55 @@ func TestV1ListRepositoryTags(t *testing.T) {
 	}
 	if counting.gets[singleRef] != 1 {
 		t.Fatalf("shared digest fetched %d times, want 1", counting.gets[singleRef])
+	}
+}
+
+func TestV1ListRepositoryTagsNestedName(t *testing.T) {
+	h, session, _, _, _, _ := tagsWorld(t)
+	reg, err := h.store.FindRegistryByID(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.RepoIndex.EnsureRepo(t.Context(), reg, "org/app", spec.RepoIndexStampManagement); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/registries/" + strconv.FormatInt(reg.ID, 10) + "/repos/"
+	for _, name := range []string{"org/app", "org%2Fapp"} {
+		status, body := h.do(t, v1Req{method: http.MethodGet, path: base + name + "/tags", session: session})
+		if status != http.StatusOK || body["repository"] != "org/app" {
+			t.Fatalf("tags %q = %d %v", name, status, body)
+		}
+		assertV1Schema(t, "TagPage", body)
+	}
+	for _, name := range []string{"Org/App", strings.Repeat("a", 201)} {
+		status, body := h.do(t, v1Req{method: http.MethodGet, path: base + name + "/tags", session: session})
+		if status != http.StatusBadRequest {
+			t.Fatalf("invalid repo %q = %d %v, want 400", name, status, body)
+		}
+		assertV1Error(t, body, "validation_failed", false)
+	}
+	if status, body := h.do(t, v1Req{method: http.MethodGet, path: base + "org//app/tags", session: session}); status != http.StatusNotFound {
+		t.Fatalf("empty segment = %d %v, want 404", status, body)
+	}
+	if status, body := h.do(t, v1Req{method: http.MethodGet, path: base + "Org/App/tags"}); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated invalid repo = %d %v, want 401", status, body)
+	}
+	if status, body := h.do(t, v1Req{method: http.MethodPost, path: base + "org/app/tags", session: session, csrf: h.csrf(t, session)}); status != http.StatusNotFound {
+		t.Fatalf("unsupported repo sub-route = %d %v, want 404", status, body)
+	}
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: strings.TrimSuffix(base, "/"), session: session})
+	if status != http.StatusOK {
+		t.Fatalf("repository list = %d %v", status, body)
+	}
+	assertV1Schema(t, "RepositoryList", body)
+	found := false
+	for _, raw := range body["repositories"].([]any) {
+		if raw.(map[string]any)["name"] == "org/app" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("repository list missing org/app: %v", body)
 	}
 }
 

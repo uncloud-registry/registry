@@ -669,7 +669,8 @@
             "name": "repoName",
             "in": "path",
             "required": true,
-            "schema": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$"}
+            "description": "Canonical repository name; may contain '/' separators, sent unescaped or percent-encoded.",
+            "schema": {"type": "string", "pattern": "^[a-z0-9._-]+(/[a-z0-9._-]+)*$", "maxLength": 200}
           },
           {
             "name": "cursor",
@@ -2154,8 +2155,8 @@
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9._-]{1,100}$",
-            "maxLength": 100
+            "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+            "maxLength": 200
           },
           "mode": {
             "$ref": "#/components/schemas/RepositoryMode"
@@ -2230,7 +2231,7 @@
         "type": "object",
         "properties": {
           "registryId": {"type": "integer", "format": "int64", "minimum": 1},
-          "repository": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$"},
+          "repository": {"type": "string", "pattern": "^[a-z0-9._-]+(/[a-z0-9._-]+)*$", "maxLength": 200},
           "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
           "repoUpdatedAt": {"type": ["string", "null"], "format": "date-time"},
           "nextCursor": {"type": ["string", "null"]}
