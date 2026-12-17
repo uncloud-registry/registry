@@ -3,7 +3,9 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -406,6 +408,8 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 		recognized, allowBadRegistryID = true, true
 	case len(sub) == 1 && sub[0] == "repos" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		recognized, allowBadRegistryID = true, r.Method == http.MethodPost
+	case len(sub) == 3 && sub[0] == "repos" && sub[2] == "tags" && r.Method == http.MethodGet:
+		recognized = true
 	case len(sub) == 1 && sub[0] == "members" && r.Method == http.MethodGet:
 		recognized = true
 	case len(sub) == 2 && sub[0] == "members" && r.Method == http.MethodPatch:
@@ -481,6 +485,10 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 			default:
 				writeV1NotFound(w)
 			}
+			return
+		}
+		if len(sub) == 3 && sub[2] == "tags" && r.Method == http.MethodGet {
+			s.handleV1ListRepositoryTags(w, r, registryID, sub[1])
 			return
 		}
 	case "members":
@@ -1889,4 +1897,182 @@ func (s *Service) ListRepositories(ctx context.Context, userID, registryID int64
 		out = append(out, v1RepositoryFromEntry(name, entry, tagCount, lastPushAt))
 	}
 	return out, nil
+}
+
+type v1Tag struct {
+	Tag       string `json:"tag"`
+	Digest    string `json:"digest"`
+	MediaType string `json:"mediaType"`
+	SizeBytes *int64 `json:"sizeBytes"`
+	Platform  string `json:"platform"`
+}
+
+type v1TagPage struct {
+	RegistryID    int64      `json:"registryId"`
+	Repository    string     `json:"repository"`
+	Tags          []v1Tag    `json:"tags"`
+	RepoUpdatedAt *time.Time `json:"repoUpdatedAt"`
+	NextCursor    *string    `json:"nextCursor"`
+}
+
+const (
+	v1TagPageDefault = 50
+	v1TagPageMax     = 100
+)
+
+var (
+	v1RepoNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	v1TagPattern      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+)
+
+// ListRepositoryTags pages a repository's tags in name order (any member).
+func (s *Service) ListRepositoryTags(ctx context.Context, userID, registryID int64, repo, cursor string, limit int) (v1TagPage, error) {
+	reg, err := s.v1MemberRegistry(ctx, userID, registryID)
+	if err != nil {
+		return v1TagPage{}, err
+	}
+	if isNilDependency(s.RepoIndex) {
+		return v1TagPage{}, ErrStorageNotConfigured
+	}
+	entries, err := s.RepoIndex.ListRepos(ctx, reg)
+	if err != nil {
+		return v1TagPage{}, ErrStorageUnavailable
+	}
+	entry, ok := entries[repo]
+	if !ok {
+		return v1TagPage{}, sql.ErrNoRows
+	}
+	page := v1TagPage{RegistryID: registryID, Repository: repo, Tags: []v1Tag{}}
+	stateRef, err := s.RepoIndex.Resolve.ResolveFeed(ctx, entry.StateFeed)
+	if errors.Is(err, resolver.ErrFeedNotFound) {
+		return page, nil
+	}
+	if err != nil {
+		return v1TagPage{}, ErrStorageUnavailable
+	}
+	stateBody, err := s.RepoIndex.Documents.Get(ctx, stateRef)
+	if err != nil {
+		return v1TagPage{}, ErrStorageUnavailable
+	}
+	state, err := spec.DecodeRepoStateDocument(stateBody)
+	if err != nil || state.Repo != repo {
+		return v1TagPage{}, ErrStorageUnavailable
+	}
+	if len(state.Tags) > 0 {
+		if updated, err := time.Parse(time.RFC3339, state.UpdatedAt); err == nil {
+			u := updated.UTC()
+			page.RepoUpdatedAt = &u
+		}
+	}
+	names := make([]string, 0, len(state.Tags))
+	for name := range state.Tags {
+		if name > cursor {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > limit {
+		next := names[limit-1]
+		page.NextCursor = &next
+		names = names[:limit]
+	}
+	described := map[string]v1Tag{}
+	for _, name := range names {
+		digest := state.Tags[name]
+		tag, ok := described[digest]
+		if !ok {
+			tag, err = s.describeManifest(ctx, digest, state.Manifests[digest])
+			if err != nil {
+				return v1TagPage{}, ErrStorageUnavailable
+			}
+			described[digest] = tag
+		}
+		tag.Tag = name
+		page.Tags = append(page.Tags, tag)
+	}
+	return page, nil
+}
+
+// describeManifest verifies the manifest body and reports image size or index platform.
+func (s *Service) describeManifest(ctx context.Context, digest string, desc spec.ManifestDescriptor) (v1Tag, error) {
+	body, err := s.RepoIndex.Documents.Get(ctx, desc.SwarmRef)
+	if err != nil {
+		return v1Tag{}, err
+	}
+	sum := sha256.Sum256(body)
+	if "sha256:"+hex.EncodeToString(sum[:]) != digest {
+		return v1Tag{}, errors.New("manifest body does not match its digest")
+	}
+	var m struct {
+		MediaType string `json:"mediaType"`
+		Config    *struct {
+			Size int64 `json:"size"`
+		} `json:"config"`
+		Layers []struct {
+			Size int64 `json:"size"`
+		} `json:"layers"`
+		Manifests []json.RawMessage `json:"manifests"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		return v1Tag{}, err
+	}
+	mediaType := desc.MediaType
+	if mediaType == "" {
+		mediaType = m.MediaType
+	}
+	tag := v1Tag{Digest: digest, MediaType: mediaType, Platform: "single"}
+	if m.Manifests != nil {
+		tag.Platform = "multi"
+		return tag, nil
+	}
+	if m.Config == nil || m.Config.Size < 0 {
+		return v1Tag{}, errors.New("manifest has no valid config")
+	}
+	total := m.Config.Size
+	for _, layer := range m.Layers {
+		if layer.Size < 0 || total > int64(^uint64(0)>>1)-layer.Size {
+			return v1Tag{}, errors.New("manifest layer size is invalid")
+		}
+		total += layer.Size
+	}
+	tag.SizeBytes = &total
+	return tag, nil
+}
+
+func (s *HTTPServer) handleV1ListRepositoryTags(w http.ResponseWriter, r *http.Request, registryID int64, repo string) {
+	userID, _, ok := s.v1RequireUser(w, r)
+	if !ok {
+		return
+	}
+	if !v1RepoNamePattern.MatchString(repo) {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "repository name must match ^[A-Za-z0-9._-]{1,100}$", false)
+		return
+	}
+	query := r.URL.Query()
+	for key := range query {
+		if key != "cursor" && key != "limit" {
+			writeV1Error(w, http.StatusBadRequest, "validation_failed", "only cursor and limit are accepted", false)
+			return
+		}
+	}
+	limit := v1TagPageDefault
+	if raw := query.Get("limit"); raw != "" {
+		n, ok := parseV1ID(raw)
+		if !ok || n > v1TagPageMax {
+			writeV1Error(w, http.StatusBadRequest, "validation_failed", "limit must be between 1 and 100", false)
+			return
+		}
+		limit = int(n)
+	}
+	cursor := query.Get("cursor")
+	if cursor != "" && !v1TagPattern.MatchString(cursor) {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "cursor must be a tag name", false)
+		return
+	}
+	page, err := s.Service.ListRepositoryTags(r.Context(), userID, registryID, repo, cursor, limit)
+	if err != nil {
+		s.writeV1ServiceError(w, err, http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }

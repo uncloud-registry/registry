@@ -658,6 +658,43 @@
         }
       }
     },
+    "/api/v1/registries/{registryId}/repos/{repoName}/tags": {
+      "get": {
+        "tags": ["repositories"],
+        "operationId": "listRepositoryTags",
+        "security": [{"CookieSession": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/RegistryId"},
+          {
+            "name": "repoName",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$"}
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "integer", "minimum": 1, "maximum": 100}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tags for the repository.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/v1/registries/{registryId}/members": {
       "get": {
         "tags": [
@@ -2134,6 +2171,30 @@
           "registryId",
           "repositories"
         ],
+        "additionalProperties": false
+      },
+      "Tag": {
+        "type": "object",
+        "properties": {
+          "tag": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"},
+          "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+          "mediaType": {"type": "string"},
+          "sizeBytes": {"type": ["integer", "null"], "format": "int64", "minimum": 0},
+          "platform": {"type": "string", "enum": ["single", "multi"]}
+        },
+        "required": ["tag", "digest", "mediaType", "sizeBytes", "platform"],
+        "additionalProperties": false
+      },
+      "TagPage": {
+        "type": "object",
+        "properties": {
+          "registryId": {"type": "integer", "format": "int64", "minimum": 1},
+          "repository": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$"},
+          "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
+          "repoUpdatedAt": {"type": ["string", "null"], "format": "date-time"},
+          "nextCursor": {"type": ["string", "null"]}
+        },
+        "required": ["registryId", "repository", "tags", "repoUpdatedAt", "nextCursor"],
         "additionalProperties": false
       },
       "RepositoryCreateRequest": {

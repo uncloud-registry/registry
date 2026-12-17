@@ -46,5 +46,27 @@
     "sizeBytes": 1073741824,
     "durationDays": 30,
     "redundancy": "medium"
+  },
+  "tagPage": {
+    "registryId": 42,
+    "repository": "site",
+    "tags": [
+      {
+        "tag": "latest",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "sizeBytes": 7000,
+        "platform": "single"
+      },
+      {
+        "tag": "multi",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "sizeBytes": null,
+        "platform": "multi"
+      }
+    ],
+    "repoUpdatedAt": "2026-12-17T10:00:00Z",
+    "nextCursor": "multi"
   }
 }
