@@ -792,6 +792,25 @@
       }
     },
     "/api/v1/registries/{registryId}/invites": {
+      "get": {
+        "tags": ["members"],
+        "operationId": "listInvites",
+        "security": [{"CookieSession": []}],
+        "responses": {
+          "200": {
+            "description": "Pending invites.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/PendingInviteList"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        },
+        "parameters": [{"$ref": "#/components/parameters/RegistryId"}]
+      },
       "post": {
         "tags": [
           "members"
@@ -1469,6 +1488,27 @@
         "required": [
           "role"
         ],
+        "additionalProperties": false
+      },
+      "PendingInvite": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "format": "int64", "minimum": 1},
+          "email": {"type": "string", "format": "email"},
+          "role": {"$ref": "#/components/schemas/Role"},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "expiresAt": {"type": "string", "format": "date-time"}
+        },
+        "required": ["id", "email", "role", "createdAt", "expiresAt"],
+        "additionalProperties": false
+      },
+      "PendingInviteList": {
+        "type": "object",
+        "properties": {
+          "registryId": {"type": "integer", "format": "int64", "minimum": 1},
+          "invites": {"type": "array", "items": {"$ref": "#/components/schemas/PendingInvite"}}
+        },
+        "required": ["registryId", "invites"],
         "additionalProperties": false
       },
       "Invite": {

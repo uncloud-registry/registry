@@ -71,6 +71,18 @@
   "updateMemberRoleRequest": {
     "role": "reader"
   },
+  "pendingInviteList": {
+    "registryId": 42,
+    "invites": [
+      {
+        "id": 501,
+        "email": "carol@example.com",
+        "role": "writer",
+        "createdAt": "2026-10-17T09:30:00Z",
+        "expiresAt": "2026-10-24T09:30:00Z"
+      }
+    ]
+  },
   "sentInvite": {
     "id": 501,
     "registryId": 42,

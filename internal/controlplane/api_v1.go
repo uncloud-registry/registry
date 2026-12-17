@@ -414,8 +414,8 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 		recognized = true
 	case len(sub) == 2 && sub[0] == "members" && r.Method == http.MethodPatch:
 		recognized, allowBadRegistryID = true, true
-	case len(sub) == 1 && sub[0] == "invites" && r.Method == http.MethodPost:
-		recognized, allowBadRegistryID = true, true
+	case len(sub) == 1 && sub[0] == "invites" && (r.Method == http.MethodPost || r.Method == http.MethodGet):
+		recognized, allowBadRegistryID = true, r.Method == http.MethodPost
 	case len(sub) == 3 && sub[0] == "invites" && sub[2] == "resend" && r.Method == http.MethodPost:
 		recognized, allowBadRegistryID = true, true
 	}
@@ -506,6 +506,10 @@ func (s *HTTPServer) serveV1Registries(w http.ResponseWriter, r *http.Request, s
 			return
 		}
 	case "invites":
+		if len(sub) == 1 && r.Method == http.MethodGet {
+			s.handleV1ListInvites(w, r, registryID)
+			return
+		}
 		if len(sub) == 1 && r.Method == http.MethodPost {
 			s.handleV1CreateInvite(w, r, registryID)
 			return
@@ -678,6 +682,19 @@ type v1Invite struct {
 	InvitedBy     string    `json:"invitedBy"`
 	ExpiresAt     time.Time `json:"expiresAt"`
 	CreatedAt     time.Time `json:"createdAt"`
+}
+
+type v1PendingInvite struct {
+	ID        int64     `json:"id"`
+	Email     string    `json:"email"`
+	Role      string    `json:"role"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+type v1PendingInviteList struct {
+	RegistryID int64             `json:"registryId"`
+	Invites    []v1PendingInvite `json:"invites"`
 }
 
 type v1InviteAcceptResult struct {
@@ -1228,6 +1245,39 @@ func (s *HTTPServer) handleV1UpdateMemberRole(w http.ResponseWriter, r *http.Req
 type v1InviteCreateRequest struct {
 	Email string `json:"email"`
 	Role  string `json:"role"`
+}
+
+// ListPendingInvites returns unexpired pending invites without tokens or links.
+func (s *Service) ListPendingInvites(ctx context.Context, userID, registryID int64) ([]v1PendingInvite, error) {
+	if _, err := s.requireCapability(ctx, userID, registryID, CapManageMembers); err != nil {
+		return nil, err
+	}
+	invites, err := s.Store.ListInvitesForRegistry(ctx, registryID)
+	if err != nil {
+		return nil, err
+	}
+	now := s.storageNow()
+	out := []v1PendingInvite{}
+	for _, invite := range invites {
+		if invite.Status != "pending" || !invite.ExpiresAt.After(now) {
+			continue
+		}
+		out = append(out, v1PendingInvite{ID: invite.ID, Email: invite.Email, Role: invite.Role, CreatedAt: invite.CreatedAt.UTC(), ExpiresAt: invite.ExpiresAt.UTC()})
+	}
+	return out, nil
+}
+
+func (s *HTTPServer) handleV1ListInvites(w http.ResponseWriter, r *http.Request, registryID int64) {
+	userID, _, ok := s.v1RequireUser(w, r)
+	if !ok {
+		return
+	}
+	invites, err := s.Service.ListPendingInvites(r.Context(), userID, registryID)
+	if err != nil {
+		s.writeV1ServiceError(w, err, http.StatusNotFound, http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, v1PendingInviteList{RegistryID: registryID, Invites: invites})
 }
 
 func (s *HTTPServer) handleV1CreateInvite(w http.ResponseWriter, r *http.Request, registryID int64) {

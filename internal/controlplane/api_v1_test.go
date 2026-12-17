@@ -990,6 +990,7 @@ func TestV1RuntimeSerializersValidateCanonicalFixtureVariants(t *testing.T) {
 		{"members-invites.json", "adminMember", "Member", &v1Member{}},
 		{"members-invites.json", "writerMember", "Member", &v1Member{}},
 		{"members-invites.json", "memberList", "MemberList", &v1MemberList{}},
+		{"members-invites.json", "pendingInviteList", "PendingInviteList", &v1PendingInviteList{}},
 		{"members-invites.json", "sentInvite", "Invite", &v1Invite{}},
 		{"members-invites.json", "failedInvite", "Invite", &v1Invite{}},
 		{"members-invites.json", "manualInvite", "Invite", &v1Invite{}},
