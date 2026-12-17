@@ -764,7 +764,8 @@ func isIdempotentBroadcast(err error) bool {
 	return errors.Is(err, ErrChainBroadcastKnown) ||
 		errors.Is(err, ErrChainBroadcastUnderpriced) ||
 		errors.Is(err, chainpkg.ErrTransactionAlreadyKnown) ||
-		errors.Is(err, chainpkg.ErrTransactionReplacementUnderpriced)
+		errors.Is(err, chainpkg.ErrTransactionReplacementUnderpriced) ||
+		errors.Is(err, chainpkg.ErrTransactionNonceTooLow)
 }
 
 func (e *ChainExecutor) fetchReceipt(ctx context.Context, hash common.Hash) (ReceiptState, error) {

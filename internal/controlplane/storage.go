@@ -311,7 +311,7 @@ func remainingSeconds(remaining, price *big.Int, blockTime time.Duration) int64 
 
 // ChainQuoteSource also prices top-ups; shares the configured chain client,
 // contract addresses, block time, quote TTL and gas margin with registry quotes.
-func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address, batchID [32]byte, depth uint8, days uint32) (TopUpPricing, error) {
+func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address, _ [32]byte, depth uint8, days uint32) (TopUpPricing, error) {
 	if s == nil || s.Client == nil || s.QuoteTTL <= 0 || s.BlockTime <= 0 || s.GasMarginBPS < 1 {
 		return TopUpPricing{}, ErrStorageNotConfigured
 	}
@@ -334,18 +334,17 @@ func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address,
 	if err != nil {
 		return TopUpPricing{}, ErrStorageUnavailable
 	}
-	approveGas, err := s.Client.EstimateGas(ctx, owner, s.BZZToken, approveData)
-	if err != nil || approveGas == 0 {
+	approveEstimate, err := s.Client.EstimateGas(ctx, owner, s.BZZToken, approveData)
+	if err != nil || approveEstimate == 0 {
 		return TopUpPricing{}, ErrStorageUnavailable
 	}
-	topUpData, err := chainpkg.EncodeTopUp(batchID, big.NewInt(1))
-	if err != nil {
-		return TopUpPricing{}, ErrStorageUnavailable
+	approveGas, fits := approveGasLimit(approveEstimate, s.GasMarginBPS)
+	if !fits {
+		return TopUpPricing{}, ErrStorageInvalid
 	}
-	topUpGas, err := s.Client.EstimateGas(ctx, owner, s.PostageContract, topUpData)
-	if err != nil || topUpGas == 0 {
-		return TopUpPricing{}, ErrStorageUnavailable
-	}
+	// topUp cannot be estimated before the approval exists (it reverts on the
+	// missing allowance), so it uses the fixed limit.
+	topUpGas := topUpGasLimit
 	blocks := int64(days) * 24 * int64(time.Hour)
 	blockCount := blocks / int64(s.BlockTime)
 	if blocks%int64(s.BlockTime) != 0 {
@@ -366,12 +365,14 @@ func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address,
 	if approveGas > math.MaxUint64-topUpGas {
 		return TopUpPricing{}, ErrStorageInvalid
 	}
+	// Native gas is budgeted at the submitted fee cap: a node only accepts a
+	// transaction when the sender holds gasLimit * maxFeePerGas.
+	feeCap := new(big.Int).Mul(new(big.Int).Set(gasPrice), big.NewInt(2))
 	gas := new(big.Int).SetUint64(approveGas + topUpGas)
-	gas.Mul(gas, new(big.Int).Set(gasPrice))
+	gas.Mul(gas, feeCap)
 	gas.Mul(gas, big.NewInt(int64(10000+s.GasMarginBPS)))
 	gas.Add(gas, big.NewInt(9999))
 	gas.Quo(gas, big.NewInt(10000))
-	feeCap := new(big.Int).Mul(new(big.Int).Set(gasPrice), big.NewInt(2))
 	validUntil := now.Add(s.QuoteTTL)
 	return TopUpPricing{
 		AmountPerChunk: amount,

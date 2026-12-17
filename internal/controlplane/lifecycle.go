@@ -596,10 +596,12 @@ func (w *LifecycleWorker) ensureFunded(ctx context.Context, claim LifecycleClaim
 	}
 	priced, err := w.Quotes.Quote(ctx, owner, inputs)
 	if err != nil {
+		log.Printf("registry lifecycle worker: registry %d: quote unavailable: %v", reg.ID, err)
 		return false, nil
 	}
 	balances, err := w.Funding.Balances(ctx, owner)
 	if err != nil {
+		log.Printf("registry lifecycle worker: registry %d: funding balances unavailable: %v", reg.ID, err)
 		return false, nil
 	}
 	if !fundedForQuote(balances, priced) {
@@ -695,10 +697,12 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 
 	priced, err := w.Quotes.Quote(ctx, owner, inputs)
 	if err != nil {
+		log.Printf("registry lifecycle worker: registry %d: quote unavailable: %v", reg.ID, err)
 		return false, nil
 	}
 	balances, err := w.Funding.Balances(ctx, owner)
 	if err != nil {
+		log.Printf("registry lifecycle worker: registry %d: funding balances unavailable: %v", reg.ID, err)
 		return false, nil
 	}
 	if !fundedForQuote(balances, priced) {
@@ -817,6 +821,7 @@ func (w *LifecycleWorker) failChain(ctx context.Context, claim LifecycleClaim, r
 	if chainFailureTerminal(err) {
 		return w.fail(ctx, claim, LifecycleStateBuying, reason, false)
 	}
+	log.Printf("registry lifecycle worker: registry %d: %s (will retry): %v", claim.RegistryID, reason, err)
 	if chainFailureRetryable(err) {
 		return w.release(ctx, claim)
 	}
@@ -945,6 +950,30 @@ func quoteRedundancyFor(name string) (quote.Redundancy, bool) {
 	return 0, false
 }
 
+// createBatchGasLimit and topUpGasLimit are the fixed gas limits used for
+// PostageStamp createBatch/topUp. Their gas cannot be estimated at quote time:
+// the registry owner has no BZZ allowance yet, so the contract reverts every
+// estimate. Measured on PostageStamp: createBatch uses ~275k (estimate ~295k),
+// topUp estimates ~182k. Only gas actually used is charged.
+const (
+	createBatchGasLimit uint64 = 400_000
+	topUpGasLimit       uint64 = 250_000
+)
+
+// approveGasLimit adds the gas margin to an approve estimate. The estimate is
+// taken with a placeholder amount; the real amount's extra non-zero calldata
+// bytes cost more, so the exact estimate as a limit runs out of gas.
+func approveGasLimit(estimate uint64, marginBPS uint32) (uint64, bool) {
+	limit := new(big.Int).SetUint64(estimate)
+	limit.Mul(limit, big.NewInt(10000+int64(marginBPS)))
+	limit.Add(limit, big.NewInt(9999))
+	limit.Quo(limit, big.NewInt(10000))
+	if !limit.IsUint64() {
+		return 0, false
+	}
+	return limit.Uint64(), true
+}
+
 // ChainQuoteSource prices a registry against live chain economics and gas
 // estimates. It performs read-only RPC calls and never signs or spends.
 type ChainQuoteSource struct {
@@ -988,18 +1017,17 @@ func (s *ChainQuoteSource) Quote(ctx context.Context, owner common.Address, inpu
 	if err != nil {
 		return LifecycleQuote{}, err
 	}
-	approveGas, err := s.Client.EstimateGas(ctx, owner, s.BZZToken, approveData)
+	approveEstimate, err := s.Client.EstimateGas(ctx, owner, s.BZZToken, approveData)
 	if err != nil {
 		return LifecycleQuote{}, err
 	}
-	createData, err := chainpkg.EncodeCreateBatch(owner, big.NewInt(1), 17, chainpkg.BucketDepth, [32]byte{}, true)
-	if err != nil {
-		return LifecycleQuote{}, err
+	approveGas, fits := approveGasLimit(approveEstimate, s.GasMarginBPS)
+	if !fits {
+		return LifecycleQuote{}, quote.ErrOverflow
 	}
-	createGas, err := s.Client.EstimateGas(ctx, owner, s.PostageContract, createData)
-	if err != nil {
-		return LifecycleQuote{}, err
-	}
+	// Native gas is budgeted at the submitted fee cap: a node only accepts a
+	// transaction when the sender holds gasLimit * maxFeePerGas.
+	feeCap := new(big.Int).Mul(gasPrice, big.NewInt(2))
 	priced, err := quote.Calculate(quote.Request{
 		SizeBytes:    inputs.SizeBytes,
 		Duration:     time.Duration(inputs.DurationDays) * 24 * time.Hour,
@@ -1008,13 +1036,12 @@ func (s *ChainQuoteSource) Quote(ctx context.Context, owner common.Address, inpu
 		GasMarginBPS: s.GasMarginBPS,
 	}, economics, quote.GasEstimates{
 		ApproveGas: approveGas,
-		CreateGas:  createGas,
-		GasPrice:   gasPrice,
+		CreateGas:  createBatchGasLimit,
+		GasPrice:   feeCap,
 	}, now, now, s.QuoteTTL)
 	if err != nil {
 		return LifecycleQuote{}, err
 	}
-	feeCap := new(big.Int).Mul(gasPrice, big.NewInt(2))
 	return LifecycleQuote{Quote: priced, GasFeeCap: feeCap, GasTipCap: new(big.Int).Set(gasPrice)}, nil
 }
 

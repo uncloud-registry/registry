@@ -884,6 +884,8 @@ func TestProductionBroadcastClassification(t *testing.T) {
 		{name: "success", hash: &hash},
 		{name: "already known", sendErr: "already known", want: chain.ErrTransactionAlreadyKnown},
 		{name: "underpriced", sendErr: "replacement transaction underpriced", want: chain.ErrTransactionReplacementUnderpriced},
+		{name: "nonce too low (geth)", sendErr: "nonce too low", want: chain.ErrTransactionNonceTooLow},
+		{name: "nonce too low (hardhat)", sendErr: "Nonce too low. Expected nonce to be 1 but got 0. Note that transactions can't be queued when automining.", want: chain.ErrTransactionNonceTooLow},
 		{name: "other error", sendErr: "execution reverted", want: chain.ErrRPCError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1208,6 +1210,11 @@ func TestChainExecutorRequiresBroadcastLookupProof(t *testing.T) {
 		{name: "underpriced identical", broadcast: ErrChainBroadcastUnderpriced, known: true, wantLookup: 1},
 		{name: "known absent", broadcast: ErrChainBroadcastKnown, known: false, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
 		{name: "underpriced absent", broadcast: ErrChainBroadcastUnderpriced, known: false, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
+		// A mined (even reverted) transaction is rebroadcast after a crash or
+		// a node that reports the revert as a send error: the node answers
+		// "nonce too low". The hash lookup decides whether it is ours.
+		{name: "nonce too low identical", broadcast: chain.ErrTransactionNonceTooLow, known: true, wantLookup: 1},
+		{name: "nonce too low absent", broadcast: chain.ErrTransactionNonceTooLow, known: false, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
 		{name: "lookup malformed", broadcast: ErrChainBroadcastUnderpriced, lookupErr: chain.ErrRPCBadResponse, want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
 		{name: "lookup dependency error", broadcast: ErrChainBroadcastUnderpriced, lookupErr: errors.New("https://user:pass@rpc.example.test/secret 0xdeadbeef"), want: ErrChainBroadcastUnconfirmed, wantLookup: 1},
 		{name: "lookup cancellation", broadcast: ErrChainBroadcastUnderpriced, lookupErr: context.Canceled, want: context.Canceled, wantLookup: 1},

@@ -55,8 +55,12 @@ var (
 	// success and continue to receipt polling.
 	ErrTransactionAlreadyKnown           = errors.New("chain: transaction already known")
 	ErrTransactionReplacementUnderpriced = errors.New("chain: transaction replacement underpriced")
-	errInvalidAmount                     = errors.New("chain: amount must be positive")
-	errInvalidConfig                     = errors.New("chain: invalid configuration")
+	// ErrTransactionNonceTooLow means the sender nonce is already used: the
+	// identical transaction may already be mined. Callers must prove it with a
+	// transaction-by-hash lookup before treating it as broadcast.
+	ErrTransactionNonceTooLow = errors.New("chain: transaction nonce too low")
+	errInvalidAmount          = errors.New("chain: amount must be positive")
+	errInvalidConfig          = errors.New("chain: invalid configuration")
 )
 
 // Client is the bounded JSON-RPC read client. It is safe for concurrent use.
@@ -643,6 +647,8 @@ func (c *Client) Broadcast(ctx context.Context, raw []byte) error {
 		case strings.Contains(msg, "replacement transaction underpriced"),
 			strings.Contains(msg, "replacement underpriced"):
 			return ErrTransactionReplacementUnderpriced
+		case strings.Contains(msg, "nonce too low"):
+			return ErrTransactionNonceTooLow
 		default:
 			return ErrRPCError
 		}
