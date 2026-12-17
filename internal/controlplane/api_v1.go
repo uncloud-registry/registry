@@ -536,7 +536,7 @@ type v1RegistrySummary struct {
 	ID               int64     `json:"id"`
 	Slug             string    `json:"slug"`
 	Host             string    `json:"host"`
-	ENSName          string    `json:"ensName"`
+	ENSName          *string   `json:"ensName"`
 	FeedOwnerAddress string    `json:"feedOwnerAddress"`
 	FundingAddress   string    `json:"fundingAddress"`
 	AnonymousPull    bool      `json:"anonymousPull"`
@@ -667,8 +667,13 @@ func v1RegistrySummaryFrom(reg Registry) v1RegistrySummary {
 		b := reg.DefaultStampBatchID
 		batch = &b
 	}
+	var ensName *string
+	if reg.ENSName != "" {
+		name := reg.ENSName
+		ensName = &name
+	}
 	return v1RegistrySummary{
-		ID: reg.ID, Slug: reg.Slug, Host: reg.Host, ENSName: reg.ENSName,
+		ID: reg.ID, Slug: reg.Slug, Host: reg.Host, ENSName: ensName,
 		FeedOwnerAddress: reg.FeedOwnerAddress, FundingAddress: reg.FeedOwnerAddress,
 		AnonymousPull: reg.AnonymousPull, LifecycleState: reg.ProvisioningState,
 		DefaultBatchID: batch, CreatedAt: reg.CreatedAt.UTC(),
@@ -818,11 +823,44 @@ func (s *HTTPServer) handleV1ListRegistries(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, v1RegistryList{Registries: out})
 }
 
+type v1RegistryStorageRequest struct {
+	SizeBytes    int64  `json:"sizeBytes"`
+	DurationDays int64  `json:"durationDays"`
+	Redundancy   string `json:"redundancy"`
+}
+
 type v1RegistryCreateRequest struct {
-	Slug          string `json:"slug"`
-	Host          string `json:"host"`
-	ENSName       string `json:"ensName"`
-	AnonymousPull *bool  `json:"anonymousPull"`
+	Slug          string                    `json:"slug"`
+	AnonymousPull *bool                     `json:"anonymousPull"`
+	Storage       *v1RegistryStorageRequest `json:"storage"`
+}
+
+// v1DefaultRegistryStorage is quoted when a create request omits storage.
+var v1DefaultRegistryStorage = RegistryQuoteInputs{SizeBytes: 1 << 30, DurationDays: 30, Redundancy: "medium"}
+
+// v1RemovedCreateField names a pre-1.1 create field present in body, or "".
+func v1RemovedCreateField(body []byte) string {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(body, &object) != nil {
+		return ""
+	}
+	for _, name := range []string{"host", "ensName"} {
+		if _, ok := object[name]; ok {
+			return name
+		}
+	}
+	return ""
+}
+
+// v1StorageInputs validates a storage request; nil selects the defaults.
+func v1StorageInputs(req *v1RegistryStorageRequest) (RegistryQuoteInputs, bool) {
+	if req == nil {
+		return v1DefaultRegistryStorage, true
+	}
+	if req.SizeBytes < 1 || req.DurationDays < 1 || (req.Redundancy != "none" && req.Redundancy != "medium") {
+		return RegistryQuoteInputs{}, false
+	}
+	return RegistryQuoteInputs{SizeBytes: uint64(req.SizeBytes), DurationDays: uint64(req.DurationDays), Redundancy: req.Redundancy}, true
 }
 
 var v1RegistrySlugPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -832,23 +870,28 @@ func (s *HTTPServer) handleV1CreateRegistry(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if removed := v1RemovedCreateField(requestBodyFromContext(r.Context())); removed != "" {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", removed+" is no longer accepted; host and ENS name are derived from slug", false)
+		return
+	}
 	var req v1RegistryCreateRequest
 	if !s.readV1JSON(w, r, &req, 4<<10) {
 		return
 	}
-	if req.Slug == "" || req.Host == "" || req.ENSName == "" {
-		writeV1Error(w, http.StatusBadRequest, "validation_failed", "slug, host and ensName are required", false)
+	if !v1RegistrySlugPattern.MatchString(req.Slug) {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "slug must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", false)
 		return
 	}
-	if !v1RegistrySlugPattern.MatchString(req.Slug) || len(req.Host) > 253 || len(req.ENSName) > 253 {
-		writeV1Error(w, http.StatusBadRequest, "validation_failed", "request did not validate", false)
+	inputs, ok := v1StorageInputs(req.Storage)
+	if !ok {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "storage requires sizeBytes >= 1, durationDays >= 1 and redundancy none or medium", false)
 		return
 	}
 	anonymousPull := false
 	if req.AnonymousPull != nil {
 		anonymousPull = *req.AnonymousPull
 	}
-	created, err := s.Service.CreateV1Registry(r.Context(), userID, req.Slug, req.Host, req.ENSName, anonymousPull)
+	created, err := s.Service.CreateV1Registry(r.Context(), userID, req.Slug, anonymousPull, inputs)
 	if err != nil {
 		s.writeV1ServiceError(w, err, http.StatusServiceUnavailable, http.StatusBadRequest, http.StatusForbidden, http.StatusConflict)
 		return
@@ -1301,11 +1344,19 @@ type v1CreatedRegistry struct {
 	Quote v1RegistryQuote
 }
 
-func (s *Service) CreateV1Registry(ctx context.Context, ownerUserID int64, slug, host, ensName string, anonymousPull bool) (v1CreatedRegistry, error) {
+func (s *Service) CreateV1Registry(ctx context.Context, ownerUserID int64, slug string, anonymousPull bool, inputs RegistryQuoteInputs) (v1CreatedRegistry, error) {
 	if !s.v1Available() || !s.LifecycleProvisioningAvailable || isNilDependency(s.Quotes) || isNilDependency(s.Postage) || s.BlockTime <= 0 {
 		return v1CreatedRegistry{}, ErrStorageNotConfigured
 	}
-	inputs := RegistryQuoteInputs{SizeBytes: 1 << 30, DurationDays: 30, Redundancy: "medium"}
+	domain := strings.TrimSpace(s.RegistryDomain)
+	if domain == "" {
+		return v1CreatedRegistry{}, ErrStorageNotConfigured
+	}
+	host := slug + "." + domain
+	ensName := ""
+	if s.ENSSuffix != "" {
+		ensName = slug + "." + s.ENSSuffix
+	}
 	var priced v1RegistryQuote
 	created, err := s.createRegistryWithQuote(ctx, ownerUserID, slug, host, ensName, anonymousPull, inputs, func(reg *Registry) error {
 		var err error

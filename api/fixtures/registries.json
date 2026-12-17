@@ -66,8 +66,6 @@
   },
   "registryCreateRequest": {
     "slug": "team-docs",
-    "host": "docs.example.com",
-    "ensName": "team-docs.eth",
     "anonymousPull": true
   }
 }

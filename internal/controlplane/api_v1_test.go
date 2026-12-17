@@ -720,7 +720,7 @@ func TestV1CSRFRequiredOnMutations(t *testing.T) {
 
 	status, body := h.do(t, v1Req{
 		method: http.MethodPost, path: "/api/v1/registries", session: session,
-		body: `{"slug":"acme","host":"acme.example.com","ensName":"acme.eth","anonymousPull":true}`,
+		body: `{"slug":"acme","anonymousPull":true}`,
 	})
 	if status != http.StatusForbidden {
 		t.Fatalf("POST without CSRF status = %d, want 403 (body %v)", status, body)
@@ -735,7 +735,7 @@ func TestV1CSRFInvalidEnvelope(t *testing.T) {
 	status, body := h.do(t, v1Req{
 		method: http.MethodPost, path: "/api/v1/registries", session: session,
 		csrf: "not-64-hex",
-		body: `{"slug":"acme","host":"acme.example.com","ensName":"acme.eth","anonymousPull":true}`,
+		body: `{"slug":"acme","anonymousPull":true}`,
 	})
 	if status != http.StatusForbidden {
 		t.Fatalf("POST with malformed CSRF status = %d, want 403 (body %v)", status, body)
@@ -781,13 +781,13 @@ func TestV1JSONRequiresExactMediaTypeAndClosedObject(t *testing.T) {
 	h := newV1Harness(t)
 	_, session := h.register(t, "alice@example.com")
 	for _, tc := range []struct{ body, contentType string }{
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth"}`, "application/json; charset=utf-8"},
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth"}`, "text/plain"},
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth","surprise":1}`, "application/json"},
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth"} {}`, "application/json"},
+		{`{"slug":"x"}`, "application/json; charset=utf-8"},
+		{`{"slug":"x"}`, "text/plain"},
+		{`{"slug":"x","surprise":1}`, "application/json"},
+		{`{"slug":"x"} {}`, "application/json"},
 		{`[]`, "application/json"},
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth","anonymousPull":null}`, "application/json"},
-		{`{"slug":"x","host":"x.uncloud-registry.com","ensName":"x.eth","slug":"y"}`, "application/json"},
+		{`{"slug":"x","anonymousPull":null}`, "application/json"},
+		{`{"slug":"x","slug":"y"}`, "application/json"},
 	} {
 		status, body := h.do(t, v1Req{method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session), body: tc.body, ctype: tc.contentType})
 		if status != 400 {
@@ -809,7 +809,7 @@ func TestV1NilServiceFailsClosed(t *testing.T) {
 func TestV1InvalidBearerCannotMutateWithCookie(t *testing.T) {
 	h := newV1Harness(t)
 	user, session := h.register(t, "alice@example.com")
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/registries", strings.NewReader(`{"slug":"acme","host":"acme.uncloud-registry.com","ensName":"acme.eth"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/registries", strings.NewReader(`{"slug":"acme"}`))
 	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer forged")
@@ -1219,7 +1219,7 @@ func TestV1CSRFRequiresExactlyOneHeaderValue(t *testing.T) {
 	h := newV1Harness(t)
 	_, session := h.register(t, "alice@example.com")
 	for _, values := range [][]string{{""}, {" "}, {h.csrf(t, session), ""}, {h.csrf(t, session), h.csrf(t, session)}} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/registries", strings.NewReader(`{"slug":"acme","host":"acme.uncloud-registry.com","ensName":"acme.eth"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/registries", strings.NewReader(`{"slug":"acme"}`))
 		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
@@ -1287,7 +1287,7 @@ func TestV1RequestSchemaRequiredAndModeSpecificFields(t *testing.T) {
 	for _, tc := range []v1Req{
 		{method: http.MethodPatch, path: "/api/v1/registries/42", body: `{}`},
 		{method: http.MethodPost, path: "/api/v1/registries/42/repos", body: `{"name":"site","mode":"management","sizeBytes":1}`},
-		{method: http.MethodPost, path: "/api/v1/registries", body: `{"slug":"Bad","host":"Bad.uncloud-registry.com","ensName":"bad.eth"}`},
+		{method: http.MethodPost, path: "/api/v1/registries", body: `{"slug":"Bad"}`},
 		{method: http.MethodPost, path: "/api/v1/invites/accept", body: `{"token":"` + strings.Repeat("a", 513) + `"}`},
 	} {
 		tc.session, tc.csrf = session, h.csrf(t, session)
@@ -1304,14 +1304,14 @@ func TestV1CreateListDetailAndQuoteRuntimeSchemas(t *testing.T) {
 	h.service.Postage = &storageChain{economics: chainpkg.Economics{LastPrice: 10, BlockNumber: 100}}
 	h.service.BlockTime = 12 * time.Second
 	_, session := h.register(t, "alice@example.com")
-	status, body := h.do(t, v1Req{method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session), body: `{"slug":"acme","host":"acme.uncloud-registry.com","ensName":"acme.eth"}`})
+	status, body := h.do(t, v1Req{method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session), body: `{"slug":"acme"}`})
 	if status != 201 {
 		t.Fatalf("create = %d %v", status, body)
 	}
 	assertV1Schema(t, "RegistryDetail", body)
 	reg := body["registry"].(map[string]any)
 	id := strconv.FormatInt(int64(reg["id"].(float64)), 10)
-	status, body = h.do(t, v1Req{method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session), body: `{"slug":"acme","host":"acme.uncloud-registry.com","ensName":"acme.eth"}`})
+	status, body = h.do(t, v1Req{method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session), body: `{"slug":"acme"}`})
 	if status != http.StatusConflict {
 		t.Fatalf("duplicate create = %d %v, want 409", status, body)
 	}
@@ -1357,7 +1357,7 @@ func TestV1CreateListDetailAndQuoteRuntimeSchemas(t *testing.T) {
 	}
 }
 
-func TestV1CreatePersistsSchemaValidCustomHost(t *testing.T) {
+func TestV1CreatePersistsDerivedHost(t *testing.T) {
 	h := newV1Harness(t)
 	h.service.Quotes = &lifecycleQuotes{quote: quote.Quote{Depth: 20, UsableBytes: 1 << 20, InitialBalancePerChunk: big.NewInt(10), TotalBZZ: big.NewInt(100), NativeGasCost: big.NewInt(7), ValidUntil: time.Now().Add(time.Hour)}}
 	h.service.Postage = &storageChain{economics: chainpkg.Economics{LastPrice: 10, BlockNumber: 100}}
@@ -1365,22 +1365,22 @@ func TestV1CreatePersistsSchemaValidCustomHost(t *testing.T) {
 	_, session := h.register(t, "custom-host@example.com")
 	status, body := h.do(t, v1Req{
 		method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session),
-		body: `{"slug":"team-docs","host":"docs.example.com","ensName":"team-docs.eth"}`,
+		body: `{"slug":"team-docs"}`,
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create = %d %v, want 201", status, body)
 	}
 	registry := body["registry"].(map[string]any)
-	if registry["host"] != "docs.example.com" {
-		t.Fatalf("host = %v, want supplied custom host", registry["host"])
+	if registry["host"] != "team-docs.uncloud-registry.com" {
+		t.Fatalf("host = %v, want derived host", registry["host"])
 	}
 	id := int64(registry["id"].(float64))
 	stored, err := h.store.FindRegistryByID(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Host != "docs.example.com" {
-		t.Fatalf("stored host = %q, want supplied custom host", stored.Host)
+	if stored.Host != "team-docs.uncloud-registry.com" {
+		t.Fatalf("stored host = %q, want derived host", stored.Host)
 	}
 	h.service.Quotes = nil
 	h.service.Postage = nil
@@ -1427,7 +1427,7 @@ func TestV1CreateSecuresQuoteBeforePersistingRegistry(t *testing.T) {
 	user, session := h.register(t, "prequote@example.com")
 	status, body := h.do(t, v1Req{
 		method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session),
-		body: `{"slug":"prequote","host":"prequote.uncloud-registry.com","ensName":"prequote.eth"}`,
+		body: `{"slug":"prequote"}`,
 	})
 	if status != http.StatusCreated {
 		t.Fatalf("create = %d %v, want 201", status, body)
@@ -1450,7 +1450,7 @@ func TestV1CreateRequiresLifecycleWorkerBeforeMutation(t *testing.T) {
 	user, session := h.register(t, "no-worker@example.com")
 	status, body := h.do(t, v1Req{
 		method: http.MethodPost, path: "/api/v1/registries", session: session, csrf: h.csrf(t, session),
-		body: `{"slug":"stranded","host":"stranded.example.com","ensName":"stranded.eth"}`,
+		body: `{"slug":"stranded"}`,
 	})
 	if status != http.StatusServiceUnavailable {
 		t.Fatalf("create without lifecycle worker = %d %v, want 503", status, body)

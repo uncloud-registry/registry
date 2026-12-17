@@ -104,7 +104,7 @@ func TestPhase4LocalRoundTrip(t *testing.T) {
 	h.worker.Quotes = service.Quotes
 	service.BlockTime = time.Second
 	public := NewHTTPServer(service, auth.SubjectResolver{Tokens: service.Tokens})
-	createResp := callJSON(t, public, http.MethodPost, "/api/v1/registries", ownerToken, `{"slug":"phase4","host":"phase4.phase4.test","ensName":"phase4.eth","anonymousPull":false}`)
+	createResp := callJSON(t, public, http.MethodPost, "/api/v1/registries", ownerToken, `{"slug":"phase4","anonymousPull":false}`)
 	var createBody struct {
 		Registry struct {
 			ID int64 `json:"id"`

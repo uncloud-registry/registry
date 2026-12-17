@@ -1464,7 +1464,7 @@
             "maxLength": 253
           },
           "ensName": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 253
           },
@@ -1636,24 +1636,39 @@
             "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
             "maxLength": 63
           },
-          "host": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 253
-          },
-          "ensName": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 253
-          },
           "anonymousPull": {
             "type": "boolean"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/RegistryStorageRequest"
           }
         },
         "required": [
-          "slug",
-          "host",
-          "ensName"
+          "slug"
+        ],
+        "additionalProperties": false,
+        "description": "Host and ENS name are derived from slug (contract 1.1.0); host and ensName are rejected."
+      },
+      "RegistryStorageRequest": {
+        "type": "object",
+        "properties": {
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "durationDays": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "redundancy": {
+            "$ref": "#/components/schemas/Redundancy"
+          }
+        },
+        "required": [
+          "sizeBytes",
+          "durationDays",
+          "redundancy"
         ],
         "additionalProperties": false
       },
