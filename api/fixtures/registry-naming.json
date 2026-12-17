@@ -1,0 +1,10 @@
+{
+  "withEns": {
+    "registryDomain": "uncloud-registry.com",
+    "ensSuffix": "eth"
+  },
+  "withoutEns": {
+    "registryDomain": "uncloud-registry.com",
+    "ensSuffix": null
+  }
+}

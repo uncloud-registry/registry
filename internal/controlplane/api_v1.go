@@ -361,6 +361,11 @@ func (s *HTTPServer) serveAPIV1(w http.ResponseWriter, r *http.Request) {
 			s.handleV1Chain(w, r)
 			return
 		}
+	case "registry-naming":
+		if len(segs) == 1 && r.Method == http.MethodGet {
+			s.handleV1RegistryNaming(w, r)
+			return
+		}
 	case "quote":
 		if len(segs) == 1 && r.Method == http.MethodGet {
 			s.handleV1PreCreateQuote(w, r)
@@ -859,6 +864,25 @@ func (s *HTTPServer) handleV1Chain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.ChainInfo)
+}
+
+func (s *HTTPServer) handleV1RegistryNaming(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.v1RequireUser(w, r); !ok {
+		return
+	}
+	if s.Service.RegistryDomain == "" {
+		s.writeV1ServiceError(w, ErrStorageNotConfigured, http.StatusServiceUnavailable)
+		return
+	}
+	var suffix *string
+	if s.Service.ENSSuffix != "" {
+		value := s.Service.ENSSuffix
+		suffix = &value
+	}
+	writeJSON(w, http.StatusOK, struct {
+		RegistryDomain string  `json:"registryDomain"`
+		ENSSuffix      *string `json:"ensSuffix"`
+	}{s.Service.RegistryDomain, suffix})
 }
 
 func (s *HTTPServer) handleV1ListRegistries(w http.ResponseWriter, r *http.Request) {

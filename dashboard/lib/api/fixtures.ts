@@ -3,6 +3,7 @@ import errorsJson from "../../../api/fixtures/errors.json" with { type: "json" }
 import membersInvitesJson from "../../../api/fixtures/members-invites.json" with { type: "json" };
 import quoteJson from "../../../api/fixtures/quote.json" with { type: "json" };
 import registriesJson from "../../../api/fixtures/registries.json" with { type: "json" };
+import registryNamingJson from "../../../api/fixtures/registry-naming.json" with { type: "json" };
 import registryLifecycleJson from "../../../api/fixtures/registry-lifecycle.json" with { type: "json" };
 import repositoriesJson from "../../../api/fixtures/repositories.json" with { type: "json" };
 import sessionJson from "../../../api/fixtures/session-authenticated.json" with { type: "json" };
@@ -22,6 +23,8 @@ export const registrySummary = parseSchema(
 );
 export const registryDetail = parseSchema("RegistryDetail", registriesJson.registryDetail);
 export const registryList = parseSchema("RegistryList", registriesJson.registryList);
+export const registryNamingWithEns = parseSchema("RegistryNaming", registryNamingJson.withEns);
+export const registryNamingWithoutEns = parseSchema("RegistryNaming", registryNamingJson.withoutEns);
 
 export const registryQuote = parseSchema("RegistryQuote", quoteJson.registryQuote);
 export const topUpQuote = parseSchema("TopUpQuote", quoteJson.topUpQuote);

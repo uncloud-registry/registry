@@ -356,6 +356,7 @@ same binary, is the only client.
 - Repository `lastPushAt` and tag page `repoUpdatedAt` now report the latest
   succeeded feed signer operation time; both remain null until a push commits.
   `GET /api/v1/registries/{id}/repos` declares 503 for storage read failures.
+- `GET /api/v1/registry-naming` exposes authenticated host/ENS suffix preview configuration.
 
 - `POST /api/v1/registries` takes `slug`, optional `anonymousPull` and
   optional `storage {sizeBytes, durationDays, redundancy}`. `host` and

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { errorFixtures } from "../lib/api/fixtures";
+import { errorFixtures, registryNamingWithEns } from "../lib/api/fixtures";
 import {
   MockAbortError,
   MockApiClient,
@@ -12,6 +12,10 @@ import { errorStatusFor, operationIds } from "../lib/api/types";
 import type { OperationId } from "../lib/api/types";
 
 describe("MockApiClient", () => {
+  it("returns the configured registry naming fixture", async () => {
+    const client = new MockApiClient();
+    expect(await client.call("getRegistryNaming")).toEqual(registryNamingWithEns);
+  });
   it("simulates the declared repository-list storage error", async () => {
     const client = new MockApiClient({ behaviors: {
       listRepositories: { type: "error", code: "chain_unavailable" },
@@ -25,8 +29,8 @@ describe("MockApiClient", () => {
     vi.useRealTimers();
   });
 
-  it("is keyed by exactly the 21 contract operationIds", () => {
-    expect(operationIds).toHaveLength(21);
+  it("is keyed by exactly the 22 contract operationIds", () => {
+    expect(operationIds).toHaveLength(22);
     expect([...mockSuccessOperationIds].sort()).toEqual([...operationIds].sort());
   });
 

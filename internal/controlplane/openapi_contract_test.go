@@ -52,6 +52,7 @@ type oapiOperation struct {
 var oapiExpectedOperations = []oapiOperation{
 	{"GET", "/api/v1/session", "getSession", "", "200", "Session"},
 	{"GET", "/api/v1/chain", "getChain", "", "200", "Chain"},
+	{"GET", "/api/v1/registry-naming", "getRegistryNaming", "", "200", "RegistryNaming"},
 	{"GET", "/api/v1/quote", "getStorageQuote", "", "200", "StorageQuote"},
 	{"GET", "/api/v1/registries", "listRegistries", "", "200", "RegistryList"},
 	{"POST", "/api/v1/registries", "createRegistry", "RegistryCreateRequest", "201", "RegistryDetail"},
@@ -102,6 +103,7 @@ var oapiExpectedRequired = map[string][]string{
 	"User":                       {"id", "email", "createdAt"},
 	"Session":                    {"user", "csrfToken"},
 	"Chain":                      {"chainId", "chainName", "rpcUrl", "bzzContractAddress", "postageContractAddress", "blockTimeSeconds"},
+	"RegistryNaming":             {"registryDomain", "ensSuffix"},
 	"Capabilities":               {"canPull", "canPush", "canCreateRepo", "canManageMembers", "canTopUp"},
 	"Member":                     {"id", "userId", "email", "role", "isOwner", "capabilities", "policyState", "createdAt"},
 	"MemberList":                 {"registryId", "members"},
@@ -154,6 +156,7 @@ var oapiExpectedRequired = map[string][]string{
 var oapiExpectedErrorStatuses = map[string][]string{
 	"getSession":             {"401"},
 	"getChain":               {"401", "503"},
+	"getRegistryNaming":      {"401", "503"},
 	"getStorageQuote":        {"400", "401", "503"},
 	"listRegistries":         {"401"},
 	"createRegistry":         {"400", "401", "403", "409", "503"},
@@ -201,6 +204,7 @@ var oapiImplementedFormats = map[string]bool{
 var oapiFixtureFiles = []string{
 	"session-authenticated.json",
 	"chain.json",
+	"registry-naming.json",
 	"registries.json",
 	"registry-lifecycle.json",
 	"quote.json",
@@ -225,6 +229,8 @@ var oapiFixtureManifest = []oapiFixtureEntry{
 
 	{"chain.json", "mainnetChain", "Chain"},
 	{"chain.json", "sepoliaChain", "Chain"},
+	{"registry-naming.json", "withEns", "RegistryNaming"},
+	{"registry-naming.json", "withoutEns", "RegistryNaming"},
 
 	{"registries.json", "registrySummary", "RegistrySummary"},
 	{"registries.json", "registryDetail", "RegistryDetail"},

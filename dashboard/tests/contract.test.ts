@@ -240,7 +240,7 @@ describe("generated contract types", () => {
 
   it("pins exactly the OpenAPI operationIds", () => {
     expect([...operationIds]).toEqual(collectOperationIds(contract));
-    expect(operationIds).toHaveLength(21);
+    expect(operationIds).toHaveLength(22);
   });
 
   it("maps every operationId to its request and success DTO from the contract", () => {
@@ -284,7 +284,7 @@ describe("generated contract types", () => {
 });
 
 describe("canonical fixture files", () => {
-  it("exist as the nine frozen wire fixtures", async () => {
+  it("exist as the ten frozen wire fixtures", async () => {
     const { readdirSync } = await import("node:fs");
     const files = readdirSync(fixturesDir).filter((name) => name.endsWith(".json")).sort();
     expect(files).toEqual([
@@ -294,6 +294,7 @@ describe("canonical fixture files", () => {
       "quote.json",
       "registries.json",
       "registry-lifecycle.json",
+      "registry-naming.json",
       "repositories.json",
       "session-authenticated.json",
       "stamps.json",

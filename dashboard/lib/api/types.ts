@@ -1,6 +1,6 @@
 // AUTO-GENERATED FILE. DO NOT EDIT.
 // Source contract: api/openapi-v1.json
-// Contract sha256: 4204f9680c1274e88adcc20f5e8cbe45a88e3bd30043f50feae6d0e34f678383
+// Contract sha256: 733d55de7df9f1b9237f1995d24bc95a5be9b6de5c06a095a192718accba301e
 // Regenerate with: npm run generate:api
 // Verify with:     npm run check:api
 
@@ -106,6 +106,12 @@ export interface Chain {
   postageContractAddress: string;
   blockTimeSeconds: number;
   minValidityBlocks?: number;
+}
+
+/** Public host and ENS suffix configuration for registry previews. */
+export interface RegistryNaming {
+  registryDomain: string;
+  ensSuffix: string | null;
 }
 
 export interface Capabilities {
@@ -493,6 +499,7 @@ export interface ServiceUnavailableError {
 export const operationIds = [
   "getSession",
   "getChain",
+  "getRegistryNaming",
   "getStorageQuote",
   "listRegistries",
   "createRegistry",
@@ -529,6 +536,7 @@ export interface SchemaTypes {
   User: User;
   Session: Session;
   Chain: Chain;
+  RegistryNaming: RegistryNaming;
   Capabilities: Capabilities;
   Member: Member;
   MemberList: MemberList;
@@ -620,6 +628,7 @@ export const REQUEST_SCHEMAS: { readonly [K in RequestOperationId]: SchemaName }
 export const OPERATION_ERRORS = {
   getSession: { "401": "unauthenticated" },
   getChain: { "401": "unauthenticated", "503": "chain_unavailable" },
+  getRegistryNaming: { "401": "unauthenticated", "503": "chain_unavailable" },
   getStorageQuote: { "400": "validation_failed", "401": "unauthenticated", "503": "chain_unavailable" },
   listRegistries: { "401": "unauthenticated" },
   createRegistry: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "409": "conflict", "503": "chain_unavailable" },
@@ -656,6 +665,7 @@ export interface OperationMeta {
 export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
   getSession: { method: "get", path: "/api/v1/session", tags: ["session"], successStatus: 200, successSchema: "Session", requestSchema: null, errorStatuses: [401], queryParameters: [], },
   getChain: { method: "get", path: "/api/v1/chain", tags: ["chain"], successStatus: 200, successSchema: "Chain", requestSchema: null, errorStatuses: [401, 503], queryParameters: [], },
+  getRegistryNaming: { method: "get", path: "/api/v1/registry-naming", tags: ["registries"], successStatus: 200, successSchema: "RegistryNaming", requestSchema: null, errorStatuses: [401, 503], queryParameters: [], },
   getStorageQuote: { method: "get", path: "/api/v1/quote", tags: ["registries"], successStatus: 200, successSchema: "StorageQuote", requestSchema: null, errorStatuses: [400, 401, 503], queryParameters: [{"name":"sizeBytes","required":true,"schema":{"kind":"number","integer":true,"format":"int64","minimum":1}},{"name":"durationDays","required":true,"schema":{"kind":"number","integer":true,"minimum":1}},{"name":"redundancy","required":true,"schema":{"kind":"ref","ref":"Redundancy"}}], },
   listRegistries: { method: "get", path: "/api/v1/registries", tags: ["registries"], successStatus: 200, successSchema: "RegistryList", requestSchema: null, errorStatuses: [401], queryParameters: [], },
   createRegistry: { method: "post", path: "/api/v1/registries", tags: ["registries"], successStatus: 201, successSchema: "RegistryDetail", requestSchema: "RegistryCreateRequest", errorStatuses: [400, 401, 403, 409, 503], queryParameters: [], },
@@ -680,6 +690,7 @@ export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
 export interface OperationResponseMap {
   getSession: Session;
   getChain: Chain;
+  getRegistryNaming: RegistryNaming;
   getStorageQuote: StorageQuote;
   listRegistries: RegistryList;
   createRegistry: RegistryDetail;
@@ -745,6 +756,7 @@ export const SCHEMAS: { readonly [K in SchemaName]: SchemaSpec } = {
   "User": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"email":{"kind":"string","format":"email","maxLength":320},"createdAt":{"kind":"string","format":"date-time"}},"required":["id","email","createdAt"],"additionalProperties":false},
   "Session": {"kind":"object","properties":{"user":{"kind":"ref","ref":"User"},"csrfToken":{"kind":"string","minLength":1,"maxLength":512}},"required":["user","csrfToken"],"additionalProperties":false},
   "Chain": {"kind":"object","properties":{"chainId":{"kind":"number","integer":true,"format":"int64","minimum":1},"chainName":{"kind":"string","maxLength":64},"rpcUrl":{"kind":"string","format":"uri"},"explorerUrl":{"kind":"string","format":"uri"},"bzzContractAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"postageContractAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"blockTimeSeconds":{"kind":"number","integer":true,"minimum":1},"minValidityBlocks":{"kind":"number","integer":true,"minimum":0}},"required":["chainId","chainName","rpcUrl","bzzContractAddress","postageContractAddress","blockTimeSeconds"],"additionalProperties":false},
+  "RegistryNaming": {"kind":"object","properties":{"registryDomain":{"kind":"string","minLength":1},"ensSuffix":{"kind":"union","members":[{"kind":"string"},{"kind":"null"}]}},"required":["registryDomain","ensSuffix"],"additionalProperties":false},
   "Capabilities": {"kind":"object","properties":{"canPull":{"kind":"boolean"},"canPush":{"kind":"boolean"},"canCreateRepo":{"kind":"boolean"},"canManageMembers":{"kind":"boolean"},"canTopUp":{"kind":"boolean"}},"required":["canPull","canPush","canCreateRepo","canManageMembers","canTopUp"],"additionalProperties":false},
   "Member": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"userId":{"kind":"number","integer":true,"format":"int64","minimum":1},"email":{"kind":"string","format":"email","maxLength":320},"role":{"kind":"ref","ref":"Role"},"isOwner":{"kind":"boolean"},"capabilities":{"kind":"ref","ref":"Capabilities"},"policyState":{"kind":"ref","ref":"PolicyState"},"createdAt":{"kind":"string","format":"date-time"}},"required":["id","userId","email","role","isOwner","capabilities","policyState","createdAt"],"additionalProperties":false},
   "MemberList": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"members":{"kind":"array","items":{"kind":"ref","ref":"Member"}}},"required":["registryId","members"],"additionalProperties":false},

@@ -171,6 +171,37 @@ func TestV1SessionAcceptsOneRawCookieAndQuotedValidSyntax(t *testing.T) {
 	}
 }
 
+func TestV1RegistryNaming(t *testing.T) {
+	h := newV1Harness(t)
+	_, session := h.register(t, "naming@example.com")
+	path := "/api/v1/registry-naming"
+
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: path})
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, body %v", status, body)
+	}
+	assertV1Error(t, body, "unauthenticated", false)
+
+	h.service.ENSSuffix = "eth"
+	status, body = h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusOK || len(body) != 2 || body["registryDomain"] != "uncloud-registry.com" || body["ensSuffix"] != "eth" {
+		t.Fatalf("configured naming = %d %v", status, body)
+	}
+
+	h.service.ENSSuffix = ""
+	status, body = h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusOK || len(body) != 2 || body["registryDomain"] != "uncloud-registry.com" || body["ensSuffix"] != nil {
+		t.Fatalf("no ENS suffix = %d %v", status, body)
+	}
+
+	h.service.RegistryDomain = ""
+	status, body = h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable naming = %d %v", status, body)
+	}
+	assertV1Error(t, body, "chain_unavailable", true)
+}
+
 // ---------------------------------------------------------------------------
 // Slice 1: routing, namespace rejection, session bootstrap, chain, error
 // envelope shapes.

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   authenticatedSession,
   errorFixtures,
+  registryNamingWithEns,
   memberList,
   sentInvite,
   stampList,
@@ -70,6 +71,16 @@ function rawClient(client: FetchApiClient): (id: OperationId, options?: unknown)
 }
 
 describe("FetchApiClient request safety", () => {
+  it("fetches registry naming as a session GET without request options", async () => {
+    const naming = registryNamingWithEns;
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse(naming));
+    const client = new FetchApiClient({ fetch: fetchImpl });
+    expect(await client.call("getRegistryNaming")).toEqual(naming);
+    expect(calls[0].url).toBe("/api/v1/registry-naming");
+    expect(calls[0].init.method).toBe("GET");
+    expect(calls[0].init.credentials).toBe("same-origin");
+    expect(calls[0].init.body).toBeUndefined();
+  });
   it("accepts the declared repository-list storage error", async () => {
     const { fetchImpl } = recordingFetch(() => jsonResponse(errorFixtures.chainUnavailable, 503));
     const client = new FetchApiClient({ fetch: fetchImpl });

@@ -101,6 +101,37 @@
         }
       }
     },
+    "/api/v1/registry-naming": {
+      "get": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "getRegistryNaming",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public registry naming configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryNaming"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
     "/api/v1/quote": {
       "get": {
         "tags": [
@@ -1384,6 +1415,24 @@
         ],
         "additionalProperties": false,
         "description": "Deployment chain configuration."
+      },
+      "RegistryNaming": {
+        "type": "object",
+        "properties": {
+          "registryDomain": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ensSuffix": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": [
+          "registryDomain",
+          "ensSuffix"
+        ],
+        "additionalProperties": false,
+        "description": "Public host and ENS suffix configuration for registry previews."
       },
       "Capabilities": {
         "type": "object",

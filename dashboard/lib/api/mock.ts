@@ -8,6 +8,7 @@ import {
   memberList,
   registryDetail,
   registryList,
+  registryNamingWithEns,
   registryQuote,
   registrySummary,
   repositoryList,
@@ -36,6 +37,7 @@ const ERROR_BY_CODE = new Map<ErrorCode, ContractError>(
 const SUCCESS: OperationResponseMap = {
   getSession: authenticatedSession,
   getChain: mainnetChain,
+  getRegistryNaming: registryNamingWithEns,
   getStorageQuote: {
     sizeBytes: registryQuote.sizeBytes,
     durationDays: registryQuote.durationDays,
