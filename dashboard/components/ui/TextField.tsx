@@ -1,5 +1,6 @@
 "use client";
 
+import styles from "./TextField.module.css";
 import { forwardRef } from "react";
 import type { InputHTMLAttributes } from "react";
 
@@ -21,7 +22,7 @@ export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
  * cannot capture a password.
  */
 export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(function TextField(
-  { id, label, hint, error, ...rest },
+  { id, label, hint, error, className, ...rest },
   ref,
 ) {
   const hintId = hint ? `${id}-hint` : undefined;
@@ -29,14 +30,15 @@ export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(function T
   const describedBy = [hintId, errorId].filter(Boolean).join(" ") || undefined;
 
   return (
-    <div className="field">
+    <div className={styles.field}>
       <label htmlFor={id}>{label}</label>
       {hint ? (
-        <p className="field-hint" id={hintId}>
+        <p className={styles.hint} id={hintId}>
           {hint}
         </p>
       ) : null}
       <input
+        className={[styles.input, className].filter(Boolean).join(" ")}
         ref={ref}
         id={id}
         aria-invalid={error ? true : undefined}
@@ -44,7 +46,7 @@ export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(function T
         {...rest}
       />
       {error ? (
-        <p className="field-error" id={errorId}>
+        <p className={styles.error} id={errorId}>
           {error}
         </p>
       ) : null}

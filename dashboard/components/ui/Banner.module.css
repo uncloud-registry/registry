@@ -1,0 +1,5 @@
+.banner { display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid;border-radius:var(--radius-md);font-size:14px;line-height:20px; }
+.info { background:var(--color-info-surface);border-color:var(--color-info); }
+.success { background:var(--color-success-surface);border-color:var(--color-success); }
+.warning { background:var(--color-warning-surface);border-color:var(--color-warning); }
+.danger { background:var(--color-danger-surface);border-color:var(--color-danger); }

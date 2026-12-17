@@ -1,0 +1,4 @@
+.summary { margin-bottom:var(--space-4);padding:var(--space-4);border:2px solid var(--color-danger);border-left-width:.5rem;border-radius:var(--radius-md);background:var(--color-danger-surface);color:var(--color-text); }
+.summary:focus { outline:3px solid var(--color-focus);outline-offset:2px; }
+.title { margin:0 0 var(--space-1);font-weight:700; }
+.message { margin:0; }

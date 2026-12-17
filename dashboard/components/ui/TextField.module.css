@@ -1,0 +1,6 @@
+.field { display:flex;flex-direction:column;gap:var(--space-2);margin-bottom:var(--space-4); }
+.field label { font-weight:600; }
+.hint { margin:0;color:var(--color-text-muted);font-size:13px;line-height:20px; }
+.input { padding:var(--space-3);min-height:var(--control-default);border-radius:var(--radius-md);border:1px solid var(--color-border-strong);background:var(--color-canvas);color:var(--color-text);font:inherit; }
+.input[aria-invalid="true"] { border-color:var(--color-danger); }
+.error { margin:0;color:var(--color-danger);font-weight:600; }

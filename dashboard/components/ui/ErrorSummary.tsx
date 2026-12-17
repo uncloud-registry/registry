@@ -1,5 +1,6 @@
 "use client";
 
+import styles from "./ErrorSummary.module.css";
 import { useEffect, useRef } from "react";
 
 export interface ErrorSummaryProps {
@@ -34,11 +35,11 @@ export function ErrorSummary({
       ref={ref}
       role="alert"
       tabIndex={-1}
-      className="error-summary"
+      className={styles.summary}
       data-testid="auth-error-summary"
     >
-      <p className="error-summary-title">{title}</p>
-      <p className="error-summary-message">{message}</p>
+      <p className={styles.title}>{title}</p>
+      <p className={styles.message}>{message}</p>
     </div>
   );
 }

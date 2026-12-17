@@ -1,0 +1,5 @@
+.panel { display:flex;align-items:flex-start;gap:var(--space-3);min-height:5rem;padding:var(--space-5);border:1px solid var(--color-danger);border-radius:var(--radius-lg);background:var(--color-danger-surface); }
+.terminal { border-width:2px; }
+.marker { display:inline-grid;place-items:center;flex:none;width:1.75rem;height:1.75rem;border:2px solid currentColor;border-radius:50%;font-weight:800;line-height:1; }
+.panel p { margin-top:0; }
+@media (max-width:20rem) { .panel { padding:var(--space-3); } }

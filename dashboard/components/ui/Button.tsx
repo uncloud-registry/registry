@@ -1,20 +1,16 @@
 "use client";
 
 import type { ButtonHTMLAttributes } from "react";
+import styles from "./Button.module.css";
 
-export type ButtonVariant = "primary" | "secondary" | "link";
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "link";
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   readonly variant?: ButtonVariant;
+  readonly size?: "compact" | "default";
 }
 
-const VARIANT_CLASS: Record<ButtonVariant, string> = {
-  primary: "btn-primary",
-  secondary: "btn-secondary",
-  link: "btn-link",
-};
-
-export function Button({ variant = "primary", className, type, ...rest }: ButtonProps) {
-  const classes = ["btn", VARIANT_CLASS[variant], className].filter(Boolean).join(" ");
+export function Button({ variant = "primary", size = "default", className, type, ...rest }: ButtonProps) {
+  const classes = [styles.button, styles[variant], size === "compact" && styles.compact, className].filter(Boolean).join(" ");
   return <button type={type ?? "button"} className={classes} {...rest} />;
 }

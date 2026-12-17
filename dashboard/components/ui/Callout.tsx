@@ -1,5 +1,6 @@
 "use client";
 
+import styles from "./Callout.module.css";
 import type { ReactNode } from "react";
 
 export type CalloutTone = "info" | "warning" | "danger";
@@ -13,7 +14,7 @@ export interface CalloutProps {
 export function Callout({ tone = "info", testId, children }: CalloutProps) {
   return (
     <div
-      className={`callout callout-${tone}`}
+      className={`${styles.callout} ${styles[tone]}`}
       data-testid={testId}
       role={tone === "danger" ? "alert" : "status"}
     >

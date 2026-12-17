@@ -1,0 +1,5 @@
+.lifecycle { display:inline-flex;align-items:center;gap:var(--space-2);padding:var(--space-1) var(--space-3);border-radius:999px;border:1px solid var(--color-border-strong);background:var(--color-surface-raised);color:var(--color-text);font-size:13px;line-height:20px;font-weight:600;width:fit-content; }
+.lifecycle svg { width:1rem;height:1rem;flex:none; }
+.ready,.funded { border-color:var(--color-success);background:var(--color-success-surface); }
+.awaiting_funds,.buying,.publishing { border-color:var(--color-warning);background:var(--color-warning-surface); }
+.failed { border-color:var(--color-danger);background:var(--color-danger-surface); }

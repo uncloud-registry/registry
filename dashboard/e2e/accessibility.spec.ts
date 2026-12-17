@@ -107,7 +107,7 @@ test("route and error focus, visible focus, semantic status, and reduced motion 
   await navigate(page, "/login");
   await page.getByTestId("auth-submit").click();
   await expect(page.getByTestId("auth-error-summary")).toBeFocused();
-  const motion = await page.locator(".btn").first().evaluate((node) => {
+  const motion = await page.getByTestId("auth-submit").evaluate((node) => {
     const style = getComputedStyle(node);
     return { animation: style.animationDuration, transition: style.transitionDuration };
   });

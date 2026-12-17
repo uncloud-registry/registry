@@ -1,4 +1,5 @@
 "use client";
+import styles from "./Dialog.module.css";
 import { useEffect, useRef, type ReactNode } from "react";
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]";
 export function Dialog({ labelledBy, children, onClose, pending = false }: { readonly labelledBy: string; readonly children?: ReactNode; readonly onClose: () => void; readonly pending?: boolean }) {
@@ -25,5 +26,5 @@ export function Dialog({ labelledBy, children, onClose, pending = false }: { rea
     document.addEventListener("keydown", keydown);
     return () => { document.removeEventListener("keydown", keydown); restoreRef.current?.focus(); };
   }, []);
-  return <div className="dialog-backdrop"><div ref={dialogRef} className="dialog" role="dialog" aria-modal="true" aria-labelledby={labelledBy}>{children}</div></div>;
+  return <div className={styles.backdrop}><div ref={dialogRef} className={styles.dialog} role="dialog" aria-modal="true" aria-labelledby={labelledBy}>{children}</div></div>;
 }

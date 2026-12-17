@@ -1,5 +1,6 @@
 "use client";
 
+import styles from "./LifecycleState.module.css";
 import type { ReactNode } from "react";
 import type { LifecycleState as LifecycleStateValue } from "../../lib/api/types";
 
@@ -63,7 +64,7 @@ const ICONS: Record<LifecycleStateValue, ReactNode> = {
 export function LifecycleState({ state }: { readonly state: LifecycleStateValue }) {
   return (
     <span
-      className={`lifecycle lifecycle-${state}`}
+      className={`${styles.lifecycle} ${styles[state] ?? ""}`}
       data-testid="lifecycle-state"
       data-lifecycle={state}
     >
@@ -79,7 +80,7 @@ export function LifecycleState({ state }: { readonly state: LifecycleStateValue 
       >
         {ICONS[state]}
       </svg>
-      <span className="lifecycle-label">{LIFECYCLE_LABELS[state]}</span>
+      <span>{LIFECYCLE_LABELS[state]}</span>
     </span>
   );
 }

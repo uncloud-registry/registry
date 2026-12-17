@@ -1,0 +1,6 @@
+.container { min-width:0; }
+.label { display:block;margin-bottom:var(--space-1);color:var(--color-text-muted);font-size:13px;line-height:20px; }
+.box { display:flex;align-items:center;gap:var(--space-2);height:var(--control-default);padding:0 var(--space-3);background:var(--color-surface-raised);border:1px solid var(--color-border-strong);border-radius:var(--radius-sm); }
+.value { min-width:0;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font:13px/20px var(--font-mono);color:var(--color-text); }
+.copy { display:grid;place-items:center;flex:none;width:32px;height:32px;background:none;border:0;color:var(--color-text);cursor:pointer; }
+.announcement { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%); }

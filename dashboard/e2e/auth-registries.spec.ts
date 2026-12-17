@@ -368,8 +368,7 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   await navigate(page, "/login");
 
   const transitionSeconds = await page
-    .locator(".btn")
-    .first()
+    .getByTestId("auth-submit")
     .evaluate((element) => Number.parseFloat(getComputedStyle(element).transitionDuration));
   expect(transitionSeconds).toBeLessThan(0.05);
 
