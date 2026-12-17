@@ -1,0 +1,372 @@
+# Local multi-node Bee + localchain testbed for uncloud-registry.
+#
+# Runs 1 bootnode + 3 full Bee nodes (built from ~/dev/bee origin/master by
+# scripts/e2e/testbed.sh) backed by bee-localchain (chain ID 12345), plus
+# controlplane (with embedded dashboard + chain executor), registry (dynamic
+# controlplane resolution), and caddy.
+#
+# Usage:
+#   bash scripts/e2e/testbed.sh up
+#   bash scripts/e2e/testbed.sh status
+#   bash scripts/e2e/testbed.sh down [-v]
+
+name: uncloud-registry-testbed
+
+x-bee-common: &bee-common
+  image: ${BEE_IMAGE:-uncloud-registry/bee:testbed}
+  restart: unless-stopped
+  user: "0:0"
+  healthcheck:
+    test: ["CMD-SHELL", "grep -Eq ':0661 ' /proc/net/tcp /proc/net/tcp6 || exit 1"]
+    interval: 5s
+    timeout: 4s
+    retries: 60
+    start_period: 30s
+  depends_on:
+    localchain-proxy:
+      condition: service_healthy
+
+services:
+  localchain:
+    image: ethersphere/bee-localchain:0.9.4
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8546:8545"
+    healthcheck:
+      test: ["CMD-SHELL", "grep -Eq ':2161 ' /proc/net/tcp /proc/net/tcp6 || exit 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 60
+      start_period: 60s
+
+  localchain-proxy:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    environment:
+      LOCALCHAIN_RPC_UPSTREAM: http://localchain:8545
+    volumes:
+      - ./deploy/rpc-proxy.py:/rpc-proxy.py:ro
+    command:
+      - python3
+      - /rpc-proxy.py
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8545/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+    depends_on:
+      localchain:
+        condition: service_healthy
+
+  bee-bootnode:
+    <<: *bee-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 999:999 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/bee-password.txt
+        exec setpriv --reuid=999 --regid=999 --clear-groups \
+          /usr/local/bin/bee start \
+          --api-addr=:1633 \
+          --p2p-addr=:1634 \
+          --nat-addr=bee-bootnode:1634 \
+          --data-dir=/home/bee/.bee \
+          --password-file=/var/run/uncloud-registry-secrets/bee-password.txt \
+          --blockchain-rpc-endpoint=http://localchain-proxy:8545 \
+          --mainnet=false \
+          --network-id=12345 \
+          --bootnode= \
+          --swap-enable=false \
+          --chequebook-enable=false \
+          --bzz-token-address=0x6AAB14FE9cccd64A502d23842d916eB5321c26E7 \
+          --postage-stamp-address=0x657241f4494A2F15Ba75346E691d753A978C72Df \
+          --postage-stamp-start-block=1 \
+          --staking-address=0xfc28330f1ecE0ef2371B724E0D19c1EE60B728b2 \
+          --swap-factory-address=0xdD661f2500bA5831e3d1FEbAc379Ea1bF80773Ac \
+          --full-node=true \
+          --verbosity=3 \
+          --welcome-message=uncloud-testbed-bootnode
+    volumes:
+      - bee-bootnode-data:/home/bee
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    ports:
+      - "127.0.0.1:1632:1633"
+
+  bee-1:
+    <<: *bee-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 999:999 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/bee-password.txt
+        exec setpriv --reuid=999 --regid=999 --clear-groups \
+          /usr/local/bin/bee start \
+          --api-addr=:1633 \
+          --p2p-addr=:1634 \
+          --nat-addr=bee-1:1634 \
+          --data-dir=/home/bee/.bee \
+          --password-file=/var/run/uncloud-registry-secrets/bee-password.txt \
+          --blockchain-rpc-endpoint=http://localchain-proxy:8545 \
+          --mainnet=false \
+          --network-id=12345 \
+          --bootnode=${BEE_BOOTNODE:-} \
+          --swap-enable=false \
+          --chequebook-enable=false \
+          --bzz-token-address=0x6AAB14FE9cccd64A502d23842d916eB5321c26E7 \
+          --postage-stamp-address=0x657241f4494A2F15Ba75346E691d753A978C72Df \
+          --postage-stamp-start-block=1 \
+          --staking-address=0xfc28330f1ecE0ef2371B724E0D19c1EE60B728b2 \
+          --swap-factory-address=0xdD661f2500bA5831e3d1FEbAc379Ea1bF80773Ac \
+          --full-node=true \
+          --verbosity=3 \
+          --welcome-message=uncloud-testbed-bee-1
+    volumes:
+      - bee-1-data:/home/bee
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    ports:
+      - "127.0.0.1:1633:1633"
+
+  bee-2:
+    <<: *bee-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 999:999 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/bee-password.txt
+        exec setpriv --reuid=999 --regid=999 --clear-groups \
+          /usr/local/bin/bee start \
+          --api-addr=:1633 \
+          --p2p-addr=:1634 \
+          --nat-addr=bee-2:1634 \
+          --data-dir=/home/bee/.bee \
+          --password-file=/var/run/uncloud-registry-secrets/bee-password.txt \
+          --blockchain-rpc-endpoint=http://localchain-proxy:8545 \
+          --mainnet=false \
+          --network-id=12345 \
+          --bootnode=${BEE_BOOTNODE:-} \
+          --swap-enable=false \
+          --chequebook-enable=false \
+          --bzz-token-address=0x6AAB14FE9cccd64A502d23842d916eB5321c26E7 \
+          --postage-stamp-address=0x657241f4494A2F15Ba75346E691d753A978C72Df \
+          --postage-stamp-start-block=1 \
+          --staking-address=0xfc28330f1ecE0ef2371B724E0D19c1EE60B728b2 \
+          --swap-factory-address=0xdD661f2500bA5831e3d1FEbAc379Ea1bF80773Ac \
+          --full-node=true \
+          --verbosity=3 \
+          --welcome-message=uncloud-testbed-bee-2
+    volumes:
+      - bee-2-data:/home/bee
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    ports:
+      - "127.0.0.1:1643:1633"
+
+  bee-3:
+    <<: *bee-common
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 999:999 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/bee-password.txt
+        exec setpriv --reuid=999 --regid=999 --clear-groups \
+          /usr/local/bin/bee start \
+          --api-addr=:1633 \
+          --p2p-addr=:1634 \
+          --nat-addr=bee-3:1634 \
+          --data-dir=/home/bee/.bee \
+          --password-file=/var/run/uncloud-registry-secrets/bee-password.txt \
+          --blockchain-rpc-endpoint=http://localchain-proxy:8545 \
+          --mainnet=false \
+          --network-id=12345 \
+          --bootnode=${BEE_BOOTNODE:-} \
+          --swap-enable=false \
+          --chequebook-enable=false \
+          --bzz-token-address=0x6AAB14FE9cccd64A502d23842d916eB5321c26E7 \
+          --postage-stamp-address=0x657241f4494A2F15Ba75346E691d753A978C72Df \
+          --postage-stamp-start-block=1 \
+          --staking-address=0xfc28330f1ecE0ef2371B724E0D19c1EE60B728b2 \
+          --swap-factory-address=0xdD661f2500bA5831e3d1FEbAc379Ea1bF80773Ac \
+          --full-node=true \
+          --verbosity=3 \
+          --welcome-message=uncloud-testbed-bee-3
+    volumes:
+      - bee-3-data:/home/bee
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    ports:
+      - "127.0.0.1:1653:1633"
+
+  controlplane:
+    build:
+      context: .
+      dockerfile: Dockerfile.controlplane
+    image: uncloud-registry/controlplane:testbed
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 65532:65532 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/master.json \
+                   /var/run/uncloud-registry-secrets/internal-secret.txt \
+                   /var/run/uncloud-registry-secrets/internal-key.pem
+        exec setpriv --reuid=65532 --regid=65532 --clear-groups \
+          /usr/local/bin/controlplane
+    environment:
+      CONTROLPLANE_MODE: ${CONTROLPLANE_MODE:-production}
+      CONTROLPLANE_ADDR: ":8081"
+      CONTROLPLANE_DB_PATH: "file:/var/lib/uncloud-registry/controlplane.db?_pragma=foreign_keys(1)"
+      CONTROLPLANE_DB_LOCK_ROOT: /var/lib/uncloud-registry
+      CONTROLPLANE_SESSION_TTL: ${CONTROLPLANE_SESSION_TTL:-24h}
+      CONTROLPLANE_TOKEN_SECRET: ${CONTROLPLANE_TOKEN_SECRET:-}
+      CONTROLPLANE_EXTERNAL_URL: ${CONTROLPLANE_EXTERNAL_URL:-https://controlplane.localhost}
+      CONTROLPLANE_REGISTRY_DOMAIN: ${CONTROLPLANE_REGISTRY_DOMAIN:-localhost}
+      CONTROLPLANE_REGISTRY_ED25519_KEY: ${CONTROLPLANE_REGISTRY_ED25519_KEY:-}
+      CONTROLPLANE_REGISTRY_KEY_ID: ${CONTROLPLANE_REGISTRY_KEY_ID:-cp-ed25519-1}
+      CONTROLPLANE_MASTER_KEY_FILE: /var/run/uncloud-registry-secrets/master.json
+      CHUNKSTORE_GATEWAYS: http://bee-1:1633,http://bee-2:1633,http://bee-3:1633
+      CONTROLPLANE_TLS_TERMINATION: trusted-proxy
+      CONTROLPLANE_TRUSTED_PROXIES: ${CONTROLPLANE_TRUSTED_PROXIES:-172.30.0.0/16}
+      CONTROLPLANE_INTERNAL_ADDR: ":8089"
+      CONTROLPLANE_INTERNAL_SECRET_FILE: /var/run/uncloud-registry-secrets/internal-secret.txt
+      CONTROLPLANE_INTERNAL_TLS_CERT_FILE: /var/run/uncloud-registry-secrets/internal-cert.pem
+      CONTROLPLANE_INTERNAL_TLS_KEY_FILE: /var/run/uncloud-registry-secrets/internal-key.pem
+      CONTROLPLANE_CHAIN_ID: "12345"
+      CONTROLPLANE_CHAIN_NAME: localchain
+      CONTROLPLANE_CHAIN_RPC_URL: http://localchain-proxy:8545
+      CONTROLPLANE_CHAIN_PUBLIC_RPC_URL: http://127.0.0.1:8546
+      CONTROLPLANE_CHAIN_BZZ_TOKEN: "0x6AAB14FE9cccd64A502d23842d916eB5321c26E7"
+      CONTROLPLANE_CHAIN_POSTAGE_CONTRACT: "0x657241f4494A2F15Ba75346E691d753A978C72Df"
+      CONTROLPLANE_CHAIN_EXPLORER_URL: http://127.0.0.1:8546
+      CONTROLPLANE_CHAIN_NATIVE_SYMBOL: ETH
+      CONTROLPLANE_CHAIN_BLOCK_TIME_SECONDS: "1"
+      CONTROLPLANE_CHAIN_QUOTE_TTL: 15m
+      CONTROLPLANE_CHAIN_GAS_MARGIN_BPS: "2000"
+      CONTROLPLANE_CHAIN_RECEIPT_TIMEOUT: 30s
+    volumes:
+      - controlplane-data:/var/lib/uncloud-registry
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/readyz || exit 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 10s
+    depends_on:
+      bee-1:
+        condition: service_healthy
+      bee-2:
+        condition: service_healthy
+      bee-3:
+        condition: service_healthy
+
+  registry:
+    build:
+      context: .
+      dockerfile: Dockerfile.registry
+    image: uncloud-registry/registry:testbed
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        rm -rf /var/run/uncloud-registry-secrets
+        cp -a /run/secrets /var/run/uncloud-registry-secrets
+        chown -R 65532:65532 /var/run/uncloud-registry-secrets
+        chmod 0600 /var/run/uncloud-registry-secrets/internal-secret.txt \
+                   /var/run/uncloud-registry-secrets/internal-key.pem
+        exec setpriv --reuid=65532 --regid=65532 --clear-groups \
+          /usr/local/bin/registry
+    environment:
+      REGISTRY_BACKEND: chunk
+      REGISTRY_ADDR: ":80"
+      CHUNKSTORE_GATEWAYS: http://bee-1:1633,http://bee-2:1633,http://bee-3:1633
+      REGISTRY_RESOLUTION_MODE: controlplane
+      REGISTRY_TOKEN_ISSUER: uncloud-registry/registry
+      REGISTRY_TOKEN_PUBLIC_KEYS_FILE: /var/run/uncloud-registry-secrets/registry-jwks.json
+      REGISTRY_TOKEN_AUDIENCE: ${REGISTRY_TOKEN_AUDIENCE:-}
+      REGISTRY_AUTH_REALM: ${REGISTRY_AUTH_REALM:-https://controlplane.localhost/token}
+      REGISTRY_PING_CHALLENGE: ${REGISTRY_PING_CHALLENGE:-true}
+      CONTROLPLANE_URL: https://controlplane:8089
+      CONTROLPLANE_INTERNAL_SECRET_FILE: /var/run/uncloud-registry-secrets/internal-secret.txt
+      CONTROLPLANE_CA_BUNDLE_FILE: /var/run/uncloud-registry-secrets/internal-ca.pem
+      REGISTRY_STAGING_ROOT: /var/lib/uncloud-registry/spool
+      REGISTRY_STAGING_DB: /var/lib/uncloud-registry/staging.db
+      REGISTRY_UPLOAD_TTL: ${REGISTRY_UPLOAD_TTL:-24h}
+      REGISTRY_MAX_UPLOAD_BYTES: ${REGISTRY_MAX_UPLOAD_BYTES:-2147483648}
+      REGISTRY_MAX_REPOSITORY_BYTES: ${REGISTRY_MAX_REPOSITORY_BYTES:-26843545600}
+      REGISTRY_MAX_TOTAL_STAGING_BYTES: ${REGISTRY_MAX_TOTAL_STAGING_BYTES:-53687091200}
+    volumes:
+      - staging-data:/var/lib/uncloud-registry
+      - ${SECRETS_DIR:-./.testbed/secrets}:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/readyz || exit 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 10s
+    depends_on:
+      controlplane:
+        condition: service_healthy
+      bee-1:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2.11.4
+    restart: unless-stopped
+    environment:
+      CONTROLPLANE_HOST: ${CONTROLPLANE_HOST:-controlplane.localhost}
+      REGISTRY_HOST_GLOB: ${REGISTRY_HOST_GLOB:-*.localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 5s
+    depends_on:
+      registry:
+        condition: service_healthy
+      controlplane:
+        condition: service_healthy
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/16
+
+volumes:
+  bee-bootnode-data:
+  bee-1-data:
+  bee-2-data:
+  bee-3-data:
+  controlplane-data:
+  staging-data:

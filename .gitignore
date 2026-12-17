@@ -4,6 +4,7 @@
 !.env.example
 # Local secrets directory used by the reference deployment
 /.secrets/
+/.testbed/
 
 # Local databases
 *.db
