@@ -1139,8 +1139,8 @@ func TestV1RegistryRoleMatrix(t *testing.T) {
 				t.Errorf("GET /api/v1/chain: %d %v, want dependency 503", status, body)
 			}
 			status, body = h.do(t, v1Req{method: http.MethodGet, path: base + "/repos", session: actor.session})
-			if status != 404 {
-				t.Errorf("GET %s/repos: %d %v, want declared 404", base, status, body)
+			if status != http.StatusServiceUnavailable {
+				t.Errorf("GET %s/repos: %d %v, want declared 503", base, status, body)
 			}
 			batch := strings.Repeat("a", 64)
 			for _, path := range []string{base + "/stamps/" + batch + "/topup-quote?days=30"} {
@@ -1708,6 +1708,8 @@ func TestV1RepositoryCreateAndListRuntimeSchemas(t *testing.T) {
 	if err := feeds.UpdateRegistryFeed(t.Context(), harness.reg, entry.StateFeed, stateRef, hex.EncodeToString(management[:]), false); err != nil {
 		t.Fatal(err)
 	}
+	committedAt := time.Date(2026, 12, 17, 11, 0, 0, 123, time.UTC)
+	seedSucceededRepoPush(t, harness.store, harness.reg.ID, entry.StateFeed, "list-push", committedAt)
 	status, body = h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
 	if status != 200 {
 		t.Fatalf("list repos = %d %v", status, body)
@@ -1715,9 +1717,71 @@ func TestV1RepositoryCreateAndListRuntimeSchemas(t *testing.T) {
 	assertV1Schema(t, "RepositoryList", body)
 	repos := body["repositories"].([]any)
 	repo := repos[0].(map[string]any)
-	if repo["tagCount"] != float64(1) || repo["lastPushAt"] != lastPush {
+	if repo["tagCount"] != float64(1) || repo["lastPushAt"] != committedAt.Format(time.RFC3339Nano) {
 		t.Fatalf("repository state summary = %v", repo)
 	}
+	currentReg, err := harness.store.FindRegistryByID(t.Context(), harness.reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RepoIndex.EnsureRepo(t.Context(), currentReg, "media", strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = service.RepoIndex.ListRepos(t.Context(), currentReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mediaState spec.RepoStateDocument
+	if err := json.Unmarshal(stateBody, &mediaState); err != nil {
+		t.Fatal(err)
+	}
+	mediaState.Repo = "media"
+	mediaBody, err := json.Marshal(mediaState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaRef, err := objects.Put(t.Context(), mediaBody, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feeds.UpdateRegistryFeed(t.Context(), harness.reg, entries["media"].StateFeed, mediaRef, hex.EncodeToString(management[:]), false); err != nil {
+		t.Fatal(err)
+	}
+	status, body = h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusOK {
+		t.Fatalf("list repos = %d %v", status, body)
+	}
+	foundMedia := false
+	for _, raw := range body["repositories"].([]any) {
+		item := raw.(map[string]any)
+		if item["name"] == "media" {
+			foundMedia = true
+			if item["mode"] != "dedicated" || item["tagCount"] != float64(1) || item["lastPushAt"] != nil {
+				t.Fatalf("dedicated repo without operation = %v", item)
+			}
+		}
+	}
+	if !foundMedia {
+		t.Fatalf("dedicated repo missing from list: %v", body)
+	}
+}
+
+func TestV1ListRepositoriesSignerStoreUnavailable(t *testing.T) {
+	h, session, tagsPath, _, _, _ := tagsWorld(t)
+	if _, err := h.store.DB.ExecContext(t.Context(), `drop table feed_signer_operations`); err != nil {
+		t.Fatal(err)
+	}
+	path := strings.TrimSuffix(strings.TrimSuffix(tagsPath, "/tags"), "/site")
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("signer store read failure = %d %v, want 503", status, body)
+	}
+	assertV1Error(t, body, "chain_unavailable", true)
+	status, body = h.do(t, v1Req{method: http.MethodGet, path: tagsPath, session: session})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("tags signer store read failure = %d %v, want 503", status, body)
+	}
+	assertV1Error(t, body, "chain_unavailable", true)
 }
 
 func TestV1ChainAndSessionRuntimeSchemas(t *testing.T) {

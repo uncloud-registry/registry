@@ -105,6 +105,72 @@ func seedFeedSignerRegistry(t *testing.T, store *Store) (Registry, string) {
 	return reg, topic
 }
 
+func TestLastRepoPushTimes(t *testing.T) {
+	store := newProvisioningStore(t)
+	reg, topic := seedFeedSignerRegistry(t, store)
+	other, err := seedProvisionedRegistryForSchema(t, store, Registry{
+		Slug: "other", Host: "other.registry.test", ENSName: "other.eth",
+		OwnerUserID: reg.OwnerUserID, FeedOwnerAddress: testFeedOwner,
+		DefaultStampBatchID: "batch-other", AnonymousPull: true,
+	}, newTestFeedKeyCipherForStore(t), []byte("01234567890123456789012345678901"),
+		[]byte(testAuthPayload), []byte(testStampPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTopic := spec.RepoStateFeedRef(other.FeedOwnerAddress, "otherrepo")
+	first := time.Date(2026, 12, 17, 10, 0, 0, 123, time.FixedZone("offset", 3600))
+	second := first.Add(time.Nanosecond)
+	for _, row := range []struct {
+		id           string
+		registryID   int64
+		topic, state string
+		at           time.Time
+	}{
+		{"push-1", reg.ID, topic, FeedSignerOpSucceeded, first},
+		{"push-2", reg.ID, topic, FeedSignerOpSucceeded, second},
+		{"pending", reg.ID, topic, FeedSignerOpPending, second.Add(time.Hour)},
+		{"other-push", other.ID, otherTopic, FeedSignerOpSucceeded, second.Add(2 * time.Hour)},
+	} {
+		registerPublicationFence(t, store, row.id, row.registryID)
+		result := any(nil)
+		if row.state == FeedSignerOpSucceeded {
+			result = `{"operationID":"` + row.id + `","feed":"` + row.topic + `","reference":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+		}
+		hash := feedSignerTestHash(row.id)
+		_, err := store.DB.ExecContext(t.Context(), `insert into feed_signer_operations
+			(operation_id, registry_id, topic, request_hash, state, result_json, attempts, created_at, updated_at)
+			values (?, ?, ?, ?, ?, ?, 0, ?, ?)`, row.id, row.registryID, row.topic,
+			hash[:], row.state, result, timeToNanos(row.at), timeToNanos(row.at))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	times, err := store.LastRepoPushTimes(t.Context(), reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := times[topic]; !got.Equal(second.UTC()) || got.Location() != time.UTC {
+		t.Fatalf("last push = %s, want %s UTC", got, second.UTC())
+	}
+	if len(times) != 1 {
+		t.Fatalf("last pushes = %v, want only requested repo", times)
+	}
+}
+
+func seedSucceededRepoPush(t *testing.T, store *Store, registryID int64, topic, operationID string, at time.Time) {
+	t.Helper()
+	registerPublicationFence(t, store, operationID, registryID)
+	hash := feedSignerTestHash(operationID)
+	result := `{"operationID":"` + operationID + `","feed":"` + topic + `","reference":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	_, err := store.DB.ExecContext(t.Context(), `insert into feed_signer_operations
+		(operation_id, registry_id, topic, request_hash, state, result_json, attempts, created_at, updated_at)
+		values (?, ?, ?, ?, 'succeeded', ?, 0, ?, ?)`, operationID, registryID, topic,
+		hash[:], result, timeToNanos(at), timeToNanos(at))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // seedProvisionedRegistryForSchema mirrors Store.CreateProvisionedRegistry's
 // atomic bootstrap write (registry + encrypted feed key + owner membership +
 // two pending publication jobs) and then transitions the row to 'ready', but

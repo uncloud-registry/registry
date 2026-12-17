@@ -719,6 +719,27 @@ func scanFeedSignerOperation(s scanRow, op *FeedSignerOperation) error {
 	return nil
 }
 
+// LastRepoPushTimes returns the latest committed signer update by canonical feed topic.
+func (s *Store) LastRepoPushTimes(ctx context.Context, registryID int64) (map[string]time.Time, error) {
+	rows, err := s.DB.QueryContext(ctx, `select topic, max(updated_at)
+		from feed_signer_operations where registry_id = ? and state = 'succeeded'
+		group by topic`, registryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	times := make(map[string]time.Time)
+	for rows.Next() {
+		var topic string
+		var ns int64
+		if err := rows.Scan(&topic, &ns); err != nil {
+			return nil, err
+		}
+		times[topic] = nanosToTime(ns).UTC()
+	}
+	return times, rows.Err()
+}
+
 // GetFeedSignerOperation loads one operation by ID, or sql.ErrNoRows.
 func (s *Store) GetFeedSignerOperation(ctx context.Context, operationID string) (FeedSignerOperation, error) {
 	var op FeedSignerOperation

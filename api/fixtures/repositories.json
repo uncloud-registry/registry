@@ -4,7 +4,7 @@
     "mode": "management",
     "batchId": null,
     "tagCount": 12,
-    "lastPushAt": "2026-10-16T18:00:00Z",
+    "lastPushAt": "2026-10-16T18:00:00.000000123Z",
     "createdAt": "2026-10-11T10:00:00Z"
   },
   "dedicatedRepository": {
@@ -23,7 +23,7 @@
         "mode": "management",
         "batchId": null,
         "tagCount": 12,
-        "lastPushAt": "2026-10-16T18:00:00Z",
+        "lastPushAt": "2026-10-16T18:00:00.000000123Z",
         "createdAt": "2026-10-11T10:00:00Z"
       },
       {
@@ -66,7 +66,7 @@
         "platform": "multi"
       }
     ],
-    "repoUpdatedAt": "2026-12-17T10:00:00Z",
+    "repoUpdatedAt": "2026-12-17T11:00:00.000000123Z",
     "nextCursor": "multi"
   }
 }

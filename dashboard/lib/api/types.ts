@@ -1,6 +1,6 @@
 // AUTO-GENERATED FILE. DO NOT EDIT.
 // Source contract: api/openapi-v1.json
-// Contract sha256: 6b1d12daa6446d1c57a90336d5e2de7469f1022e1db956671fdcd781d6002528
+// Contract sha256: 4204f9680c1274e88adcc20f5e8cbe45a88e3bd30043f50feae6d0e34f678383
 // Regenerate with: npm run generate:api
 // Verify with:     npm run check:api
 
@@ -630,7 +630,7 @@ export const OPERATION_ERRORS = {
   listStamps: { "401": "unauthenticated", "404": "not_found" },
   getTopUpQuote: { "400": "validation_failed", "401": "unauthenticated", "404": "not_found", "503": "chain_unavailable" },
   startTopUp: { "400": "validation_failed", "401": "unauthenticated", "402": "insufficient_funds", "403": "csrf_invalid", "404": "not_found", "409": "conflict", "410": "quote_expired", "423": "operation_in_progress" },
-  listRepositories: { "401": "unauthenticated", "404": "not_found" },
+  listRepositories: { "401": "unauthenticated", "404": "not_found", "503": "chain_unavailable" },
   createRepository: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict" },
   listRepositoryTags: { "400": "validation_failed", "401": "unauthenticated", "404": "not_found", "503": "chain_unavailable" },
   listMembers: { "401": "unauthenticated", "404": "not_found" },
@@ -666,7 +666,7 @@ export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
   listStamps: { method: "get", path: "/api/v1/registries/{registryId}/stamps", tags: ["storage"], successStatus: 200, successSchema: "StampList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
   getTopUpQuote: { method: "get", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup-quote", tags: ["storage"], successStatus: 200, successSchema: "TopUpQuote", requestSchema: null, errorStatuses: [400, 401, 404, 503], queryParameters: [{"name":"days","required":true,"schema":{"kind":"number","integer":true,"minimum":1,"maximum":3650}}], },
   startTopUp: { method: "post", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup", tags: ["storage"], successStatus: 202, successSchema: "Operation", requestSchema: "TopUpStartRequest", errorStatuses: [400, 401, 402, 403, 404, 409, 410, 423], queryParameters: [], },
-  listRepositories: { method: "get", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 200, successSchema: "RepositoryList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
+  listRepositories: { method: "get", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 200, successSchema: "RepositoryList", requestSchema: null, errorStatuses: [401, 404, 503], queryParameters: [], },
   createRepository: { method: "post", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 201, successSchema: "Repository", requestSchema: "RepositoryCreateRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
   listRepositoryTags: { method: "get", path: "/api/v1/registries/{registryId}/repos/{repoName}/tags", tags: ["repositories"], successStatus: 200, successSchema: "TagPage", requestSchema: null, errorStatuses: [400, 401, 404, 503], queryParameters: [{"name":"cursor","required":false,"schema":{"kind":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"}},{"name":"limit","required":false,"schema":{"kind":"number","integer":true,"minimum":1,"maximum":100}}], },
   listMembers: { method: "get", path: "/api/v1/registries/{registryId}/members", tags: ["members"], successStatus: 200, successSchema: "MemberList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },

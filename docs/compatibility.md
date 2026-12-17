@@ -353,6 +353,10 @@ PY
 been released: there are no release tags and the dashboard, embedded in the
 same binary, is the only client.
 
+- Repository `lastPushAt` and tag page `repoUpdatedAt` now report the latest
+  succeeded feed signer operation time; both remain null until a push commits.
+  `GET /api/v1/registries/{id}/repos` declares 503 for storage read failures.
+
 - `POST /api/v1/registries` takes `slug`, optional `anonymousPull` and
   optional `storage {sizeBytes, durationDays, redundancy}`. `host` and
   `ensName` are rejected with 400; the host is `<slug>.<CONTROLPLANE_REGISTRY_DOMAIN>`

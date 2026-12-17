@@ -88,6 +88,8 @@ func tagsWorld(t *testing.T) (*v1Harness, string, string, *countingDocuments, st
 	if err := feeds.UpdateRegistryFeed(t.Context(), harness.reg, entries["site"].StateFeed, stateRef, hex.EncodeToString(management[:]), false); err != nil {
 		t.Fatal(err)
 	}
+	seedSucceededRepoPush(t, harness.store, harness.reg.ID, entries["site"].StateFeed,
+		"tags-push", time.Date(2026, 12, 17, 11, 0, 0, 123, time.UTC))
 	counting := &countingDocuments{ObjectStore: service.RepoIndex.Documents, gets: map[string]int{}}
 	service.RepoIndex.Documents = counting
 	return h, session, base + "/site/tags", counting, singleRef, stateRef
@@ -101,7 +103,7 @@ func TestV1ListRepositoryTags(t *testing.T) {
 	}
 	assertV1Schema(t, "TagPage", body)
 	tags := body["tags"].([]any)
-	if len(tags) != 3 || body["nextCursor"] != nil || body["repoUpdatedAt"] != "2026-12-17T10:00:00Z" {
+	if len(tags) != 3 || body["nextCursor"] != nil || body["repoUpdatedAt"] != "2026-12-17T11:00:00.000000123Z" {
 		t.Fatalf("page = %v", body)
 	}
 	byName := map[string]map[string]any{}
@@ -208,7 +210,7 @@ func TestV1ListRepositoryTagsStateReadFailure(t *testing.T) {
 	assertV1Error(t, body, "chain_unavailable", true)
 }
 
-func TestV1ListRepositoryTagsInvalidUpdatedAt(t *testing.T) {
+func TestV1ListRepositoryTagsIgnoresStateUpdatedAt(t *testing.T) {
 	h, session, path, counting, _, stateRef := tagsWorld(t)
 	stateBody, err := counting.ObjectStore.Get(t.Context(), stateRef)
 	if err != nil {
@@ -225,8 +227,19 @@ func TestV1ListRepositoryTagsInvalidUpdatedAt(t *testing.T) {
 	}
 	counting.replaceRef = stateRef
 	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
-	if status != http.StatusServiceUnavailable {
-		t.Fatalf("invalid updatedAt = %d %v, want 503", status, body)
+	if status != http.StatusOK || body["repoUpdatedAt"] != "2026-12-17T11:00:00.000000123Z" {
+		t.Fatalf("invalid state updatedAt = %d %v, want committed push time", status, body)
 	}
-	assertV1Error(t, body, "chain_unavailable", true)
+	assertV1Schema(t, "TagPage", body)
+}
+
+func TestV1ListRepositoryTagsWithoutPush(t *testing.T) {
+	h, session, path, _, _, _ := tagsWorld(t)
+	if _, err := h.store.DB.ExecContext(t.Context(), `delete from feed_signer_operations where operation_id = 'tags-push'`); err != nil {
+		t.Fatal(err)
+	}
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusOK || body["repoUpdatedAt"] != nil || len(body["tags"].([]any)) != 3 {
+		t.Fatalf("tags without committed push = %d %v", status, body)
+	}
 }

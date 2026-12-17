@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   authenticatedSession,
+  errorFixtures,
   memberList,
   sentInvite,
   stampList,
@@ -69,6 +70,15 @@ function rawClient(client: FetchApiClient): (id: OperationId, options?: unknown)
 }
 
 describe("FetchApiClient request safety", () => {
+  it("accepts the declared repository-list storage error", async () => {
+    const { fetchImpl } = recordingFetch(() => jsonResponse(errorFixtures.chainUnavailable, 503));
+    const client = new FetchApiClient({ fetch: fetchImpl });
+    const error = await capture(client.call("listRepositories", { pathParams: { registryId: 42 } }));
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(503);
+    expect((error as ApiError).code).toBe("chain_unavailable");
+  });
+
   it("issues a same-origin GET without a JSON content type or CSRF header", async () => {
     const { fetchImpl, calls } = recordingFetch(() => jsonResponse(authenticatedSession));
     const client = new FetchApiClient({ fetch: fetchImpl, getCsrfToken: () => TOKEN });

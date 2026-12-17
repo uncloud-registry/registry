@@ -12,6 +12,15 @@ import { errorStatusFor, operationIds } from "../lib/api/types";
 import type { OperationId } from "../lib/api/types";
 
 describe("MockApiClient", () => {
+  it("simulates the declared repository-list storage error", async () => {
+    const client = new MockApiClient({ behaviors: {
+      listRepositories: { type: "error", code: "chain_unavailable" },
+    } });
+    await expect(client.call("listRepositories")).rejects.toMatchObject({
+      code: "chain_unavailable", status: 503, retryable: true,
+    });
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });

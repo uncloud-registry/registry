@@ -1151,7 +1151,7 @@ func (s *HTTPServer) handleV1ListRepositories(w http.ResponseWriter, r *http.Req
 	}
 	repos, err := s.Service.ListRepositories(r.Context(), userID, registryID)
 	if err != nil {
-		s.writeV1ServiceError(w, err, http.StatusNotFound)
+		s.writeV1ServiceError(w, err, http.StatusNotFound, http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusOK, v1RepositoryList{RegistryID: registryID, Repositories: repos})
@@ -1912,6 +1912,10 @@ func (s *Service) ListRepositories(ctx context.Context, userID, registryID int64
 	if err != nil {
 		return nil, ErrStorageUnavailable
 	}
+	pushTimes, err := s.Store.LastRepoPushTimes(ctx, registryID)
+	if err != nil {
+		return nil, ErrStorageUnavailable
+	}
 	names := make([]string, 0, len(entries))
 	for name := range entries {
 		names = append(names, name)
@@ -1922,6 +1926,9 @@ func (s *Service) ListRepositories(ctx context.Context, userID, registryID int64
 		entry := entries[name]
 		var tagCount int64
 		var lastPushAt *time.Time
+		if pushedAt, ok := pushTimes[entry.StateFeed]; ok {
+			lastPushAt = &pushedAt
+		}
 		stateRef, err := s.RepoIndex.Resolve.ResolveFeed(ctx, entry.StateFeed)
 		if err != nil && !errors.Is(err, resolver.ErrFeedNotFound) {
 			return nil, ErrStorageUnavailable
@@ -1936,13 +1943,6 @@ func (s *Service) ListRepositories(ctx context.Context, userID, registryID int64
 				return nil, ErrStorageUnavailable
 			}
 			tagCount = int64(len(state.Tags))
-			if tagCount > 0 {
-				pushedAt, err := time.Parse(time.RFC3339, state.UpdatedAt)
-				if err != nil {
-					return nil, ErrStorageUnavailable
-				}
-				lastPushAt = &pushedAt
-			}
 		}
 		out = append(out, v1RepositoryFromEntry(name, entry, tagCount, lastPushAt))
 	}
@@ -1990,6 +1990,13 @@ func (s *Service) ListRepositoryTags(ctx context.Context, userID, registryID int
 		return v1TagPage{}, sql.ErrNoRows
 	}
 	page := v1TagPage{RegistryID: registryID, Repository: repo, Tags: []v1Tag{}}
+	pushTimes, err := s.Store.LastRepoPushTimes(ctx, registryID)
+	if err != nil {
+		return v1TagPage{}, ErrStorageUnavailable
+	}
+	if pushedAt, ok := pushTimes[entry.StateFeed]; ok {
+		page.RepoUpdatedAt = &pushedAt
+	}
 	stateRef, err := s.RepoIndex.Resolve.ResolveFeed(ctx, entry.StateFeed)
 	if errors.Is(err, resolver.ErrFeedNotFound) {
 		return page, nil
@@ -2004,14 +2011,6 @@ func (s *Service) ListRepositoryTags(ctx context.Context, userID, registryID int
 	state, err := spec.DecodeRepoStateDocument(stateBody)
 	if err != nil || state.Repo != repo {
 		return v1TagPage{}, ErrStorageUnavailable
-	}
-	if len(state.Tags) > 0 {
-		updated, err := time.Parse(time.RFC3339, state.UpdatedAt)
-		if err != nil {
-			return v1TagPage{}, ErrStorageUnavailable
-		}
-		u := updated.UTC()
-		page.RepoUpdatedAt = &u
 	}
 	names := make([]string, 0, len(state.Tags))
 	for name := range state.Tags {

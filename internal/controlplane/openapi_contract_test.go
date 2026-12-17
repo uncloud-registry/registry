@@ -164,7 +164,7 @@ var oapiExpectedErrorStatuses = map[string][]string{
 	"listStamps":             {"401", "404"},
 	"getTopUpQuote":          {"400", "401", "404", "503"},
 	"startTopUp":             {"400", "401", "402", "403", "404", "409", "410", "423"},
-	"listRepositories":       {"401", "404"},
+	"listRepositories":       {"401", "404", "503"},
 	"createRepository":       {"400", "401", "403", "404", "409"},
 	"listRepositoryTags":     {"400", "401", "404", "503"},
 	"listMembers":            {"401", "404"},
