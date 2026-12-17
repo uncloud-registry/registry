@@ -354,7 +354,24 @@ func buildChunkHandlerWithStaging(newStaging stagingServiceConstructor) (http.Ha
 		if ic, ok := stageStore.(io.Closer); ok {
 			closeSvc = ic.Close
 		}
-		stageStore = &cancelOnCloseStore{RegistryStore: stageStore, cancel: cancelCleanup, done: cleanupDone, close: closeSvc}
+		stageStore = &cancelOnCloseStore{RegistryStore: stageStore, cancel: cancelCleanup, done: cleanupDone, close: func() error {
+			err1 := closeSvc()
+			var err2 error
+			if backend.close != nil {
+				err2 = backend.close()
+			}
+			return errors.Join(err1, err2)
+		}}
+	} else if backend.close != nil {
+		closeSvc := func() error { return nil }
+		if ic, ok := stageStore.(io.Closer); ok {
+			closeSvc = ic.Close
+		}
+		stageStore = &cancelOnCloseStore{RegistryStore: stageStore, close: func() error {
+			err1 := closeSvc()
+			err2 := backend.close()
+			return errors.Join(err1, err2)
+		}}
 	}
 
 	assembled, err := registryassembly.Assemble(registryassembly.Config{

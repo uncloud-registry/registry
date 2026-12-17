@@ -1,13 +1,10 @@
 package registrychunk
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"time"
 
-	"github.com/ethersphere/bee/v2/pkg/storage"
-	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
 	"github.com/uncloud-registry/registry/internal/observability"
@@ -29,6 +26,7 @@ type Backend struct {
 	Feeds          resolve.FeedResolver
 	Probe          observability.Probe
 	CleanupEnabled bool
+	Close          func() error
 }
 type Objects struct {
 	*docstore.Files
@@ -46,15 +44,13 @@ func NewBackend(gatewayURL string, cp ControlPlane) (Backend, error) {
 	store := chunkstore.NewGateways(gws, chunkstore.DefaultConfig())
 	writer := NewWriter(store, cp)
 	files := &docstore.Files{Getter: store, NewPutter: writer.NewPutter}
-	return Backend{Docs: files, Objects: Objects{Files: files}, Feeds: &docstore.FeedReader{Store: store, LookupTimeout: 10 * time.Second}, Probe: chunkGatewayProbe(store), CleanupEnabled: true}, nil
+	return Backend{Docs: files, Objects: Objects{Files: files}, Feeds: &docstore.FeedReader{Store: store, LookupTimeout: 10 * time.Second}, Probe: chunkGatewayProbe(store), CleanupEnabled: true, Close: store.Close}, nil
 }
 
 var errChunkGatewaysCooling = errors.New("all chunk gateways are cooling down")
 var errChunkGatewaysUnreachable = errors.New("no chunk gateway answered the readiness lookup")
 
 const chunkProbeTimeout = 3 * time.Second
-
-var chunkProbeAddr = swarm.NewAddress(bytes.Repeat([]byte{0xA5}, swarm.HashSize))
 
 func chunkGatewayProbe(store *chunkstore.Gateways) observability.Probe {
 	return func(ctx context.Context) error {
@@ -70,7 +66,7 @@ func chunkGatewayProbe(store *chunkstore.Gateways) observability.Probe {
 		}
 		ctx, cancel := context.WithTimeout(ctx, chunkProbeTimeout)
 		defer cancel()
-		if _, err := store.Get(ctx, chunkProbeAddr); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		if err := store.Ping(ctx); err != nil {
 			return errChunkGatewaysUnreachable
 		}
 		return nil

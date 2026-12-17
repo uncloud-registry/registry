@@ -1,10 +1,11 @@
 package chunkstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,15 +14,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/api/pb"
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/gorilla/websocket"
 )
 
-// beeServer is a Bee-compatible in-memory gateway: CACs are stored via
-// POST /chunks and served via GET /chunks/{addr}. status, when non-zero,
-// overrides every response with that status; flap makes every other request
-// answer 503.
+// beeServer is a Bee-compatible in-memory chunk-stream gateway. status, when
+// non-zero, overrides every operation with that status; flap makes every other
+// operation answer STATUS_UNAVAILABLE.
 type beeServer struct {
 	srv    *httptest.Server
 	gw     *Gateway
@@ -36,48 +38,127 @@ func newBee(t *testing.T) *beeServer {
 	t.Helper()
 	b := &beeServer{chunks: map[string][]byte{}}
 	b.srv = httptest.NewServer(http.HandlerFunc(b.handle))
-	t.Cleanup(b.srv.Close)
 	b.gw = NewGateway(b.srv.URL, b.srv.Client())
+	t.Cleanup(func() {
+		_ = b.gw.Close()
+		b.srv.Close()
+	})
 	return b
 }
 
 func (b *beeServer) handle(w http.ResponseWriter, r *http.Request) {
-	n := b.hits.Add(1)
-	if b.flap.Load() && n%2 == 0 {
-		io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if s := b.status.Load(); s != 0 {
-		io.Copy(io.Discard, r.Body)
-		w.WriteHeader(int(s))
-		return
-	}
-	switch {
-	case r.Method == http.MethodPost && r.URL.Path == "/chunks":
-		body, _ := io.ReadAll(r.Body)
-		ch, err := cac.NewWithDataSpan(body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		b.mu.Lock()
-		b.chunks[ch.Address().String()] = body
-		b.mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/chunks/"):
-		addr := strings.TrimPrefix(r.URL.Path, "/chunks/")
-		b.mu.Lock()
-		data, ok := b.chunks[addr]
-		b.mu.Unlock()
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	default:
+	if r.Method != http.MethodGet || r.URL.Path != chunkStreamPath {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	upgrader := websocket.Upgrader{
+		CheckOrigin:  func(*http.Request) bool { return true },
+		Subprotocols: []string{chunkStreamSubprotocol},
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	var writeMu sync.Mutex
+	send := func(resp *pb.Response) {
+		out, err := resp.Marshal()
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.WriteMessage(websocket.BinaryMessage, out)
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	for {
+		mt, msg, err := conn.ReadMessage()
+		if err != nil || mt != websocket.BinaryMessage {
+			return
+		}
+		req := &pb.Request{}
+		if err := req.Unmarshal(msg); err != nil {
+			return
+		}
+		wg.Add(1)
+		go func(req *pb.Request) {
+			defer wg.Done()
+			n := b.hits.Add(1)
+			var override pb.Status
+			errMsg := "injected status"
+			if b.flap.Load() && n%2 == 0 {
+				override = pb.Status_STATUS_UNAVAILABLE
+				errMsg = "503"
+			} else if s := b.status.Load(); s != 0 {
+				errMsg = fmt.Sprintf("%d", s)
+				switch int(s) {
+				case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusRequestEntityTooLarge:
+					override = pb.Status_STATUS_BAD_REQUEST
+				case http.StatusNotFound:
+					override = pb.Status_STATUS_NOT_FOUND
+				default:
+					override = pb.Status_STATUS_UNAVAILABLE
+				}
+			}
+
+			switch body := req.GetBody().(type) {
+			case *pb.Request_Get:
+				if override != 0 {
+					send(&pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+						Address: body.Get.Address,
+						Status:  override,
+						Error:   errMsg,
+					}}})
+					return
+				}
+				addr := swarm.NewAddress(body.Get.Address).String()
+				b.mu.Lock()
+				data, ok := b.chunks[addr]
+				b.mu.Unlock()
+				if !ok {
+					send(&pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+						Address: body.Get.Address,
+						Status:  pb.Status_STATUS_NOT_FOUND,
+						Error:   "not found",
+					}}})
+					return
+				}
+				send(&pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+					Address: body.Get.Address,
+					Status:  pb.Status_STATUS_OK,
+					Data:    data,
+				}}})
+			case *pb.Request_Put:
+				if override != 0 {
+					send(&pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+						Address: body.Put.Address,
+						Status:  override,
+						Error:   errMsg,
+					}}})
+					return
+				}
+				ch, err := cac.NewWithDataSpan(body.Put.Data)
+				if err != nil {
+					send(&pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+						Address: body.Put.Address,
+						Status:  pb.Status_STATUS_BAD_REQUEST,
+						Error:   "invalid cac",
+					}}})
+					return
+				}
+				b.mu.Lock()
+				b.chunks[ch.Address().String()] = body.Put.Data
+				b.mu.Unlock()
+				send(&pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+					Address: body.Put.Address,
+					Status:  pb.Status_STATUS_OK,
+				}}})
+			}
+		}(req)
 	}
 }
 
@@ -208,7 +289,7 @@ func TestGatewaysGetFailover(t *testing.T) {
 func TestGatewaysGetAllNotFound(t *testing.T) {
 	g0, g1 := newBee(t), newBee(t)
 	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
-	_, err := g.Get(context.Background(), swarm.ZeroAddress)
+	_, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 	if !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
@@ -258,11 +339,64 @@ func TestGatewaysAllCoolingStillRequests(t *testing.T) {
 	}
 }
 
+func streamTestServer(t *testing.T, fn func(*pb.Request) *pb.Response) (*httptest.Server, *Gateway) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != chunkStreamPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		upgrader := websocket.Upgrader{
+			CheckOrigin:  func(*http.Request) bool { return true },
+			Subprotocols: []string{chunkStreamSubprotocol},
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var writeMu sync.Mutex
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		for {
+			mt, msg, err := conn.ReadMessage()
+			if err != nil || mt != websocket.BinaryMessage {
+				return
+			}
+			req := &pb.Request{}
+			if err := req.Unmarshal(msg); err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(req *pb.Request) {
+				defer wg.Done()
+				resp := fn(req)
+				if resp == nil {
+					return
+				}
+				out, err := resp.Marshal()
+				if err != nil {
+					return
+				}
+				writeMu.Lock()
+				_ = conn.WriteMessage(websocket.BinaryMessage, out)
+				writeMu.Unlock()
+			}(req)
+		}
+	}))
+	gw := NewGateway(srv.URL, srv.Client())
+	t.Cleanup(func() {
+		_ = gw.Close()
+		srv.Close()
+	})
+	return srv, gw
+}
+
 func TestGatewaysMaxConcurrent(t *testing.T) {
 	var inFlight, max int32
 	var releaseOnce sync.Once
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	_, gw := streamTestServer(t, func(req *pb.Request) *pb.Response {
 		n := atomic.AddInt32(&inFlight, 1)
 		for {
 			m := atomic.LoadInt32(&max)
@@ -270,24 +404,26 @@ func TestGatewaysMaxConcurrent(t *testing.T) {
 				break
 			}
 		}
-		// Barrier: release once the cap is exercised, no timing overlap.
 		if n >= 2 {
 			releaseOnce.Do(func() { close(release) })
 		}
 		<-release
 		atomic.AddInt32(&inFlight, -1)
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }); srv.Close() })
+		return &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+			Address: req.GetGet().Address,
+			Status:  pb.Status_STATUS_NOT_FOUND,
+		}}}
+	})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
-	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{MaxConcurrent: 2})
+	g := NewGateways([]*Gateway{gw}, Config{MaxConcurrent: 2})
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			_, _ = g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
-		}()
+			_, _ = g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{byte(0x10 + i)}, swarm.HashSize)))
+		}(i)
 	}
 	waitOrFatal(t, &wg, 5*time.Second)
 	if m := atomic.LoadInt32(&max); m != 2 {
@@ -377,7 +513,7 @@ func TestGatewaysGetNotFoundVsUnavailable(t *testing.T) {
 	t.Run("all-404", func(t *testing.T) {
 		a, b := newBee(t), newBee(t)
 		g := NewGateways([]*Gateway{a.gw, b.gw}, Config{})
-		if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, storage.ErrNotFound) {
+		if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize))); !errors.Is(err, storage.ErrNotFound) {
 			t.Fatalf("want ErrNotFound, got %v", err)
 		}
 	})
@@ -385,7 +521,7 @@ func TestGatewaysGetNotFoundVsUnavailable(t *testing.T) {
 		c, d := newBee(t), newBee(t)
 		c.status.Store(http.StatusServiceUnavailable)
 		g := NewGateways([]*Gateway{c.gw, d.gw}, Config{})
-		_, err := g.Get(context.Background(), swarm.ZeroAddress)
+		_, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("want ErrUnavailable, got %v", err)
 		}
@@ -510,7 +646,7 @@ func TestGatewaysStalledBodyTimeout(t *testing.T) {
 		RequestTimeout: 100 * time.Millisecond,
 	})
 	begin := time.Now()
-	_, err := g.Get(context.Background(), swarm.NewAddress(make([]byte, swarm.HashSize)))
+	_, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 	if elapsed := time.Since(begin); elapsed > 2*time.Second {
 		t.Fatalf("stalled body took %v, want bounded by the request timeout", elapsed)
 	}
@@ -570,7 +706,7 @@ func TestGatewaysEmptyList(t *testing.T) {
 	if err := g.Put(context.Background(), newStampedChunk(t, "none")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("put: want ErrUnavailable, got %v", err)
 	}
-	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, ErrUnavailable) {
+	if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize))); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("get: want ErrUnavailable, got %v", err)
 	}
 }
@@ -617,19 +753,19 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 // TestGatewaysPanicSafeSemaphore ensures a panicking transport does not leak a
 // concurrency slot: after MaxConcurrent+1 panics a normal call must complete.
 func TestGatewaysPanicSafeSemaphore(t *testing.T) {
+	b := newBee(t)
 	var panics atomic.Bool
 	panics.Store(true)
-	hc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		if panics.Load() {
-			panic("transport boom")
-		}
-		return &http.Response{
-			StatusCode: http.StatusCreated,
-			Body:       io.NopCloser(strings.NewReader("")),
-			Header:     make(http.Header),
-		}, nil
-	})}
-	gw := NewGateway("http://example.invalid", hc)
+	hc := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if panics.Load() {
+				panic("transport boom")
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}}
+	gw := NewGateway(b.srv.URL, hc)
+	t.Cleanup(func() { _ = gw.Close() })
 	g := NewGateways([]*Gateway{gw}, Config{MaxConcurrent: 2, Attempts: 1, Backoff: time.Millisecond})
 
 	chunks := make([]swarm.Chunk, 3)
@@ -662,25 +798,38 @@ func TestGatewaysPanicSafeSemaphore(t *testing.T) {
 // so it must reset fails/until and stop a fail-404-fail sequence from cooling.
 func TestGatewaysNotFoundResetsFailureCount(t *testing.T) {
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch calls.Add(1) {
-		case 1:
-			w.WriteHeader(http.StatusServiceUnavailable)
-		case 2:
-			w.WriteHeader(http.StatusNotFound)
-		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
+	_, gw := streamTestServer(t, func(req *pb.Request) *pb.Response {
+		c := calls.Add(1)
+		switch body := req.GetBody().(type) {
+		case *pb.Request_Put:
+			st := pb.Status_STATUS_UNAVAILABLE
+			if c == 2 {
+				st = pb.Status_STATUS_OK
+			}
+			return &pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+				Address: body.Put.Address,
+				Status:  st,
+			}}}
+		case *pb.Request_Get:
+			st := pb.Status_STATUS_UNAVAILABLE
+			if c == 2 {
+				st = pb.Status_STATUS_NOT_FOUND
+			}
+			return &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+				Address: body.Get.Address,
+				Status:  st,
+			}}}
 		}
-	}))
-	t.Cleanup(srv.Close)
+		return nil
+	})
 
-	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+	g := NewGateways([]*Gateway{gw}, Config{
 		FailAfter: 2, Attempts: 1, Backoff: time.Millisecond, Cooldown: time.Hour,
 	})
 	if err := g.Put(context.Background(), newStampedChunk(t, "nr-1")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("put 1: want ErrUnavailable, got %v", err)
 	}
-	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, storage.ErrNotFound) {
+	if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize))); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("get 2: want ErrNotFound, got %v", err)
 	}
 	if err := g.Put(context.Background(), newStampedChunk(t, "nr-2")); !errors.Is(err, ErrUnavailable) {
@@ -764,7 +913,7 @@ func TestGatewaysGetErrorOutcomes(t *testing.T) {
 	g0, g1 := newBee(t), newBee(t)
 	g0.status.Store(http.StatusServiceUnavailable)
 	g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
-	_, err := g.Get(context.Background(), swarm.ZeroAddress)
+	_, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("want ErrUnavailable, got %v", err)
 	}
@@ -857,7 +1006,7 @@ func TestGatewaysPerGatewayConcurrency(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			_, _ = g.attemptGet(context.Background(), i%3,
-				swarm.NewAddress(make([]byte, swarm.HashSize)))
+				swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 		}(i)
 	}
 	waitOrFatal(t, &wg, 5*time.Second)
@@ -905,10 +1054,12 @@ func TestGatewaysCooldownHerdBounded(t *testing.T) {
 	var releaseOnce sync.Once
 	release := make(chan struct{})
 	phase := atomic.Int32{} // 0 = unavailable, 1 = block until released
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	_, gw := streamTestServer(t, func(req *pb.Request) *pb.Response {
 		if phase.Load() == 0 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+			return &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+				Address: req.GetGet().Address,
+				Status:  pb.Status_STATUS_UNAVAILABLE,
+			}}}
 		}
 		n := atomic.AddInt32(&inFlight, 1)
 		for {
@@ -919,17 +1070,20 @@ func TestGatewaysCooldownHerdBounded(t *testing.T) {
 		}
 		<-release
 		atomic.AddInt32(&inFlight, -1)
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }); srv.Close() })
+		return &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+			Address: req.GetGet().Address,
+			Status:  pb.Status_STATUS_NOT_FOUND,
+		}}}
+	})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
 	cur := time.Now()
-	g := NewGateways([]*Gateway{NewGateway(srv.URL, srv.Client())}, Config{
+	g := NewGateways([]*Gateway{gw}, Config{
 		FailAfter: 1, Cooldown: time.Hour, MaxConcurrent: limit,
 	})
 	g.now = func() time.Time { return cur }
 
-	if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, ErrUnavailable) {
+	if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize))); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("prime failure: want ErrUnavailable, got %v", err)
 	}
 	if h := g.Health(); h[0].Fails != 1 || h[0].CoolingUntil.IsZero() {
@@ -942,12 +1096,12 @@ func TestGatewaysCooldownHerdBounded(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < herd; i++ {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			if _, err := g.Get(context.Background(), swarm.ZeroAddress); err == nil {
+			if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{byte(0x10 + i)}, swarm.HashSize))); err == nil {
 				t.Errorf("get returned a chunk, want a result error")
 			}
-		}()
+		}(i)
 	}
 
 	// Wait (bounded) until the limiter admits its cap, then let any surplus
@@ -1058,7 +1212,7 @@ func TestGatewaysGetNotFoundOnlyIfAllAsked(t *testing.T) {
 	t.Run("both-404", func(t *testing.T) {
 		g0, g1 := newBee(t), newBee(t)
 		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
-		if _, err := g.Get(context.Background(), swarm.ZeroAddress); !errors.Is(err, storage.ErrNotFound) {
+		if _, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize))); !errors.Is(err, storage.ErrNotFound) {
 			t.Fatalf("want ErrNotFound, got %v", err)
 		}
 	})
@@ -1066,7 +1220,7 @@ func TestGatewaysGetNotFoundOnlyIfAllAsked(t *testing.T) {
 		g0, g1 := newBee(t), newBee(t)
 		g0.status.Store(http.StatusServiceUnavailable)
 		g := NewGateways([]*Gateway{g0.gw, g1.gw}, Config{})
-		_, err := g.Get(context.Background(), swarm.ZeroAddress)
+		_, err := g.Get(context.Background(), swarm.NewAddress(bytes.Repeat([]byte{0xab}, swarm.HashSize)))
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("want ErrUnavailable, got %v", err)
 		}

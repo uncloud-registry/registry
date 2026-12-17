@@ -36,6 +36,7 @@ type storageBackend struct {
 	// the no-op Unpinner and gates eligibility on the committed-state provider,
 	// so a published blob is never unpinned or removed.
 	cleanupEnabled bool
+	close          func() error
 }
 
 // chunkBackendConfigured reports whether CHUNKSTORE_GATEWAYS selects the chunk

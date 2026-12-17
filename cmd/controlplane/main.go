@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"math/big"
@@ -170,6 +171,11 @@ func main() {
 	wg.Wait()
 	if internalDone != nil {
 		<-internalDone
+	}
+	if comps.chunk != nil {
+		if c, ok := comps.chunk.gateways.(io.Closer); ok {
+			_ = c.Close()
+		}
 	}
 }
 

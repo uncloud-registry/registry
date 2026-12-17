@@ -23,5 +23,5 @@ func newChunkBackend(cpc chunkControlPlane) (storageBackend, error) {
 	if err != nil {
 		return storageBackend{}, err
 	}
-	return storageBackend{docs: b.Docs, objects: b.Objects, feeds: b.Feeds, probe: b.Probe, cleanupEnabled: b.CleanupEnabled}, nil
+	return storageBackend{docs: b.Docs, objects: b.Objects, feeds: b.Feeds, probe: b.Probe, cleanupEnabled: b.CleanupEnabled, close: b.Close}, nil
 }

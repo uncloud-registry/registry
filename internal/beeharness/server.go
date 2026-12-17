@@ -1,6 +1,6 @@
-// Package beeharness implements a local, in-process Bee-compatible chunk HTTP
-// server for tests. It serves only the HTTP surface this repository uses:
-// POST /chunks, POST /soc/{owner}/{id}?sig=..., and GET /chunks/{address}.
+// Package beeharness implements a local, in-process Bee-compatible chunk
+// stream server for tests. It serves Bee's bidirectional WebSocket chunk
+// stream endpoint: GET /chunks/stream (subprotocol bee-chunk-stream-v1).
 //
 // It is test infrastructure, not a production backend. It models the request
 // contract the gateway client speaks and nothing else: no postage economics,
@@ -10,6 +10,8 @@
 package beeharness
 
 import (
+	"context"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,9 +20,15 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethersphere/bee/v2/pkg/cac"
-	"github.com/ethersphere/bee/v2/pkg/soc"
+	"github.com/ethersphere/bee/v2/pkg/api/pb"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/gorilla/websocket"
+)
+
+const (
+	chunkStreamSubprotocol = "bee-chunk-stream-v1"
+	maxStreamFrameSize     = 8 * 1024
+	streamWriteDeadline    = 10 * time.Second
 )
 
 // Options fixes the single postage batch the harness accepts. A request stamp
@@ -31,7 +39,7 @@ type Options struct {
 	BatchOwner common.Address
 }
 
-// Request is a copy of one served request, recorded in arrival order.
+// Request is a copy of one served chunk operation, recorded in arrival order.
 type Request struct {
 	Method, Path, RawQuery string
 	DeferredUpload         string
@@ -60,6 +68,8 @@ type Server struct {
 	requests  []Request
 	fault     *Fault
 	faultHits int
+	conns     map[*websocket.Conn]struct{}
+	connWg    sync.WaitGroup
 
 	urlMu sync.Mutex
 	srv   *httptest.Server
@@ -75,7 +85,11 @@ func (s *Server) SetBatch(batchID [32]byte, owner common.Address) {
 
 // New returns a Server holding opts. It starts no goroutine.
 func New(opts Options) *Server {
-	return &Server{opts: opts, chunks: make(map[string]swarm.Chunk)}
+	return &Server{
+		opts:   opts,
+		chunks: make(map[string]swarm.Chunk),
+		conns:  make(map[*websocket.Conn]struct{}),
+	}
 }
 
 // Handler returns the http.Handler, usable without starting a listener.
@@ -96,9 +110,16 @@ func (s *Server) URL() string {
 	return s.srv.URL
 }
 
-// Close joins the backing httptest.Server, if URL started one. It is safe to
-// call when no server was started.
+// Close closes any active stream connections and joins the backing
+// httptest.Server, if URL started one.
 func (s *Server) Close() {
+	s.mu.Lock()
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	s.connWg.Wait()
+
 	s.urlMu.Lock()
 	srv := s.srv
 	s.srv = nil
@@ -135,9 +156,6 @@ func (s *Server) ClearFault() {
 	s.mu.Unlock()
 }
 
-// takeFault reports the fault to apply to the next matching request and counts
-// the match. It never returns a fault for a request matching fewer than After
-// preceding matching requests.
 func (s *Server) takeFault(method, path string) (Fault, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,10 +177,8 @@ func (s *Server) takeFault(method, path string) (Fault, bool) {
 	return *f, true
 }
 
-// applyFault returns the injected status and true when a fault applies. When the
-// caller cancels during Delay it returns without writing, honoring cancellation.
-func (s *Server) applyFault(w http.ResponseWriter, r *http.Request) (int, bool) {
-	f, ok := s.takeFault(r.Method, r.URL.Path)
+func (s *Server) applyFault(ctx context.Context, method, path string) (int, bool) {
+	f, ok := s.takeFault(method, path)
 	if !ok {
 		return 0, false
 	}
@@ -175,126 +191,191 @@ func (s *Server) applyFault(w http.ResponseWriter, r *http.Request) (int, bool) 
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return status, true
 		}
 	}
-	return writeStatus(w, status), true
+	return status, true
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	// Reserve the request-log slot on entry so Requests stays in arrival order
-	// even when a later request completes first.
-	idx := s.beginRequest(r)
-
-	body, tooLarge := readBody(r)
-	s.setBodyLength(idx, len(body))
-
-	var status int
-	switch {
-	case r.Method == http.MethodPost && r.URL.Path == chunksPath:
-		status = s.putCAC(w, r, body, tooLarge)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, socPath+"/"):
-		status = s.putSOC(w, r, body, tooLarge)
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, chunksPath+"/"):
-		status = s.getChunk(w, r)
-	default:
-		status = writeStatus(w, http.StatusNotFound)
+	if r.Method != http.MethodGet || r.URL.Path != streamPath {
+		http.NotFound(w, r)
+		return
 	}
+	if !websocket.IsWebSocketUpgrade(r) {
+		http.Error(w, "not a websocket upgrade request", http.StatusBadRequest)
+		return
+	}
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  swarm.SocMaxChunkSize,
+		WriteBufferSize: swarm.SocMaxChunkSize,
+		CheckOrigin:     func(*http.Request) bool { return true },
+		Subprotocols:    []string{chunkStreamSubprotocol},
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(maxStreamFrameSize)
 
-	s.setStatus(idx, status)
+	s.mu.Lock()
+	s.conns[conn] = struct{}{}
+	s.connWg.Add(1)
+	s.mu.Unlock()
+
+	s.serveStream(r.Context(), conn)
 }
 
-// putCAC validates and persists a content-addressed chunk. Any rejection occurs
-// before storage mutation.
-func (s *Server) putCAC(w http.ResponseWriter, r *http.Request, body []byte, tooLarge bool) int {
-	if tooLarge {
-		return writeStatus(w, http.StatusBadRequest)
+func (s *Server) serveStream(ctx context.Context, conn *websocket.Conn) {
+	defer func() {
+		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		s.connWg.Done()
+	}()
+
+	var writeMu sync.Mutex
+	send := func(resp *pb.Response) error {
+		data, err := resp.Marshal()
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(streamWriteDeadline))
+		return conn.WriteMessage(websocket.BinaryMessage, data)
 	}
-	if !deferredUploadOK(r) {
-		return writeStatus(w, http.StatusBadRequest)
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	for {
+		mt, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if mt != websocket.BinaryMessage {
+			return
+		}
+		req := &pb.Request{}
+		if err := req.Unmarshal(msg); err != nil {
+			return
+		}
+		switch body := req.GetBody().(type) {
+		case *pb.Request_Get:
+			wg.Add(1)
+			go func(g *pb.GetRequest) {
+				defer wg.Done()
+				_ = send(s.handleGet(ctx, g))
+			}(body.Get)
+		case *pb.Request_Put:
+			wg.Add(1)
+			go func(p *pb.PutRequest) {
+				defer wg.Done()
+				_ = send(s.handlePut(ctx, p))
+			}(body.Put)
+		default:
+			return
+		}
 	}
-	raw, ok := stampBytes(r)
+}
+
+func (s *Server) handlePut(ctx context.Context, req *pb.PutRequest) *pb.Response {
+	rec := Request{
+		Method:         http.MethodPost,
+		Path:           "/chunks",
+		DeferredUpload: "false",
+		StampHeader:    hex.EncodeToString(req.Stamp),
+		BodyLength:     len(req.Data),
+	}
+	idx := s.recordRequest(rec)
+
+	ch, path, rawQuery, ok := chunkForAddress(req.Address, req.Data)
 	if !ok {
-		return writeStatus(w, http.StatusBadRequest)
+		s.setStatus(idx, http.StatusBadRequest)
+		return putResp(req.Address, pb.Status_STATUS_BAD_REQUEST, "address does not match chunk data")
 	}
-	ch, err := cac.NewWithDataSpan(body)
-	if err != nil {
-		return writeStatus(w, http.StatusBadRequest)
+	if path != "/chunks" {
+		s.setTarget(idx, path, rawQuery)
 	}
-	st, ok := s.validateStamp(raw, ch.Address())
+	st, ok := s.validateStamp(req.Stamp, ch.Address())
 	if !ok {
-		return writeStatus(w, http.StatusBadRequest)
+		s.setStatus(idx, http.StatusBadRequest)
+		return putResp(req.Address, pb.Status_STATUS_BAD_REQUEST, "invalid postage stamp")
 	}
-	if status, faulted := s.applyFault(w, r); faulted {
-		return status
+	if status, faulted := s.applyFault(ctx, http.MethodPost, path); faulted {
+		s.setStatus(idx, status)
+		return putResp(req.Address, pbStatusForHTTP(status), "injected fault")
 	}
 	s.store(ch.WithStamp(st))
-	return writeStatus(w, http.StatusCreated)
+	s.setStatus(idx, http.StatusCreated)
+	return putResp(req.Address, pb.Status_STATUS_OK, "")
 }
 
-// putSOC reconstructs a single-owner chunk from owner/id/sig plus a wrapped CAC
-// body and persists it under its SOC address. Any rejection occurs before
-// storage mutation.
-func (s *Server) putSOC(w http.ResponseWriter, r *http.Request, body []byte, tooLarge bool) int {
-	if tooLarge {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	if !deferredUploadOK(r) {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	raw, ok := stampBytes(r)
-	if !ok {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	owner, id, sig, ok := parseSOCRoute(r.URL.Path, r.URL.Query())
-	if !ok {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	wrapped, err := cac.NewWithDataSpan(body)
-	if err != nil {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	ss, err := soc.NewSigned(soc.ID(id), wrapped, owner, sig)
-	if err != nil {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	ch, err := ss.Chunk()
-	if err != nil {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	if !soc.Valid(ch) {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	st, ok := s.validateStamp(raw, ch.Address())
-	if !ok {
-		return writeStatus(w, http.StatusBadRequest)
-	}
-	if status, faulted := s.applyFault(w, r); faulted {
-		return status
-	}
-	s.store(ch.WithStamp(st))
-	return writeStatus(w, http.StatusCreated)
-}
+func (s *Server) handleGet(ctx context.Context, req *pb.GetRequest) *pb.Response {
+	addrHex := hex.EncodeToString(req.Address)
+	path := "/chunks/" + addrHex
+	idx := s.recordRequest(Request{
+		Method: http.MethodGet,
+		Path:   path,
+	})
 
-// getChunk returns a stored chunk by address, or 404 when absent.
-func (s *Server) getChunk(w http.ResponseWriter, r *http.Request) int {
-	addr := strings.TrimPrefix(r.URL.Path, chunksPath+"/")
-	if !isLowercaseHex64(addr) {
-		return writeStatus(w, http.StatusBadRequest)
+	if len(req.Address) != swarm.HashSize {
+		s.setStatus(idx, http.StatusBadRequest)
+		return getResp(req.Address, pb.Status_STATUS_BAD_REQUEST, nil, "invalid chunk address length")
 	}
-	if status, faulted := s.applyFault(w, r); faulted {
-		return status
+	addr := swarm.NewAddress(req.Address)
+	if addr.IsEmpty() {
+		s.setStatus(idx, http.StatusBadRequest)
+		return getResp(req.Address, pb.Status_STATUS_BAD_REQUEST, nil, "chunk address must not be all zeros")
+	}
+	if status, faulted := s.applyFault(ctx, http.MethodGet, path); faulted {
+		s.setStatus(idx, status)
+		return getResp(req.Address, pbStatusForHTTP(status), nil, "injected fault")
 	}
 	s.mu.Lock()
-	ch, ok := s.chunks[addr]
+	ch, ok := s.chunks[addr.String()]
 	s.mu.Unlock()
 	if !ok {
-		return writeStatus(w, http.StatusNotFound)
+		s.setStatus(idx, http.StatusNotFound)
+		return getResp(req.Address, pb.Status_STATUS_NOT_FOUND, nil, "chunk not found")
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(ch.Data())
-	return http.StatusOK
+	s.setStatus(idx, http.StatusOK)
+	return getResp(req.Address, pb.Status_STATUS_OK, ch.Data(), "")
+}
+
+func pbStatusForHTTP(status int) pb.Status {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusRequestEntityTooLarge:
+		return pb.Status_STATUS_BAD_REQUEST
+	case http.StatusNotFound:
+		return pb.Status_STATUS_NOT_FOUND
+	case http.StatusTooManyRequests:
+		return pb.Status_STATUS_BUSY
+	case http.StatusServiceUnavailable:
+		return pb.Status_STATUS_UNAVAILABLE
+	default:
+		return pb.Status_STATUS_ERROR
+	}
+}
+
+func putResp(addr []byte, status pb.Status, errMsg string) *pb.Response {
+	return &pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+		Address: addr,
+		Status:  status,
+		Error:   errMsg,
+	}}}
+}
+
+func getResp(addr []byte, status pb.Status, data []byte, errMsg string) *pb.Response {
+	return &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+		Address: addr,
+		Status:  status,
+		Data:    data,
+		Error:   errMsg,
+	}}}
 }
 
 func (s *Server) store(ch swarm.Chunk) {
@@ -303,16 +384,7 @@ func (s *Server) store(ch swarm.Chunk) {
 	s.mu.Unlock()
 }
 
-// beginRequest appends an arrival-ordered request-log entry and returns its
-// index for later BodyLength and Status updates.
-func (s *Server) beginRequest(r *http.Request) int {
-	rec := Request{
-		Method:         r.Method,
-		Path:           r.URL.Path,
-		RawQuery:       r.URL.RawQuery,
-		DeferredUpload: r.Header.Get(deferredHeader),
-		StampHeader:    r.Header.Get(stampHeader),
-	}
+func (s *Server) recordRequest(rec Request) int {
 	s.mu.Lock()
 	s.requests = append(s.requests, rec)
 	idx := len(s.requests) - 1
@@ -320,9 +392,10 @@ func (s *Server) beginRequest(r *http.Request) int {
 	return idx
 }
 
-func (s *Server) setBodyLength(idx, n int) {
+func (s *Server) setTarget(idx int, path, rawQuery string) {
 	s.mu.Lock()
-	s.requests[idx].BodyLength = n
+	s.requests[idx].Path = path
+	s.requests[idx].RawQuery = rawQuery
 	s.mu.Unlock()
 }
 

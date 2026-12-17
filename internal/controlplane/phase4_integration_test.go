@@ -181,8 +181,8 @@ func TestPhase4LocalRoundTrip(t *testing.T) {
 	batch := mustBatchID(t, reg.DefaultStampBatchID)
 	bee := beeharness.New(beeharness.Options{BatchID: batch, BatchOwner: common.HexToAddress(reg.FeedOwnerAddress)})
 	defer bee.Close()
-	beeClient := &http.Client{Transport: localHandlerTransport{handler: bee.Handler()}}
-	chunks := chunkstore.NewGateways([]*chunkstore.Gateway{chunkstore.NewGateway("http://bee.local", beeClient)}, chunkstore.DefaultConfig())
+	chunks := chunkstore.NewGateways([]*chunkstore.Gateway{chunkstore.NewGateway(bee.URL(), nil)}, chunkstore.DefaultConfig())
+	t.Cleanup(func() { _ = chunks.Close() })
 	reader := &docstore.FeedReader{Store: chunks, LookupTimeout: time.Second}
 	stamps := stamper.NewService(store.DB, stamper.Options{Keys: &FeedKeySource{Service: service}})
 	objects := NewChunkObjectStore(store, chunks, stamps)

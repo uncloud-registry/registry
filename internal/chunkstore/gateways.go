@@ -193,6 +193,39 @@ func (g *Gateways) Health() []GatewayHealth {
 	return out
 }
 
+// Ping verifies that at least one non-cooling gateway is reachable and speaks
+// bee-chunk-stream-v1.
+func (g *Gateways) Ping(ctx context.Context) error {
+	if len(g.gws) == 0 {
+		return fmt.Errorf("%w: no gateways configured", ErrUnavailable)
+	}
+	var errs []error
+	for _, i := range g.tryOrder() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pctx, cancel := context.WithTimeout(ctx, g.cfg.RequestTimeout)
+		err := g.gws[i].Ping(pctx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, err)
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, errors.Join(errs...))
+}
+
+// Close closes all underlying gateway stream connections.
+func (g *Gateways) Close() error {
+	errs := make([]error, 0, len(g.gws))
+	for _, gw := range g.gws {
+		if err := gw.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // tryOrder lists gateway indexes read-only: eligible ones (healthy, or cooldown
 // expired) in order; when every gateway is cooling it returns them all in order
 // so a call still makes a request (spec rule).

@@ -16,10 +16,12 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethersphere/bee/v2/pkg/api/pb"
 	beecrypto "github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/gorilla/websocket"
 	"github.com/uncloud-registry/registry/internal/beeharness"
 	"github.com/uncloud-registry/registry/internal/chunkstore"
 	"github.com/uncloud-registry/registry/internal/docstore"
@@ -109,33 +111,87 @@ func newChunkGatewayFixture(t *testing.T) *chunkGatewayFixture {
 }
 
 func (f *chunkGatewayFixture) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || r.URL.Path != "/chunks/stream" {
+		http.NotFound(w, r)
+		return
+	}
 	if s := f.status.Load(); s != 0 {
-		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(int(s))
 		return
 	}
-	switch {
-	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/chunks/"):
-		raw, err := hex.DecodeString(strings.TrimPrefix(r.URL.Path, "/chunks/"))
-		if err != nil || len(raw) != swarm.HashSize {
-			http.NotFound(w, r)
+	upgrader := websocket.Upgrader{
+		CheckOrigin:  func(*http.Request) bool { return true },
+		Subprotocols: []string{"bee-chunk-stream-v1"},
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	for {
+		mt, msg, err := conn.ReadMessage()
+		if err != nil || mt != websocket.BinaryMessage {
 			return
 		}
-		ch, err := f.mem.Get(r.Context(), swarm.NewAddress(raw))
+		req := &pb.Request{}
+		if err := req.Unmarshal(msg); err != nil {
+			return
+		}
+		var resp *pb.Response
+		switch body := req.GetBody().(type) {
+		case *pb.Request_Get:
+			if s := f.status.Load(); s != 0 {
+				resp = &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+					Address: body.Get.Address,
+					Status:  pb.Status_STATUS_UNAVAILABLE,
+					Error:   "injected status",
+				}}}
+				break
+			}
+			if len(body.Get.Address) != swarm.HashSize {
+				resp = &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+					Address: body.Get.Address,
+					Status:  pb.Status_STATUS_BAD_REQUEST,
+					Error:   "invalid address",
+				}}}
+				break
+			}
+			ch, err := f.mem.Get(r.Context(), swarm.NewAddress(body.Get.Address))
+			if err != nil {
+				resp = &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+					Address: body.Get.Address,
+					Status:  pb.Status_STATUS_NOT_FOUND,
+					Error:   "not found",
+				}}}
+				break
+			}
+			resp = &pb.Response{Body: &pb.Response_Get{Get: &pb.GetResponse{
+				Address: body.Get.Address,
+				Status:  pb.Status_STATUS_OK,
+				Data:    ch.Data(),
+			}}}
+		case *pb.Request_Put:
+			f.mu.Lock()
+			f.posts++
+			f.mu.Unlock()
+			st := pb.Status_STATUS_OK
+			if s := f.status.Load(); s != 0 {
+				st = pb.Status_STATUS_UNAVAILABLE
+			}
+			resp = &pb.Response{Body: &pb.Response_Put{Put: &pb.PutResponse{
+				Address: body.Put.Address,
+				Status:  st,
+			}}}
+		default:
+			return
+		}
+		out, err := resp.Marshal()
 		if err != nil {
-			http.NotFound(w, r)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(ch.Data())
-	case r.Method == http.MethodPost:
-		_, _ = io.Copy(io.Discard, r.Body)
-		f.mu.Lock()
-		f.posts++
-		f.mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-	default:
-		http.NotFound(w, r)
+		if err := conn.WriteMessage(websocket.BinaryMessage, out); err != nil {
+			return
+		}
 	}
 }
 
