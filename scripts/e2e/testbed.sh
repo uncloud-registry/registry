@@ -81,11 +81,17 @@ CONTROLPLANE_TOKEN_SECRET=$session_secret
 CONTROLPLANE_REGISTRY_ED25519_KEY=$registry_seed
 CONTROLPLANE_REGISTRY_KEY_ID=cp-ed25519-1
 REGISTRY_AUTH_REALM=https://controlplane.localhost/token
-REGISTRY_TOKEN_AUDIENCE=test.localhost,demo.localhost,app.localhost
 REGISTRY_PING_CHALLENGE=true
 BEE_BOOTNODE=
 EOF
     chmod 0600 "$E2E_ENV_FILE"
+  fi
+  # Controlplane resolution binds tokens to the resolved host; the registry
+  # refuses to start with a static audience allowlist.
+  if grep -q '^REGISTRY_TOKEN_AUDIENCE=' "$E2E_ENV_FILE"; then
+    grep -v '^REGISTRY_TOKEN_AUDIENCE=' "$E2E_ENV_FILE" >"$E2E_ENV_FILE.tmp"
+    chmod 0600 "$E2E_ENV_FILE.tmp"
+    mv "$E2E_ENV_FILE.tmp" "$E2E_ENV_FILE"
   fi
 }
 

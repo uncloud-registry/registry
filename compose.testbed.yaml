@@ -307,7 +307,6 @@ services:
       REGISTRY_RESOLUTION_MODE: controlplane
       REGISTRY_TOKEN_ISSUER: uncloud-registry/registry
       REGISTRY_TOKEN_PUBLIC_KEYS_FILE: /var/run/uncloud-registry-secrets/registry-jwks.json
-      REGISTRY_TOKEN_AUDIENCE: ${REGISTRY_TOKEN_AUDIENCE:-}
       REGISTRY_AUTH_REALM: ${REGISTRY_AUTH_REALM:-https://controlplane.localhost/token}
       REGISTRY_PING_CHALLENGE: ${REGISTRY_PING_CHALLENGE:-true}
       CONTROLPLANE_URL: https://controlplane:8089
