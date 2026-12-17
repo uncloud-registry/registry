@@ -79,8 +79,6 @@ async function wizardState(page: Page, detail: Record<string, unknown>, walletCh
   await navigate(page, "/registries/new");
   await expect(page.getByTestId("wizard-name-input")).toBeVisible();
   await page.getByTestId("wizard-name-input").fill("example");
-  await page.getByTestId("wizard-host-input").fill("https://example.invalid");
-  await page.getByTestId("wizard-ens-input").fill("example.eth");
   await page.getByTestId("wizard-name-submit").click();
   await expect(page.getByTestId("wizard-storage-step")).toBeVisible();
 }

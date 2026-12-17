@@ -413,7 +413,7 @@ describe("FetchApiClient contract-exact status and schema validation", () => {
     );
     await expect(
       new FetchApiClient({ fetch: extra.fetchImpl }).call("createRegistry", {
-        body: { slug: "team", host: "h", ensName: "e" },
+        body: { slug: "team" },
       }),
     ).rejects.toBeInstanceOf(ApiProtocolError);
 
@@ -425,7 +425,7 @@ describe("FetchApiClient contract-exact status and schema validation", () => {
     );
     const error = await capture(
       new FetchApiClient({ fetch: valid.fetchImpl }).call("createRegistry", {
-        body: { slug: "team", host: "h", ensName: "e" },
+        body: { slug: "team" },
       }),
     );
     expect(error).toBeInstanceOf(ApiError);

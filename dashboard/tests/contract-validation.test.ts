@@ -247,9 +247,9 @@ describe("request DTO parsers", () => {
   });
 
   it("applies an exact-object boundary to every request DTO", () => {
-    expect(isRequest("createRegistry", { slug: "team", host: "h", ensName: "e" })).toBe(true);
+    expect(isRequest("createRegistry", { slug: "team" })).toBe(true);
     expect(() =>
-      parseRequest("createRegistry", { slug: "team", host: "h", ensName: "e", extra: 1 }),
+      parseRequest("createRegistry", { slug: "team", host: "h", ensName: "e" }),
     ).toThrow(/additionalProperties/);
     expect(isRequest("startTopUp", { days: 30 })).toBe(true);
     expect(() => parseRequest("startTopUp", { days: 30, extra: 1 })).toThrow(

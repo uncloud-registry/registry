@@ -141,11 +141,7 @@ export function RegistryWizard({ client, provider, onNavigate, now }: RegistryWi
       setNameError(null);
       try {
         const detail = await activeClient.call("createRegistry", {
-          body: {
-            slug: fields.slug,
-            host: fields.host,
-            ensName: fields.ensName,
-          },
+          body: { slug: fields.slug },
         });
         setRegistryId(detail.registry.id);
         setFundingAddress(detail.registry.fundingAddress);

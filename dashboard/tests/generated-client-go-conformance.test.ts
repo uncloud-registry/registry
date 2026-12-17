@@ -106,7 +106,7 @@ function argsFor(id: OperationId): Record<string, unknown> {
   for (const name of path.matchAll(/\{([^}]+)\}/g)) params[name[1]] = pathParams[name[1]];
   const options: Record<string, unknown> = {};
   if (Object.keys(params).length) options.pathParams = params;
-  if (OPERATIONS[id].requestSchema === "RegistryCreateRequest") options.body = { slug: "conformance", host: "conformance.test", ensName: "conformance.test" };
+  if (OPERATIONS[id].requestSchema === "RegistryCreateRequest") options.body = { slug: "conformance" };
   if (OPERATIONS[id].requestSchema === "RegistrySettingsUpdate") options.body = { anonymousPull: false };
   if (OPERATIONS[id].requestSchema === "RepositoryCreateRequest") options.body = { name: "app", mode: "management" };
   if (OPERATIONS[id].requestSchema === "MemberRoleUpdateRequest") options.body = { role: "reader" };

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "uncloud-registry dashboard API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Frozen Phase 4/5 wire contract for the uncloud-registry control plane under /api/v1. The legacy /api, /ui, /token, and /internal/* surfaces coexist with this API but are outside /api/v1 and are intentionally not declared here. Session-cookie authentication (CookieSession) protects every operation; state-changing methods also require the session-bound X-CSRF-Token header (CSRFToken). All token, native, price and balance values are canonical base-unit decimal strings, never JSON numbers."
   },
   "servers": [

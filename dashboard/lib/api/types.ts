@@ -1,6 +1,6 @@
 // AUTO-GENERATED FILE. DO NOT EDIT.
 // Source contract: api/openapi-v1.json
-// Contract sha256: e6ace8a2301df4e83dadb458ebb60302cb262d17ad0e864216a552e24a001e90
+// Contract sha256: 546c7d17f827a7da32cf97cd758694e0c075e8f03fb80b4da69c3525c889bc76
 // Regenerate with: npm run generate:api
 // Verify with:     npm run check:api
 
@@ -136,6 +136,19 @@ export interface MemberRoleUpdateRequest {
   role: Role;
 }
 
+export interface PendingInvite {
+  id: number;
+  email: string;
+  role: Role;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface PendingInviteList {
+  registryId: number;
+  invites: PendingInvite[];
+}
+
 /** Invite view, discriminated by delivery. The raw invite token is never returned; manual delivery additionally returns the one-time manual_url. */
 export type Invite = InviteSent | InviteFailed | InviteManual;
 
@@ -159,7 +172,7 @@ export interface RegistrySummary {
   id: number;
   slug: string;
   host: string;
-  ensName: string;
+  ensName: string | null;
   feedOwnerAddress: string;
   fundingAddress: string;
   anonymousPull: boolean;
@@ -185,6 +198,22 @@ export interface RegistryQuote {
   expiresAt: string;
 }
 
+/** Itemized registry purchase quote with a fixed validity window. */
+export interface StorageQuote {
+  sizeBytes: number;
+  durationDays: number;
+  redundancy: Redundancy;
+  depth: number;
+  bucketDepth: number;
+  blocks: number;
+  pricePerChunk: DecimalString;
+  bzzPerChunk: DecimalString;
+  totalBzz: DecimalString;
+  nativeGasCost: DecimalString;
+  validForSeconds: number;
+  expiresAt: string;
+}
+
 export interface RegistryDetail {
   registry: RegistrySummary;
   quote: RegistryQuote;
@@ -196,11 +225,17 @@ export interface RegistryList {
   registries: RegistrySummary[];
 }
 
+/** Host and ENS name are derived from slug (contract 1.1.0); host and ensName are rejected. */
 export interface RegistryCreateRequest {
   slug: string;
-  host: string;
-  ensName: string;
   anonymousPull?: boolean;
+  storage?: RegistryStorageRequest;
+}
+
+export interface RegistryStorageRequest {
+  sizeBytes: number;
+  durationDays: number;
+  redundancy: Redundancy;
 }
 
 export interface RegistrySettingsUpdate {
@@ -280,6 +315,22 @@ export interface Repository {
 export interface RepositoryList {
   registryId: number;
   repositories: Repository[];
+}
+
+export interface Tag {
+  tag: string;
+  digest: string;
+  mediaType: string;
+  sizeBytes: number | null;
+  platform: "single" | "multi";
+}
+
+export interface TagPage {
+  registryId: number;
+  repository: string;
+  tags: Tag[];
+  repoUpdatedAt: string | null;
+  nextCursor: string | null;
 }
 
 /** Repository create request, discriminated by mode: management vs dedicated. */
@@ -442,6 +493,7 @@ export interface ServiceUnavailableError {
 export const operationIds = [
   "getSession",
   "getChain",
+  "getStorageQuote",
   "listRegistries",
   "createRegistry",
   "getRegistry",
@@ -453,8 +505,10 @@ export const operationIds = [
   "startTopUp",
   "listRepositories",
   "createRepository",
+  "listRepositoryTags",
   "listMembers",
   "updateMemberRole",
+  "listInvites",
   "createInvite",
   "resendInvite",
   "acceptInvite",
@@ -479,15 +533,19 @@ export interface SchemaTypes {
   Member: Member;
   MemberList: MemberList;
   MemberRoleUpdateRequest: MemberRoleUpdateRequest;
+  PendingInvite: PendingInvite;
+  PendingInviteList: PendingInviteList;
   Invite: Invite;
   InviteCreateRequest: InviteCreateRequest;
   InviteAcceptRequest: InviteAcceptRequest;
   InviteAcceptResult: InviteAcceptResult;
   RegistrySummary: RegistrySummary;
   RegistryQuote: RegistryQuote;
+  StorageQuote: StorageQuote;
   RegistryDetail: RegistryDetail;
   RegistryList: RegistryList;
   RegistryCreateRequest: RegistryCreateRequest;
+  RegistryStorageRequest: RegistryStorageRequest;
   RegistrySettingsUpdate: RegistrySettingsUpdate;
   Operation: Operation;
   RegistryLifecycle: RegistryLifecycle;
@@ -498,6 +556,8 @@ export interface SchemaTypes {
   TopUpStartRequest: TopUpStartRequest;
   Repository: Repository;
   RepositoryList: RepositoryList;
+  Tag: Tag;
+  TagPage: TagPage;
   RepositoryCreateRequest: RepositoryCreateRequest;
   Error: Error;
   ErrorEnvelope: ErrorEnvelope;
@@ -532,8 +592,17 @@ export interface RequestTypeMap {
 export type RequestOperationId = keyof RequestTypeMap;
 
 export interface QueryParamsMap {
+  getStorageQuote: {
+  sizeBytes: number;
+  durationDays: number;
+  redundancy: Redundancy;
+  };
   getTopUpQuote: {
   days: number;
+  };
+  listRepositoryTags: {
+  cursor?: string;
+  limit?: number;
   };
 }
 export type QueryOperationId = keyof QueryParamsMap;
@@ -551,6 +620,7 @@ export const REQUEST_SCHEMAS: { readonly [K in RequestOperationId]: SchemaName }
 export const OPERATION_ERRORS = {
   getSession: { "401": "unauthenticated" },
   getChain: { "401": "unauthenticated", "503": "chain_unavailable" },
+  getStorageQuote: { "400": "validation_failed", "401": "unauthenticated", "503": "chain_unavailable" },
   listRegistries: { "401": "unauthenticated" },
   createRegistry: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "409": "conflict", "503": "chain_unavailable" },
   getRegistry: { "401": "unauthenticated", "404": "not_found" },
@@ -562,8 +632,10 @@ export const OPERATION_ERRORS = {
   startTopUp: { "400": "validation_failed", "401": "unauthenticated", "402": "insufficient_funds", "403": "csrf_invalid", "404": "not_found", "409": "conflict", "410": "quote_expired", "423": "operation_in_progress" },
   listRepositories: { "401": "unauthenticated", "404": "not_found" },
   createRepository: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict" },
+  listRepositoryTags: { "400": "validation_failed", "401": "unauthenticated", "404": "not_found", "503": "chain_unavailable" },
   listMembers: { "401": "unauthenticated", "404": "not_found" },
   updateMemberRole: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict" },
+  listInvites: { "401": "unauthenticated", "404": "not_found", "503": "chain_unavailable" },
   createInvite: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict", "502": "transaction_failed" },
   resendInvite: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict", "502": "transaction_failed" },
   acceptInvite: { "400": "validation_failed", "401": "unauthenticated", "403": "csrf_invalid", "404": "not_found", "409": "conflict" },
@@ -584,6 +656,7 @@ export interface OperationMeta {
 export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
   getSession: { method: "get", path: "/api/v1/session", tags: ["session"], successStatus: 200, successSchema: "Session", requestSchema: null, errorStatuses: [401], queryParameters: [], },
   getChain: { method: "get", path: "/api/v1/chain", tags: ["chain"], successStatus: 200, successSchema: "Chain", requestSchema: null, errorStatuses: [401, 503], queryParameters: [], },
+  getStorageQuote: { method: "get", path: "/api/v1/quote", tags: ["registries"], successStatus: 200, successSchema: "StorageQuote", requestSchema: null, errorStatuses: [400, 401, 503], queryParameters: [{"name":"sizeBytes","required":true,"schema":{"kind":"number","integer":true,"format":"int64","minimum":1}},{"name":"durationDays","required":true,"schema":{"kind":"number","integer":true,"minimum":1}},{"name":"redundancy","required":true,"schema":{"kind":"ref","ref":"Redundancy"}}], },
   listRegistries: { method: "get", path: "/api/v1/registries", tags: ["registries"], successStatus: 200, successSchema: "RegistryList", requestSchema: null, errorStatuses: [401], queryParameters: [], },
   createRegistry: { method: "post", path: "/api/v1/registries", tags: ["registries"], successStatus: 201, successSchema: "RegistryDetail", requestSchema: "RegistryCreateRequest", errorStatuses: [400, 401, 403, 409, 503], queryParameters: [], },
   getRegistry: { method: "get", path: "/api/v1/registries/{registryId}", tags: ["registries"], successStatus: 200, successSchema: "RegistryDetail", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
@@ -595,8 +668,10 @@ export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
   startTopUp: { method: "post", path: "/api/v1/registries/{registryId}/stamps/{batchId}/topup", tags: ["storage"], successStatus: 202, successSchema: "Operation", requestSchema: "TopUpStartRequest", errorStatuses: [400, 401, 402, 403, 404, 409, 410, 423], queryParameters: [], },
   listRepositories: { method: "get", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 200, successSchema: "RepositoryList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
   createRepository: { method: "post", path: "/api/v1/registries/{registryId}/repos", tags: ["repositories"], successStatus: 201, successSchema: "Repository", requestSchema: "RepositoryCreateRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
+  listRepositoryTags: { method: "get", path: "/api/v1/registries/{registryId}/repos/{repoName}/tags", tags: ["repositories"], successStatus: 200, successSchema: "TagPage", requestSchema: null, errorStatuses: [400, 401, 404, 503], queryParameters: [{"name":"cursor","required":false,"schema":{"kind":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"}},{"name":"limit","required":false,"schema":{"kind":"number","integer":true,"minimum":1,"maximum":100}}], },
   listMembers: { method: "get", path: "/api/v1/registries/{registryId}/members", tags: ["members"], successStatus: 200, successSchema: "MemberList", requestSchema: null, errorStatuses: [401, 404], queryParameters: [], },
   updateMemberRole: { method: "patch", path: "/api/v1/registries/{registryId}/members/{memberId}", tags: ["members"], successStatus: 200, successSchema: "Member", requestSchema: "MemberRoleUpdateRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
+  listInvites: { method: "get", path: "/api/v1/registries/{registryId}/invites", tags: ["members"], successStatus: 200, successSchema: "PendingInviteList", requestSchema: null, errorStatuses: [401, 404, 503], queryParameters: [], },
   createInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites", tags: ["members"], successStatus: 201, successSchema: "Invite", requestSchema: "InviteCreateRequest", errorStatuses: [400, 401, 403, 404, 409, 502], queryParameters: [], },
   resendInvite: { method: "post", path: "/api/v1/registries/{registryId}/invites/{inviteId}/resend", tags: ["members"], successStatus: 200, successSchema: "Invite", requestSchema: null, errorStatuses: [400, 401, 403, 404, 409, 502], queryParameters: [], },
   acceptInvite: { method: "post", path: "/api/v1/invites/accept", tags: ["invites"], successStatus: 200, successSchema: "InviteAcceptResult", requestSchema: "InviteAcceptRequest", errorStatuses: [400, 401, 403, 404, 409], queryParameters: [], },
@@ -605,6 +680,7 @@ export const OPERATIONS: { readonly [K in OperationId]: OperationMeta } = {
 export interface OperationResponseMap {
   getSession: Session;
   getChain: Chain;
+  getStorageQuote: StorageQuote;
   listRegistries: RegistryList;
   createRegistry: RegistryDetail;
   getRegistry: RegistryDetail;
@@ -616,8 +692,10 @@ export interface OperationResponseMap {
   startTopUp: Operation;
   listRepositories: RepositoryList;
   createRepository: Repository;
+  listRepositoryTags: TagPage;
   listMembers: MemberList;
   updateMemberRole: Member;
+  listInvites: PendingInviteList;
   createInvite: Invite;
   resendInvite: Invite;
   acceptInvite: InviteAcceptResult;
@@ -643,6 +721,10 @@ export const DECIMAL_STRING_FIELDS = [
   "RegistryQuote.totalBzz",
   "Stamp.lastPrice",
   "Stamp.remainingBalance",
+  "StorageQuote.bzzPerChunk",
+  "StorageQuote.nativeGasCost",
+  "StorageQuote.pricePerChunk",
+  "StorageQuote.totalBzz",
   "TopUpQuote.lastPrice",
   "TopUpQuote.nativeGasCost",
   "TopUpQuote.topUpAmount",
@@ -667,15 +749,19 @@ export const SCHEMAS: { readonly [K in SchemaName]: SchemaSpec } = {
   "Member": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"userId":{"kind":"number","integer":true,"format":"int64","minimum":1},"email":{"kind":"string","format":"email","maxLength":320},"role":{"kind":"ref","ref":"Role"},"isOwner":{"kind":"boolean"},"capabilities":{"kind":"ref","ref":"Capabilities"},"policyState":{"kind":"ref","ref":"PolicyState"},"createdAt":{"kind":"string","format":"date-time"}},"required":["id","userId","email","role","isOwner","capabilities","policyState","createdAt"],"additionalProperties":false},
   "MemberList": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"members":{"kind":"array","items":{"kind":"ref","ref":"Member"}}},"required":["registryId","members"],"additionalProperties":false},
   "MemberRoleUpdateRequest": {"kind":"object","properties":{"role":{"kind":"ref","ref":"Role"}},"required":["role"],"additionalProperties":false},
+  "PendingInvite": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"email":{"kind":"string","format":"email"},"role":{"kind":"ref","ref":"Role"},"createdAt":{"kind":"string","format":"date-time"},"expiresAt":{"kind":"string","format":"date-time"}},"required":["id","email","role","createdAt","expiresAt"],"additionalProperties":false},
+  "PendingInviteList": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"invites":{"kind":"array","items":{"kind":"ref","ref":"PendingInvite"}}},"required":["registryId","invites"],"additionalProperties":false},
   "Invite": {"kind":"union","members":[{"kind":"ref","ref":"InviteSent"},{"kind":"ref","ref":"InviteFailed"},{"kind":"ref","ref":"InviteManual"}]},
   "InviteCreateRequest": {"kind":"object","properties":{"email":{"kind":"string","format":"email","maxLength":320},"role":{"kind":"ref","ref":"Role"}},"required":["email","role"],"additionalProperties":false},
   "InviteAcceptRequest": {"kind":"object","properties":{"token":{"kind":"string","minLength":16,"maxLength":512}},"required":["token"],"additionalProperties":false},
   "InviteAcceptResult": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"memberId":{"kind":"number","integer":true,"format":"int64","minimum":1},"role":{"kind":"ref","ref":"Role"},"accepted":{"kind":"boolean"}},"required":["registryId","memberId","role","accepted"],"additionalProperties":false},
-  "RegistrySummary": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"slug":{"kind":"string","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$","maxLength":63},"host":{"kind":"string","minLength":1,"maxLength":253},"ensName":{"kind":"string","minLength":1,"maxLength":253},"feedOwnerAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"fundingAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"anonymousPull":{"kind":"boolean"},"lifecycleState":{"kind":"ref","ref":"LifecycleState"},"defaultBatchId":{"kind":"union","members":[{"kind":"string","pattern":"^[0-9a-f]{64}$"},{"kind":"null"}]},"createdAt":{"kind":"string","format":"date-time"}},"required":["id","slug","host","ensName","feedOwnerAddress","fundingAddress","anonymousPull","lifecycleState","defaultBatchId","createdAt"],"additionalProperties":false},
+  "RegistrySummary": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"slug":{"kind":"string","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$","maxLength":63},"host":{"kind":"string","minLength":1,"maxLength":253},"ensName":{"kind":"union","members":[{"kind":"string","minLength":1,"maxLength":253},{"kind":"null"}]},"feedOwnerAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"fundingAddress":{"kind":"string","pattern":"^0x[0-9a-fA-F]{40}$"},"anonymousPull":{"kind":"boolean"},"lifecycleState":{"kind":"ref","ref":"LifecycleState"},"defaultBatchId":{"kind":"union","members":[{"kind":"string","pattern":"^[0-9a-f]{64}$"},{"kind":"null"}]},"createdAt":{"kind":"string","format":"date-time"}},"required":["id","slug","host","ensName","feedOwnerAddress","fundingAddress","anonymousPull","lifecycleState","defaultBatchId","createdAt"],"additionalProperties":false},
   "RegistryQuote": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"sizeBytes":{"kind":"number","integer":true,"format":"int64","minimum":1},"durationDays":{"kind":"number","integer":true,"minimum":1},"redundancy":{"kind":"ref","ref":"Redundancy"},"depth":{"kind":"number","integer":true,"minimum":0},"bucketDepth":{"kind":"number","integer":true,"minimum":0},"blocks":{"kind":"number","integer":true,"format":"int64","minimum":0},"pricePerChunk":{"kind":"ref","ref":"DecimalString"},"bzzPerChunk":{"kind":"ref","ref":"DecimalString"},"totalBzz":{"kind":"ref","ref":"DecimalString"},"nativeGasCost":{"kind":"ref","ref":"DecimalString"},"validForSeconds":{"kind":"number","integer":true,"minimum":1},"expiresAt":{"kind":"string","format":"date-time"}},"required":["registryId","sizeBytes","durationDays","redundancy","depth","bucketDepth","blocks","pricePerChunk","bzzPerChunk","totalBzz","nativeGasCost","validForSeconds","expiresAt"],"additionalProperties":false},
+  "StorageQuote": {"kind":"object","properties":{"sizeBytes":{"kind":"number","integer":true,"format":"int64","minimum":1},"durationDays":{"kind":"number","integer":true,"minimum":1},"redundancy":{"kind":"ref","ref":"Redundancy"},"depth":{"kind":"number","integer":true,"minimum":0},"bucketDepth":{"kind":"number","integer":true,"minimum":0},"blocks":{"kind":"number","integer":true,"format":"int64","minimum":0},"pricePerChunk":{"kind":"ref","ref":"DecimalString"},"bzzPerChunk":{"kind":"ref","ref":"DecimalString"},"totalBzz":{"kind":"ref","ref":"DecimalString"},"nativeGasCost":{"kind":"ref","ref":"DecimalString"},"validForSeconds":{"kind":"number","integer":true,"minimum":1},"expiresAt":{"kind":"string","format":"date-time"}},"required":["sizeBytes","durationDays","redundancy","depth","bucketDepth","blocks","pricePerChunk","bzzPerChunk","totalBzz","nativeGasCost","validForSeconds","expiresAt"],"additionalProperties":false},
   "RegistryDetail": {"kind":"object","properties":{"registry":{"kind":"ref","ref":"RegistrySummary"},"quote":{"kind":"ref","ref":"RegistryQuote"},"lifecycle":{"kind":"ref","ref":"RegistryLifecycle"},"operation":{"kind":"union","members":[{"kind":"ref","ref":"Operation"},{"kind":"null"}]}},"required":["registry","quote","lifecycle","operation"],"additionalProperties":false},
   "RegistryList": {"kind":"object","properties":{"registries":{"kind":"array","items":{"kind":"ref","ref":"RegistrySummary"}}},"required":["registries"],"additionalProperties":false},
-  "RegistryCreateRequest": {"kind":"object","properties":{"slug":{"kind":"string","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$","maxLength":63},"host":{"kind":"string","minLength":1,"maxLength":253},"ensName":{"kind":"string","minLength":1,"maxLength":253},"anonymousPull":{"kind":"boolean"}},"required":["slug","host","ensName"],"additionalProperties":false},
+  "RegistryCreateRequest": {"kind":"object","properties":{"slug":{"kind":"string","pattern":"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$","maxLength":63},"anonymousPull":{"kind":"boolean"},"storage":{"kind":"ref","ref":"RegistryStorageRequest"}},"required":["slug"],"additionalProperties":false},
+  "RegistryStorageRequest": {"kind":"object","properties":{"sizeBytes":{"kind":"number","integer":true,"format":"int64","minimum":1},"durationDays":{"kind":"number","integer":true,"minimum":1},"redundancy":{"kind":"ref","ref":"Redundancy"}},"required":["sizeBytes","durationDays","redundancy"],"additionalProperties":false},
   "RegistrySettingsUpdate": {"kind":"object","properties":{"anonymousPull":{"kind":"boolean"}},"required":["anonymousPull"],"additionalProperties":false},
   "Operation": {"kind":"object","properties":{"id":{"kind":"number","integer":true,"format":"int64","minimum":1},"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"kind":{"kind":"string","minLength":1,"maxLength":64},"state":{"kind":"ref","ref":"OperationState"},"transactionHash":{"kind":"union","members":[{"kind":"string","pattern":"^0x[0-9a-fA-F]{64}$"},{"kind":"null"}]},"createdAt":{"kind":"string","format":"date-time"},"updatedAt":{"kind":"string","format":"date-time"}},"required":["id","registryId","kind","state","createdAt","updatedAt"],"additionalProperties":false},
   "RegistryLifecycle": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"state":{"kind":"ref","ref":"LifecycleState"},"operationState":{"kind":"ref","ref":"OperationState"},"retryable":{"kind":"boolean"},"failureReason":{"kind":"union","members":[{"kind":"string","maxLength":512},{"kind":"null"}]},"transactionHash":{"kind":"union","members":[{"kind":"string","pattern":"^0x[0-9a-fA-F]{64}$"},{"kind":"null"}]},"updatedAt":{"kind":"string","format":"date-time"}},"required":["registryId","state","operationState","retryable","updatedAt"],"additionalProperties":false},
@@ -686,6 +772,8 @@ export const SCHEMAS: { readonly [K in SchemaName]: SchemaSpec } = {
   "TopUpStartRequest": {"kind":"object","properties":{"days":{"kind":"number","integer":true,"minimum":1}},"required":["days"],"additionalProperties":false},
   "Repository": {"kind":"object","properties":{"name":{"kind":"string","pattern":"^[A-Za-z0-9._-]{1,100}$","maxLength":100},"mode":{"kind":"ref","ref":"RepositoryMode"},"batchId":{"kind":"union","members":[{"kind":"string","pattern":"^[0-9a-f]{64}$"},{"kind":"null"}]},"tagCount":{"kind":"number","integer":true,"minimum":0},"lastPushAt":{"kind":"union","members":[{"kind":"string","format":"date-time"},{"kind":"null"}]},"createdAt":{"kind":"string","format":"date-time"}},"required":["name","mode","batchId","tagCount","lastPushAt","createdAt"],"additionalProperties":false},
   "RepositoryList": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"repositories":{"kind":"array","items":{"kind":"ref","ref":"Repository"}}},"required":["registryId","repositories"],"additionalProperties":false},
+  "Tag": {"kind":"object","properties":{"tag":{"kind":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"},"digest":{"kind":"string","pattern":"^sha256:[0-9a-f]{64}$"},"mediaType":{"kind":"string"},"sizeBytes":{"kind":"union","members":[{"kind":"number","integer":true,"format":"int64","minimum":0},{"kind":"null"}]},"platform":{"kind":"string","enum":["single","multi"]}},"required":["tag","digest","mediaType","sizeBytes","platform"],"additionalProperties":false},
+  "TagPage": {"kind":"object","properties":{"registryId":{"kind":"number","integer":true,"format":"int64","minimum":1},"repository":{"kind":"string","pattern":"^[A-Za-z0-9._-]{1,100}$"},"tags":{"kind":"array","items":{"kind":"ref","ref":"Tag"}},"repoUpdatedAt":{"kind":"union","members":[{"kind":"string","format":"date-time"},{"kind":"null"}]},"nextCursor":{"kind":"union","members":[{"kind":"string"},{"kind":"null"}]}},"required":["registryId","repository","tags","repoUpdatedAt","nextCursor"],"additionalProperties":false},
   "RepositoryCreateRequest": {"kind":"union","members":[{"kind":"ref","ref":"RepositoryCreateManagement"},{"kind":"ref","ref":"RepositoryCreateDedicated"}]},
   "Error": {"kind":"object","properties":{"code":{"kind":"ref","ref":"ErrorCode"},"message":{"kind":"string","minLength":1,"maxLength":512},"retryable":{"kind":"boolean"}},"required":["code","message","retryable"],"additionalProperties":false},
   "ErrorEnvelope": {"kind":"object","properties":{"error":{"kind":"ref","ref":"Error"}},"required":["error"],"additionalProperties":false},

@@ -16,8 +16,8 @@ describe("MockApiClient", () => {
     vi.useRealTimers();
   });
 
-  it("is keyed by exactly the 18 frozen operationIds", () => {
-    expect(operationIds).toHaveLength(18);
+  it("is keyed by exactly the 21 contract operationIds", () => {
+    expect(operationIds).toHaveLength(21);
     expect([...mockSuccessOperationIds].sort()).toEqual([...operationIds].sort());
   });
 

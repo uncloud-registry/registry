@@ -267,7 +267,7 @@ test("renders loading, empty, error, and list registry states", async ({ page })
 
 test("registry cards reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
   const list = structuredClone(registriesFixture.registryList) as {
-    registries: Array<{ slug: string; host: string; ensName: string }>;
+    registries: Array<{ slug: string; host: string; ensName: string | null }>;
   };
   list.registries[0].slug = "r".repeat(63);
   list.registries[0].host = "h".repeat(253);

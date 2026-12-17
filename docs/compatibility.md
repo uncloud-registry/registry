@@ -344,3 +344,19 @@ assert '/Users/' not in s
 assert 'docs/compatibility.md' in s
 PY
 ```
+
+## Contract revisions
+
+### 1.1.0 (pre-release, amended in place)
+
+`/api/v1` was frozen at 1.0.0 and is amended in place because nothing has
+been released: there are no release tags and the dashboard, embedded in the
+same binary, is the only client.
+
+- `POST /api/v1/registries` takes `slug`, optional `anonymousPull` and
+  optional `storage {sizeBytes, durationDays, redundancy}`. `host` and
+  `ensName` are rejected with 400; the host is `<slug>.<CONTROLPLANE_REGISTRY_DOMAIN>`
+  and the ENS name `<slug>.<CONTROLPLANE_ENS_SUFFIX>` (null when unset).
+- `RegistrySummary.ensName` is nullable.
+- New: `GET /api/v1/quote`, `GET /api/v1/registries/{id}/repos/{name}/tags`,
+  `GET /api/v1/registries/{id}/invites`.

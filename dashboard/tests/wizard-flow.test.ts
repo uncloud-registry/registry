@@ -79,14 +79,6 @@ function fillName(view: ReturnType<typeof render>): void {
     query<HTMLInputElement>(view.container, '[data-testid="wizard-name-input"]'),
     "team-docs",
   );
-  setInputValue(
-    query<HTMLInputElement>(view.container, '[data-testid="wizard-host-input"]'),
-    "docs.example.com",
-  );
-  setInputValue(
-    query<HTMLInputElement>(view.container, '[data-testid="wizard-ens-input"]'),
-    "team-docs.eth",
-  );
 }
 
 describe("RegistryWizard", () => {
@@ -108,7 +100,7 @@ describe("RegistryWizard", () => {
     await flush();
 
     expect(call).toHaveBeenCalledWith("createRegistry", {
-      body: { slug: "team-docs", host: "docs.example.com", ensName: "team-docs.eth" },
+      body: { slug: "team-docs" },
     });
     expect(query(view.container, '[data-testid="wizard-storage-step"]')).toBeTruthy();
     expect(query(view.container, '[data-testid="wizard-quote"]')).toBeTruthy();

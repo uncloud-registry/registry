@@ -116,8 +116,6 @@ test("production-shaped real-local journey uses the assembled Go control plane",
 
   await page.goto("/registries/new");
   await page.getByTestId("wizard-name-input").fill("production-journey");
-  await page.getByTestId("wizard-host-input").fill("production-journey.test");
-  await page.getByTestId("wizard-ens-input").fill("production-journey.test");
   await page.getByTestId("wizard-name-submit").click();
   await page.getByTestId("wizard-quote-refresh").click();
   await page.getByTestId("wizard-storage-continue").click();

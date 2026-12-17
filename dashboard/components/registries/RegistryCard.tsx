@@ -28,7 +28,7 @@ export function RegistryCard({ registry, onNavigate }: RegistryCardProps) {
         </a>
       </h2>
       <p className="registry-card__meta">{registry.host}</p>
-      <p className="registry-card__meta">{registry.ensName}</p>
+      {registry.ensName !== null ? <p className="registry-card__meta">{registry.ensName}</p> : null}
       <LifecycleState state={registry.lifecycleState} />
       <p className="registry-card__meta">
         Anonymous pull: {registry.anonymousPull ? "enabled" : "disabled"}

@@ -229,8 +229,6 @@ function externalRequests(requests: string[]): string[] {
 
 async function fillName(page: Page): Promise<void> {
   await page.getByTestId("wizard-name-input").fill("team-docs");
-  await page.getByTestId("wizard-host-input").fill("docs.example.com");
-  await page.getByTestId("wizard-ens-input").fill("team-docs.eth");
 }
 
 async function reachFundStep(page: Page): Promise<void> {

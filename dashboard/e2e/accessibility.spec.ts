@@ -157,8 +157,6 @@ test("populated tables, quote, dialogs, and 320 CSS-pixel reflow stay bounded", 
   await expect(page.getByTestId("stamp-table")).toBeVisible();
   await navigate(page, "/registries/new");
   await page.getByTestId("wizard-name-input").fill("team-docs");
-  await page.getByTestId("wizard-host-input").fill("docs.example.com");
-  await page.getByTestId("wizard-ens-input").fill("team-docs.eth");
   await page.getByTestId("wizard-name-submit").click();
   await expect(page.getByTestId("wizard-quote")).toBeVisible();
   await page.setViewportSize({ width: 320, height: 720 });

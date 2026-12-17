@@ -192,8 +192,6 @@ test("wallet account changes become the active sender during the funding flow", 
   await navigate(page, "/registries/new");
   await expect(page.getByTestId("wizard-name-input")).toBeVisible();
   await page.getByTestId("wizard-name-input").fill("example");
-  await page.getByTestId("wizard-host-input").fill("https://example.invalid");
-  await page.getByTestId("wizard-ens-input").fill("example.eth");
   await page.getByTestId("wizard-name-submit").click();
   await page.getByTestId("wizard-storage-continue").click();
   await page.getByTestId("wizard-wallet-connect").click();

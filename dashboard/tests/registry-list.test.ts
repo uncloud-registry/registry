@@ -106,6 +106,7 @@ describe("RegistryList", () => {
     const card = query(view.container, '[data-testid="registry-card"]');
     expect(card.textContent).toContain(first.slug);
     expect(card.textContent).toContain(first.host);
+    expect(card.textContent).toContain(first.ensName);
 
     const lifecycle = query(card, '[data-testid="lifecycle-state"]');
     expect(lifecycle.getAttribute("data-lifecycle")).toBe(first.lifecycleState);
@@ -116,6 +117,15 @@ describe("RegistryList", () => {
     expect(link.getAttribute("href")).toBe(`/registries/${first.id}/repositories`);
     link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     expect(onNavigate).toHaveBeenCalledWith(`/registries/${first.id}/repositories`);
+  });
+
+  it("omits the ENS line when the server has no ENS suffix", async () => {
+    const { view } = mount(clientReturning({ registries: [{ ...first, ensName: null }] }));
+    await flush();
+
+    const card = query(view.container, '[data-testid="registry-card"]');
+    expect(card.querySelectorAll(".registry-card__meta")).toHaveLength(2);
+    expect(card.textContent).toContain(first.host);
   });
 
   it("shows a retryable error state and recovers on retry", async () => {

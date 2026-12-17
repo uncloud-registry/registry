@@ -151,6 +151,24 @@ function collectOperationErrors(
   return out;
 }
 
+function querySchemaSpec(schema: Record<string, unknown>): Record<string, unknown> {
+  const reference = str(schema.$ref);
+  if (reference) return { kind: "ref", ref: reference.split("/").pop() };
+  if (schema.type === "integer") {
+    return {
+      kind: "number",
+      integer: true,
+      ...(typeof schema.format === "string" ? { format: schema.format } : {}),
+      ...(typeof schema.minimum === "number" ? { minimum: schema.minimum } : {}),
+      ...(typeof schema.maximum === "number" ? { maximum: schema.maximum } : {}),
+    };
+  }
+  return {
+    kind: schema.type,
+    ...(typeof schema.pattern === "string" ? { pattern: schema.pattern } : {}),
+  };
+}
+
 interface DerivedOperation {
   method: string;
   path: string;
@@ -201,7 +219,7 @@ function deriveOperations(doc: Record<string, unknown>): Record<string, DerivedO
           const parameter = reference ? rec(rec(rec(doc.components).parameters)[reference.split("/").pop() ?? ""]) : rawParameter;
           if (str(parameter.in) !== "query") return [];
           const schema = rec(parameter.schema);
-          return [{ name: str(parameter.name) ?? "", required: parameter.required === true, schema: { kind: schema.type === "integer" ? "number" : schema.type, integer: schema.type === "integer", minimum: schema.minimum, maximum: schema.maximum } }];
+          return [{ name: str(parameter.name) ?? "", required: parameter.required === true, schema: querySchemaSpec(schema) }];
         }),
       };
     }
@@ -220,9 +238,9 @@ describe("generated contract types", () => {
     expect(actual).toBe(expected);
   });
 
-  it("pins exactly the frozen OpenAPI operationIds", () => {
+  it("pins exactly the OpenAPI operationIds", () => {
     expect([...operationIds]).toEqual(collectOperationIds(contract));
-    expect(operationIds).toHaveLength(18);
+    expect(operationIds).toHaveLength(21);
   });
 
   it("maps every operationId to its request and success DTO from the contract", () => {
