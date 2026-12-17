@@ -1959,10 +1959,12 @@ func (s *Service) ListRepositoryTags(ctx context.Context, userID, registryID int
 		return v1TagPage{}, ErrStorageUnavailable
 	}
 	if len(state.Tags) > 0 {
-		if updated, err := time.Parse(time.RFC3339, state.UpdatedAt); err == nil {
-			u := updated.UTC()
-			page.RepoUpdatedAt = &u
+		updated, err := time.Parse(time.RFC3339, state.UpdatedAt)
+		if err != nil {
+			return v1TagPage{}, ErrStorageUnavailable
 		}
+		u := updated.UTC()
+		page.RepoUpdatedAt = &u
 	}
 	names := make([]string, 0, len(state.Tags))
 	for name := range state.Tags {
@@ -2071,7 +2073,7 @@ func (s *HTTPServer) handleV1ListRepositoryTags(w http.ResponseWriter, r *http.R
 	}
 	page, err := s.Service.ListRepositoryTags(r.Context(), userID, registryID, repo, cursor, limit)
 	if err != nil {
-		s.writeV1ServiceError(w, err, http.StatusNotFound)
+		s.writeV1ServiceError(w, err, http.StatusNotFound, http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusOK, page)

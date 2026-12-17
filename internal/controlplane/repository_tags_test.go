@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"testing"
@@ -16,11 +17,20 @@ import (
 
 type countingDocuments struct {
 	ObjectStore
-	gets map[string]int
+	gets        map[string]int
+	failRef     string
+	replaceRef  string
+	replacement []byte
 }
 
 func (c *countingDocuments) Get(ctx context.Context, ref string) ([]byte, error) {
 	c.gets[ref]++
+	if ref == c.failRef {
+		return nil, errors.New("state read failed")
+	}
+	if ref == c.replaceRef {
+		return c.replacement, nil
+	}
 	return c.ObjectStore.Get(ctx, ref)
 }
 
@@ -29,7 +39,7 @@ func sha256Digest(body []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func tagsWorld(t *testing.T) (*v1Harness, string, string, *countingDocuments, string) {
+func tagsWorld(t *testing.T) (*v1Harness, string, string, *countingDocuments, string, string) {
 	t.Helper()
 	service, harness, objects, feeds, management, _ := storageRepoHarness(t)
 	tokens := newTestSessionManager(t)
@@ -79,11 +89,11 @@ func tagsWorld(t *testing.T) (*v1Harness, string, string, *countingDocuments, st
 	}
 	counting := &countingDocuments{ObjectStore: service.RepoIndex.Documents, gets: map[string]int{}}
 	service.RepoIndex.Documents = counting
-	return h, session, base + "/site/tags", counting, singleRef
+	return h, session, base + "/site/tags", counting, singleRef, stateRef
 }
 
 func TestV1ListRepositoryTags(t *testing.T) {
-	h, session, path, counting, singleRef := tagsWorld(t)
+	h, session, path, counting, singleRef, _ := tagsWorld(t)
 	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
 	if status != http.StatusOK {
 		t.Fatalf("tags = %d %v", status, body)
@@ -110,14 +120,17 @@ func TestV1ListRepositoryTags(t *testing.T) {
 }
 
 func TestV1ListRepositoryTagsPaginates(t *testing.T) {
-	h, session, path, _, _ := tagsWorld(t)
+	h, session, path, _, _, _ := tagsWorld(t)
 	status, body := h.do(t, v1Req{method: http.MethodGet, path: path + "?limit=2", session: session})
 	if status != http.StatusOK || len(body["tags"].([]any)) != 2 || body["nextCursor"] != "multi" {
 		t.Fatalf("first page = %d %v, want latest,multi + cursor multi", status, body)
 	}
 	status, body = h.do(t, v1Req{method: http.MethodGet, path: path + "?limit=2&cursor=multi", session: session})
+	if status != http.StatusOK {
+		t.Fatalf("second page = %d %v, want 200", status, body)
+	}
 	tags := body["tags"].([]any)
-	if status != http.StatusOK || len(tags) != 1 || tags[0].(map[string]any)["tag"] != "v1" || body["nextCursor"] != nil {
+	if len(tags) != 1 || tags[0].(map[string]any)["tag"] != "v1" || body["nextCursor"] != nil {
 		t.Fatalf("second page = %d %v, want v1 only", status, body)
 	}
 	for _, q := range []string{"?limit=0", "?limit=101", "?limit=x", "?cursor=bad%20tag"} {
@@ -128,9 +141,42 @@ func TestV1ListRepositoryTagsPaginates(t *testing.T) {
 }
 
 func TestV1ListRepositoryTagsAccess(t *testing.T) {
-	h, _, path, _, _ := tagsWorld(t)
+	h, _, path, _, _, _ := tagsWorld(t)
 	_, stranger := h.register(t, "stranger@example.com")
 	if status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: stranger}); status != http.StatusNotFound {
 		t.Fatalf("non-member = %d %v, want 404", status, body)
 	}
+}
+
+func TestV1ListRepositoryTagsStateReadFailure(t *testing.T) {
+	h, session, path, counting, _, stateRef := tagsWorld(t)
+	counting.failRef = stateRef
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("state read failure = %d %v, want 503", status, body)
+	}
+	assertV1Error(t, body, "chain_unavailable", true)
+}
+
+func TestV1ListRepositoryTagsInvalidUpdatedAt(t *testing.T) {
+	h, session, path, counting, _, stateRef := tagsWorld(t)
+	stateBody, err := counting.ObjectStore.Get(t.Context(), stateRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state spec.RepoStateDocument
+	if err := json.Unmarshal(stateBody, &state); err != nil {
+		t.Fatal(err)
+	}
+	state.UpdatedAt = "invalid"
+	counting.replacement, err = json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counting.replaceRef = stateRef
+	status, body := h.do(t, v1Req{method: http.MethodGet, path: path, session: session})
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("invalid updatedAt = %d %v, want 503", status, body)
+	}
+	assertV1Error(t, body, "chain_unavailable", true)
 }
