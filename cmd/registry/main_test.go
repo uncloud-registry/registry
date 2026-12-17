@@ -346,3 +346,51 @@ func TestBuildAuthenticatorServesTwoHostsWithHostSpecificTokens(t *testing.T) {
 		t.Fatalf("host outside the allowlist must fail closed, got %v", err)
 	}
 }
+
+func TestBuildAuthenticatorControlplaneModeBindsResolvedHost(t *testing.T) {
+	key := newConfigTestKey(t)
+	t.Setenv("REGISTRY_RESOLUTION_MODE", "controlplane")
+	t.Setenv("REGISTRY_TOKEN_PUBLIC_KEYS_FILE", writeConfigJWKS(t, key))
+	t.Setenv("REGISTRY_TOKEN_ISSUER", configIssuer)
+	t.Setenv("REGISTRY_TOKEN_AUDIENCE", "")
+	authen, err := buildAuthenticator()
+	if err != nil {
+		t.Fatalf("controlplane mode must build without an audience allowlist: %v", err)
+	}
+	bearer := authen.(registry.BearerAuthenticator)
+	issuer, err := auth.NewRegistryTokenIssuer(key.priv, configIssuer, configKeyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := func(service string) string {
+		raw, err := issuer.Issue(context.Background(), auth.RegistryTokenRequest{Subject: configSubject, Service: service, Repository: configRepo, Actions: []auth.Action{auth.ActionPull}, TTL: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	alice := token("alice.localhost")
+	if _, err := bearer.Authenticate(context.Background(), "Bearer "+alice, "alice.localhost", configRepo, auth.ActionPull); err != nil {
+		t.Fatalf("token for the resolved host must verify: %v", err)
+	}
+	if _, err := bearer.Authenticate(context.Background(), "Bearer "+alice, "bob.localhost", configRepo, auth.ActionPull); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("a token for another registry host must fail closed, got %v", err)
+	}
+	if _, err := bearer.Authenticate(context.Background(), "Bearer "+token("bob.localhost"), "bob.localhost", configRepo, auth.ActionPull); err != nil {
+		t.Fatalf("each resolved host verifies its own token: %v", err)
+	}
+	if _, err := bearer.Authenticate(context.Background(), "Bearer "+alice, "", configRepo, auth.ActionPull); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("an empty service must fail closed, got %v", err)
+	}
+}
+
+func TestBuildAuthenticatorControlplaneModeRejectsAudienceAllowlist(t *testing.T) {
+	key := newConfigTestKey(t)
+	t.Setenv("REGISTRY_RESOLUTION_MODE", "controlplane")
+	t.Setenv("REGISTRY_TOKEN_PUBLIC_KEYS_FILE", writeConfigJWKS(t, key))
+	t.Setenv("REGISTRY_TOKEN_ISSUER", configIssuer)
+	t.Setenv("REGISTRY_TOKEN_AUDIENCE", "alice.localhost")
+	if _, err := buildAuthenticator(); err == nil {
+		t.Fatal("REGISTRY_TOKEN_AUDIENCE in controlplane mode must fail startup")
+	}
+}

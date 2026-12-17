@@ -938,6 +938,8 @@ func envRequired(name string) (string, error) {
 //     before any token verification), and a token must carry exactly that
 //     service in its service claim and single audience. This supports at least
 //     two owner-map hosts in one process with host-specific tokens.
+//     Must be unset in REGISTRY_RESOLUTION_MODE=controlplane, where the
+//     verifier binds each token to the exact host resolved for the request.
 //
 // Supported production platforms for keys-file loading: macOS and Linux. On
 // every other platform auth.LoadJWKSFromFile fails closed with
@@ -945,8 +947,8 @@ func envRequired(name string) (string, error) {
 // through a weaker fallback), so startup aborts here — the registry does not
 // silently run with a racy Lstat-then-open load on any GOOS.
 //
-// The three settings are consumed by the verifier — they are not parsed and
-// ignored. Key material is never logged or included in errors.
+// The required settings, and the audience in static mode, are consumed by the
+// verifier. Key material is never logged or included in errors.
 func buildAuthenticator() (registry.Authenticator, error) {
 	jwksPath, err := envRequired("REGISTRY_TOKEN_PUBLIC_KEYS_FILE")
 	if err != nil {
@@ -955,6 +957,20 @@ func buildAuthenticator() (registry.Authenticator, error) {
 	issuer, err := envRequired("REGISTRY_TOKEN_ISSUER")
 	if err != nil {
 		return nil, fmt.Errorf("registry token verification configuration: %w", err)
+	}
+	if envOrDefault("REGISTRY_RESOLUTION_MODE", "static") == "controlplane" {
+		if os.Getenv("REGISTRY_TOKEN_AUDIENCE") != "" {
+			return nil, fmt.Errorf("registry token verification configuration: REGISTRY_TOKEN_AUDIENCE must be unset when REGISTRY_RESOLUTION_MODE=controlplane (hosts come from the control plane)")
+		}
+		keys, err := auth.LoadJWKSFromFile(jwksPath)
+		if err != nil {
+			return nil, err
+		}
+		verifier, err := auth.NewResolvedServiceVerifier(keys, issuer)
+		if err != nil {
+			return nil, fmt.Errorf("registry token verification configuration: %w", err)
+		}
+		return registry.BearerAuthenticator{Tokens: verifier}, nil
 	}
 	// Read the RAW value: envRequired would trim surrounding whitespace, which
 	// must instead reach ParseAudienceAllowlist so it can be rejected (the
