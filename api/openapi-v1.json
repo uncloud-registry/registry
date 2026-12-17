@@ -101,6 +101,69 @@
         }
       }
     },
+    "/api/v1/quote": {
+      "get": {
+        "tags": [
+          "registries"
+        ],
+        "operationId": "getStorageQuote",
+        "security": [
+          {
+            "CookieSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sizeBytes",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "durationDays",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "redundancy",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Redundancy"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pre-create storage quote.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageQuote"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
     "/api/v1/registries": {
       "get": {
         "tags": [
@@ -1565,6 +1628,72 @@
         },
         "required": [
           "registryId",
+          "sizeBytes",
+          "durationDays",
+          "redundancy",
+          "depth",
+          "bucketDepth",
+          "blocks",
+          "pricePerChunk",
+          "bzzPerChunk",
+          "totalBzz",
+          "nativeGasCost",
+          "validForSeconds",
+          "expiresAt"
+        ],
+        "additionalProperties": false,
+        "description": "Itemized registry purchase quote with a fixed validity window."
+      },
+      "StorageQuote": {
+        "type": "object",
+        "properties": {
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "durationDays": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "redundancy": {
+            "$ref": "#/components/schemas/Redundancy"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bucketDepth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pricePerChunk": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "bzzPerChunk": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "totalBzz": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "nativeGasCost": {
+            "$ref": "#/components/schemas/DecimalString"
+          },
+          "validForSeconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
           "sizeBytes",
           "durationDays",
           "redundancy",

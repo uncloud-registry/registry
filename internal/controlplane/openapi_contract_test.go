@@ -52,6 +52,7 @@ type oapiOperation struct {
 var oapiExpectedOperations = []oapiOperation{
 	{"GET", "/api/v1/session", "getSession", "", "200", "Session"},
 	{"GET", "/api/v1/chain", "getChain", "", "200", "Chain"},
+	{"GET", "/api/v1/quote", "getStorageQuote", "", "200", "StorageQuote"},
 	{"GET", "/api/v1/registries", "listRegistries", "", "200", "RegistryList"},
 	{"POST", "/api/v1/registries", "createRegistry", "RegistryCreateRequest", "201", "RegistryDetail"},
 	{"GET", "/api/v1/registries/{registryId}", "getRegistry", "", "200", "RegistryDetail"},
@@ -108,6 +109,7 @@ var oapiExpectedRequired = map[string][]string{
 	"InviteAcceptResult":         {"registryId", "memberId", "role", "accepted"},
 	"RegistrySummary":            {"id", "slug", "host", "ensName", "feedOwnerAddress", "fundingAddress", "anonymousPull", "lifecycleState", "defaultBatchId", "createdAt"},
 	"RegistryQuote":              {"registryId", "sizeBytes", "durationDays", "redundancy", "depth", "bucketDepth", "blocks", "pricePerChunk", "bzzPerChunk", "totalBzz", "nativeGasCost", "validForSeconds", "expiresAt"},
+	"StorageQuote":               {"sizeBytes", "durationDays", "redundancy", "depth", "bucketDepth", "blocks", "pricePerChunk", "bzzPerChunk", "totalBzz", "nativeGasCost", "validForSeconds", "expiresAt"},
 	"RegistryDetail":             {"registry", "quote", "lifecycle", "operation"},
 	"RegistryList":               {"registries"},
 	"RegistryCreateRequest":      {"slug"},
@@ -146,6 +148,7 @@ var oapiExpectedRequired = map[string][]string{
 var oapiExpectedErrorStatuses = map[string][]string{
 	"getSession":             {"401"},
 	"getChain":               {"401", "503"},
+	"getStorageQuote":        {"400", "401", "503"},
 	"listRegistries":         {"401"},
 	"createRegistry":         {"400", "401", "403", "409", "503"},
 	"getRegistry":            {"401", "404"},

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/uncloud-registry/registry/internal/auth"
 	"github.com/uncloud-registry/registry/internal/config"
 	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
@@ -358,6 +359,11 @@ func (s *HTTPServer) serveAPIV1(w http.ResponseWriter, r *http.Request) {
 			s.handleV1Chain(w, r)
 			return
 		}
+	case "quote":
+		if len(segs) == 1 && r.Method == http.MethodGet {
+			s.handleV1PreCreateQuote(w, r)
+			return
+		}
 	case "invites":
 		if len(segs) == 2 && segs[1] == "accept" && r.Method == http.MethodPost {
 			s.handleV1AcceptInvite(w, r)
@@ -563,6 +569,30 @@ type v1RegistryQuote struct {
 	NativeGasCost   string    `json:"nativeGasCost"`
 	ValidForSeconds int64     `json:"validForSeconds"`
 	ExpiresAt       time.Time `json:"expiresAt"`
+}
+
+type v1StorageQuote struct {
+	SizeBytes       int64     `json:"sizeBytes"`
+	DurationDays    int64     `json:"durationDays"`
+	Redundancy      string    `json:"redundancy"`
+	Depth           int       `json:"depth"`
+	BucketDepth     int       `json:"bucketDepth"`
+	Blocks          int64     `json:"blocks"`
+	PricePerChunk   string    `json:"pricePerChunk"`
+	BZZPerChunk     string    `json:"bzzPerChunk"`
+	TotalBZZ        string    `json:"totalBzz"`
+	NativeGasCost   string    `json:"nativeGasCost"`
+	ValidForSeconds int64     `json:"validForSeconds"`
+	ExpiresAt       time.Time `json:"expiresAt"`
+}
+
+func v1StorageQuoteFrom(q v1RegistryQuote) v1StorageQuote {
+	return v1StorageQuote{
+		SizeBytes: q.SizeBytes, DurationDays: q.DurationDays, Redundancy: q.Redundancy,
+		Depth: q.Depth, BucketDepth: q.BucketDepth, Blocks: q.Blocks,
+		PricePerChunk: q.PricePerChunk, BZZPerChunk: q.BZZPerChunk, TotalBZZ: q.TotalBZZ,
+		NativeGasCost: q.NativeGasCost, ValidForSeconds: q.ValidForSeconds, ExpiresAt: q.ExpiresAt,
+	}
 }
 
 type v1RegistryLifecycle struct {
@@ -962,6 +992,49 @@ func (s *HTTPServer) handleV1GetRegistryQuote(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeJSON(w, http.StatusOK, quote)
+}
+
+func (s *HTTPServer) handleV1PreCreateQuote(w http.ResponseWriter, r *http.Request) {
+	userID, _, ok := s.v1RequireUser(w, r)
+	if !ok {
+		return
+	}
+	inputs, ok := parseV1StorageQuery(r.URL.Query())
+	if !ok {
+		writeV1Error(w, http.StatusBadRequest, "validation_failed", "sizeBytes, durationDays and redundancy (none or medium) are required exactly once", false)
+		return
+	}
+	q, err := s.Service.PreCreateQuote(r.Context(), userID, inputs)
+	if err != nil {
+		s.writeV1ServiceError(w, err, http.StatusServiceUnavailable, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+// parseV1StorageQuery accepts exactly three fields, each once.
+func parseV1StorageQuery(values url.Values) (RegistryQuoteInputs, bool) {
+	if len(values) != 3 {
+		return RegistryQuoteInputs{}, false
+	}
+	for _, key := range []string{"sizeBytes", "durationDays", "redundancy"} {
+		if len(values[key]) != 1 {
+			return RegistryQuoteInputs{}, false
+		}
+	}
+	size, ok := parseV1ID(values.Get("sizeBytes"))
+	if !ok {
+		return RegistryQuoteInputs{}, false
+	}
+	days, ok := parseV1ID(values.Get("durationDays"))
+	if !ok {
+		return RegistryQuoteInputs{}, false
+	}
+	redundancy := values.Get("redundancy")
+	if redundancy != "none" && redundancy != "medium" {
+		return RegistryQuoteInputs{}, false
+	}
+	return RegistryQuoteInputs{SizeBytes: uint64(size), DurationDays: uint64(days), Redundancy: redundancy}, true
 }
 
 func (s *HTTPServer) handleV1RetryRegistry(w http.ResponseWriter, r *http.Request, registryID int64) {
@@ -1465,13 +1538,43 @@ func (s *Service) UpdateRegistryAnonymousPull(ctx context.Context, userID, regis
 	return s.Store.UpdateRegistrySettingsAndEnqueuePolicy(ctx, registryID, anonymousPull, reg.DefaultStampBatchID)
 }
 
-// registryQuote re-prices a registry's persisted quote inputs at the current
-// chain head. Read-only; never signs or spends.
+// precreateQuoteOwner prices storage before a registry key exists. Creation
+// re-quotes with the registry key before persisting anything.
+var precreateQuoteOwner = common.HexToAddress("0x000000000000000000000000000000000000dEaD")
+
+func (s *Service) PreCreateQuote(ctx context.Context, userID int64, inputs RegistryQuoteInputs) (v1StorageQuote, error) {
+	if userID <= 0 {
+		return v1StorageQuote{}, sql.ErrNoRows
+	}
+	if !s.v1Available() || isNilDependency(s.Quotes) || isNilDependency(s.Postage) || s.BlockTime <= 0 {
+		return v1StorageQuote{}, ErrStorageNotConfigured
+	}
+	if _, _, err := normalizeQuoteInputs(inputs); err != nil {
+		return v1StorageQuote{}, ErrStorageInvalid
+	}
+	q, err := s.quoteView(ctx, precreateQuoteOwner, inputs)
+	if err != nil {
+		return v1StorageQuote{}, err
+	}
+	return v1StorageQuoteFrom(q), nil
+}
+
+// registryQuote re-prices persisted inputs at the current chain head.
 func (s *Service) registryQuote(ctx context.Context, reg Registry) (v1RegistryQuote, error) {
 	owner, inputs, err := lifecycleOwnerAndInputs(reg)
 	if err != nil {
 		return v1RegistryQuote{}, ErrLifecyclePurchase
 	}
+	q, err := s.quoteView(ctx, owner, inputs)
+	if err != nil {
+		return v1RegistryQuote{}, err
+	}
+	q.RegistryID = reg.ID
+	return q, nil
+}
+
+// quoteView prices storage without signing or spending.
+func (s *Service) quoteView(ctx context.Context, owner common.Address, inputs RegistryQuoteInputs) (v1RegistryQuote, error) {
 	if isNilDependency(s.Quotes) {
 		return v1RegistryQuote{}, ErrLifecycleNotConfigured
 	}
@@ -1503,7 +1606,6 @@ func (s *Service) registryQuote(ctx context.Context, reg Registry) (v1RegistryQu
 		validFor = 1
 	}
 	return v1RegistryQuote{
-		RegistryID:      reg.ID,
 		SizeBytes:       int64(inputs.SizeBytes),
 		DurationDays:    int64(inputs.DurationDays),
 		Redundancy:      inputs.Redundancy,
