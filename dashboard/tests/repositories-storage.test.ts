@@ -19,13 +19,57 @@ function clientFor(values: Record<string, unknown>): ApiClient { return { call: 
 afterEach(() => { document.body.innerHTML = ""; clearTopUpAttempts(); useSessionStore.getState().reset(); useWalletStore.getState().disconnect(); });
 
 describe("repositories and storage helpers", () => {
+  it("filters repository rows and navigates slash-containing names with server push times", async () => {
+    const navigate = vi.fn();
+    const pushed = { ...repositoryList.repositories[0], name: "org/app" };
+    const never = { ...repositoryList.repositories[1], name: "other/image" };
+    const client = clientFor({ listRepositories: { ...repositoryList, repositories: [pushed, never] }, listMembers: memberList, listStamps: stampList });
+    const view = render(createElement(RepositoryTable, { registryId: 42, client, canCreateRepo: false, onNavigate: navigate }));
+    await flush();
+    expect([...view.container.querySelectorAll("th")].map((cell) => cell.textContent)).toEqual(["Repository", "Tags", "Last pushed", "Storage mode"]);
+    expect(view.container.textContent).toContain(pushed.lastPushAt);
+    expect(view.container.textContent).toContain("Never");
+    expect(view.container.querySelector('a[href="/registries/42/repositories/org/app"]')).toBeTruthy();
+    setInputValue(query(view.container, "#repository-filter"), " ORG ");
+    expect(view.container.querySelectorAll("tbody tr")).toHaveLength(1);
+    await act(async () => { (query(view.container, 'a[href="/registries/42/repositories/org/app"]') as HTMLAnchorElement).click(); });
+    expect(navigate).toHaveBeenCalledWith("/registries/42/repositories/org/app");
+    view.unmount();
+  });
+
+  it("retries a failed repository load", async () => {
+    let calls = 0;
+    const client = { call: vi.fn(async (operation: string) => {
+      if (operation === "listRepositories" && calls++ === 0) throw new Error("temporary");
+      return { listRepositories: repositoryList, listMembers: memberList, listStamps: stampList }[operation as "listRepositories" | "listMembers" | "listStamps"];
+    }) } as unknown as ApiClient;
+    const view = render(createElement(RepositoryTable, { registryId: 42, client, onNavigate: vi.fn() }));
+    await flush();
+    expect(query(view.container, '[data-testid="repositories-error"]')).toBeTruthy();
+    await act(async () => { (query(view.container, "button") as HTMLButtonElement).click(); });
+    await flush();
+    expect(view.container.querySelectorAll("tbody tr")).toHaveLength(repositoryList.repositories.length);
+    view.unmount();
+  });
+
   it("renders the authoritative expiry copy for joined repository stamps", async () => {
     const expired = { ...stampList.stamps[0], status: "expired" as const, expiresInSeconds: 0 };
     const client = clientFor({ listRepositories: { ...repositoryList, repositories: [{ ...repositoryList.repositories[0], batchId: expired.batchId }] }, listMembers: memberList, listStamps: { ...stampList, stamps: [expired] } });
-    const view = render(createElement(RepositoryTable, { registryId: 42, client, canCreateRepo: false }));
+    const view = render(createElement(RepositoryTable, { registryId: 42, client, canCreateRepo: false, onNavigate: vi.fn() }));
     await flush();
     expect(view.container.textContent).toContain(stampExpiryCopy(expired));
     expect(view.container.textContent).not.toContain("about 1 day left");
+    view.unmount();
+  });
+
+  it("keeps a single page heading when a section renders inside the shell", async () => {
+    const client = clientFor({ listStamps: stampList, listMembers: memberList, listRepositories: repositoryList });
+    useSessionStore.setState({ status: "authenticated", user: authenticatedSession.user, csrfToken: authenticatedSession.csrfToken, endReason: null });
+    const view = render(createElement(RegistryShell, { registryId: 42, section: "repositories", onNavigate: vi.fn(), client },
+      createElement(RepositoryTable, { registryId: 42, client, onNavigate: vi.fn() })));
+    await flush();
+    expect(view.container.querySelectorAll("h1")).toHaveLength(1);
+    expect(view.container.querySelector('[data-testid="repository-table"] h2')?.textContent).toBe("Repositories");
     view.unmount();
   });
 
@@ -82,12 +126,12 @@ describe("repositories and storage helpers", () => {
 
   it("renders repository load error separately from an empty result", async () => {
     const failed = { call: vi.fn(async () => { throw new Error("server failure"); }) } as unknown as ApiClient;
-    const failedView = render(createElement(RepositoryTable, { registryId: 42, client: failed, canCreateRepo: false }));
+    const failedView = render(createElement(RepositoryTable, { registryId: 42, client: failed, canCreateRepo: false, onNavigate: vi.fn() }));
     await flush();
     expect(query(failedView.container, '[data-testid="repositories-error"]')).toBeTruthy();
     failedView.unmount();
 
-    const emptyView = render(createElement(RepositoryTable, { registryId: 42, client: clientFor({ listRepositories: { ...repositoryList, repositories: [] }, listMembers: memberList, listStamps: stampList }), canCreateRepo: false }));
+    const emptyView = render(createElement(RepositoryTable, { registryId: 42, client: clientFor({ listRepositories: { ...repositoryList, repositories: [] }, listMembers: memberList, listStamps: stampList }), canCreateRepo: false, onNavigate: vi.fn() }));
     await flush();
     expect(query(emptyView.container, '[data-testid="repositories-empty"]')).toBeTruthy();
     emptyView.unmount();
@@ -96,7 +140,7 @@ describe("repositories and storage helpers", () => {
   it("renders server capabilities and focuses the route heading on section changes", async () => {
     await useSessionStore.getState().bootstrap(clientFor({ getSession: authenticatedSession }));
     const client = clientFor({ listRepositories: { ...repositoryList, repositories: [] }, listMembers: memberList, listStamps: stampList });
-    const view = render(createElement(RepositoryTable, { registryId: 42, client }));
+    const view = render(createElement(RepositoryTable, { registryId: 42, client, onNavigate: vi.fn() }));
     await flush();
     expect(query(view.container, '[data-testid="repository-create"]')).toBeTruthy();
     view.unmount();

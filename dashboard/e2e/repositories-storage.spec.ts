@@ -33,6 +33,20 @@ async function installCommon(page: Page, reader = false): Promise<void> {
   await page.route("**/api/v1/registries/42/members", (route) => json(route, 200, reader ? { ...memberList, members: [memberList.members[1]] } : memberList));
 }
 
+test("repository rows filter and navigate slash-containing names", async ({ page }) => {
+  await installCommon(page);
+  await page.route("**/api/v1/registries/42/stamps", (route) => json(route, 200, stampList));
+  await page.route("**/api/v1/registries/42/repos", (route) => json(route, 200, { ...repositoryList, repositories: [{ ...repositoryList.repositories[0], name: "org/app" }, repositoryList.repositories[1]] }));
+  await page.goto(`/registries/${registryId}/repositories`);
+  await expect(page.getByRole("row", { name: /org\/app/ })).toContainText(repositoryList.repositories[0].lastPushAt ?? "");
+  await expect(page.getByRole("row", { name: /media/ })).toContainText("Never");
+  await page.getByLabel("Filter repositories").fill(" ORG ");
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  await page.getByRole("link", { name: "org/app" }).click();
+  await expect(page).toHaveURL(/\/registries\/42\/repositories\/org\/app$/);
+  await expect(page.getByTestId("route-registry-repository")).toBeVisible();
+});
+
 test("management repository request uses the generated body and renders success", async ({ page }) => {
   await installCommon(page);
   await page.route("**/api/v1/registries/42/stamps", (route) => json(route, 200, stampList));

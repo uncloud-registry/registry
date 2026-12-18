@@ -61,7 +61,7 @@ const SUCCESS: OperationResponseMap = {
   listStamps: stampList,
   getTopUpQuote: topUpQuote,
   startTopUp: topUpOperation,
-  listRepositories: repositoryList,
+  listRepositories: { ...repositoryList, repositories: [...repositoryList.repositories, { ...repositoryList.repositories[0], name: "org/app", tagCount: 3, lastPushAt: null }] },
   listRepositoryTags: {
     registryId: registrySummary.id,
     repository: "team-docs",

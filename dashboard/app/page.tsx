@@ -333,7 +333,7 @@ export default function Home() {
       case "registry-repositories":
         return (
           <RegistryShell key={route.registryId} registryId={route.registryId} section="repositories" onNavigate={navigate}>
-            <RepositoryTable registryId={route.registryId} />
+            <RepositoryTable registryId={route.registryId} onNavigate={navigate} />
           </RegistryShell>
         );
       case "registry-repository":
