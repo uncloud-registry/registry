@@ -196,6 +196,12 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await inviteeContext.close();
 
   await page.goto(`${registryPath}/members`);
+  // The server refuses role changes while the new member's policy is being
+  // published, and this page does not poll; reload until it has settled.
+  await expect(async () => {
+    await page.reload();
+    await expect(page.getByRole("row", { name: /invitee@example.test/ })).toContainText("Current", { timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
   await page.getByRole("row", { name: /invitee@example.test/ }).getByRole("button", { name: "Change role for invitee@example.test", exact: true }).click();
   await page.getByTestId("role-dialog").locator("select").selectOption("reader");
   await page.getByRole("button", { name: "Save role" }).click();

@@ -206,7 +206,10 @@ func (r *productionHTTPRecord) wrap(next http.Handler) http.Handler {
 		rec := httptest.NewRecorder()
 		next.ServeHTTP(rec, req)
 		expectedAnonymousSession := req.Method == http.MethodGet && req.URL.Path == "/api/v1/session" && rec.Code == http.StatusUnauthorized
-		if strings.HasPrefix(req.URL.Path, "/api/") && rec.Code >= 400 && !expectedAnonymousSession {
+		// A request the browser aborted (navigation, unmount) fails with a
+		// cancelled context; nobody receives that response.
+		clientGone := req.Context().Err() != nil
+		if strings.HasPrefix(req.URL.Path, "/api/") && rec.Code >= 400 && !expectedAnonymousSession && !clientGone {
 			r.mu.Lock()
 			r.fails = append(r.fails, req.Method+" "+req.URL.Path)
 			r.mu.Unlock()
