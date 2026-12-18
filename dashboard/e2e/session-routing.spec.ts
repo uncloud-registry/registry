@@ -108,6 +108,10 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("Registry 7");
   await expect(page.getByTestId("member-table")).toBeVisible();
   await expect(page.locator('[data-testid="registry-shell"] h1')).toBeFocused();
+  await page.goto("/registries/7/repositories/org/app");
+  await expect(page.getByTestId("route-registry-repository")).toBeVisible();
+  await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("org/app");
+  await expect(page.getByRole("link", { name: "Back to repositories" })).toHaveAttribute("href", "/registries/7/repositories");
   const trailingSlashRoutes = ["/login/", "/register/", "/registries/", "/accept/"];
   for (const path of trailingSlashRoutes) {
     await page.goto(path);

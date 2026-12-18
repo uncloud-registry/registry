@@ -8,6 +8,10 @@ import {
 import type { ApiClient } from "../lib/api/client";
 import type { LifecycleState, RegistryDetail } from "../lib/api/types";
 import type { Route } from "../lib/routing";
+import { createElement } from "react";
+import { RegistryShell } from "../components/registry/RegistryShell";
+import { mainnetChain, memberList, stampList } from "../lib/api/fixtures";
+import { act, query, render } from "./support/react";
 
 function detail(registryId: number, state: LifecycleState): RegistryDetail {
   return {
@@ -92,6 +96,7 @@ const settingsRoute: Route = { kind: "registry-settings", registryId: 9 };
 describe("registryIdForRoute", () => {
   it("maps only registry detail routes to their id", () => {
     expect(registryIdForRoute({ kind: "registry-repositories", registryId: 5 })).toBe(5);
+    expect(registryIdForRoute({ kind: "registry-repository", registryId: 5, repositoryName: "org/app" })).toBe(5);
     expect(registryIdForRoute({ kind: "registry-members", registryId: 5 })).toBe(5);
     expect(registryIdForRoute({ kind: "registry-storage", registryId: 5 })).toBe(5);
     expect(registryIdForRoute({ kind: "registry-settings", registryId: 5 })).toBe(5);
@@ -105,6 +110,33 @@ describe("registryIdForRoute", () => {
     ] as Route[]) {
       expect(registryIdForRoute(route)).toBeNull();
     }
+  });
+});
+
+describe("RegistryShell lifecycle banner", () => {
+  it.each([
+    ["created", "Continue setup"],
+    ["awaiting_funds", "Continue setup"],
+    ["failed", "Retry"],
+    ["funded", "View progress"],
+    ["buying", "View progress"],
+    ["publishing", "View progress"],
+  ] as const)("links %s to resumable setup", async (state, label) => {
+    const onNavigate = vi.fn();
+    const client = { call: vi.fn(async (operation: string) => {
+      if (operation === "getRegistry") return detail(42, state);
+      if (operation === "getChain") return mainnetChain;
+      if (operation === "listStamps") return stampList;
+      if (operation === "listMembers") return memberList;
+      throw new Error(`unexpected operation: ${operation}`);
+    }) } as unknown as ApiClient;
+    const view = render(createElement(RegistryShell, { registryId: 42, section: "repositories", onNavigate, client }));
+    await act(async () => { await Promise.resolve(); });
+    const link = query<HTMLAnchorElement>(view.container, `a[href="/registries/new?resume=42"]`);
+    expect(link.textContent).toBe(label);
+    await act(async () => { link.click(); });
+    expect(onNavigate).toHaveBeenCalledWith("/registries/new?resume=42");
+    view.unmount();
   });
 });
 

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { body, chain, installAuthenticated, members, navigate, parsed, quote, registries, stamps } from "./support/fixture-mocks";
+import { registryList } from "../lib/api/fixtures";
 
 async function installRegistry(page: Parameters<typeof installAuthenticated>[0]): Promise<void> {
   await installAuthenticated(page);
@@ -7,6 +8,7 @@ async function installRegistry(page: Parameters<typeof installAuthenticated>[0])
   await page.route("**/api/v1/chain", (route) => body(route, 200, parsed("Chain", chain.mainnetChain)));
   await page.route("**/api/v1/registries/42/members", (route) => body(route, 200, parsed("MemberList", members.memberList)));
   await page.route("**/api/v1/registries/42/stamps", (route) => body(route, 200, parsed("StampList", stamps.stampList)));
+  await page.route("**/api/v1/registries", (route) => body(route, 200, { ...registryList, registries: [...registryList.registries, { ...registryList.registries[0], id: 43, slug: "second" }] }));
 }
 
 test("keyboard focus, semantic states, and dialog trap are deterministic", async ({ page }) => {
@@ -39,6 +41,21 @@ test("keyboard focus, semantic states, and dialog trap are deterministic", async
   await expect(changeRole).toBeFocused();
   expect(errors).toEqual([]);
   expect(consoleErrors).toEqual([]);
+});
+
+test("registry switcher follows menu keyboard navigation", async ({ page }) => {
+  await installRegistry(page);
+  await page.goto("/registries/42/members");
+  const trigger = page.getByRole("button", { name: "team-docs" });
+  await trigger.click();
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("menuitem").first()).toBeFocused();
+  await menu.press("End");
+  await expect(menu.getByRole("menuitem").last()).toBeFocused();
+  await menu.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expect(menu).toBeHidden();
 });
 
 test("dialog wraps in both directions and suppresses Escape while pending", async ({ page }) => {

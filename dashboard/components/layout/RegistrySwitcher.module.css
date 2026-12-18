@@ -1,0 +1,6 @@
+.switcher { position:relative; min-width:0; }
+.trigger { display:flex; align-items:center; gap:var(--space-2); min-height:var(--control-compact); padding:0 var(--space-3); color:var(--color-text); background:var(--color-surface-raised); border:1px solid var(--color-border); border-radius:var(--radius-sm); cursor:pointer; font:inherit; max-width:100%; }
+.menu { position:absolute; z-index:20; top:calc(100% + var(--space-2)); left:0; min-width:100%; max-width:calc(100vw - 32px); max-height:50vh; overflow:auto; padding:var(--space-1); background:var(--color-surface-raised); border:1px solid var(--color-border-strong); border-radius:var(--radius-sm); box-shadow:0 12px 32px #0008; }
+.item { display:block; width:100%; min-height:var(--control-compact); padding:var(--space-2); text-align:left; color:var(--color-text); background:none; border:0; border-radius:var(--radius-sm); cursor:pointer; font:inherit; }
+.item:hover,.item:focus-visible { background:var(--color-border); }
+.empty { display:block; padding:var(--space-2); color:var(--color-text-muted); }

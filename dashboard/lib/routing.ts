@@ -4,6 +4,7 @@ export type Route =
   | { readonly kind: "registries" }
   | { readonly kind: "registries-new" }
   | { readonly kind: "registry-repositories"; readonly registryId: number }
+  | { readonly kind: "registry-repository"; readonly registryId: number; readonly repositoryName: string }
   | { readonly kind: "registry-members"; readonly registryId: number }
   | { readonly kind: "registry-storage"; readonly registryId: number }
   | { readonly kind: "registry-settings"; readonly registryId: number }
@@ -22,6 +23,8 @@ const REGISTRY_SECTION_KINDS: Record<string, RouteKind> = {
 };
 
 const REGISTRY_SECTION_PATTERN = /^\/registries\/([^/]*)\/([^/]*)$/;
+const REGISTRY_REPOSITORY_PATTERN = /^\/registries\/([^/]*)\/repositories\/(.+)$/;
+const REPOSITORY_SEGMENT = /^[a-z0-9][a-z0-9._-]*$/;
 
 /**
  * Service surfaces that coexist on the origin but are never dashboard routes.
@@ -57,6 +60,13 @@ function isServicePrefix(path: string): boolean {
   );
 }
 
+// Segments such as "api" are valid repository names; service prefixes only
+// matter at the start of the path, which parseRoute rejects earlier.
+function validRepositoryName(name: string): boolean {
+  return name.length <= 200 && name.split("/").every((part) =>
+    REPOSITORY_SEGMENT.test(part) && !part.includes(".."));
+}
+
 /**
  * Classifies exactly the approved dashboard routes. It never retains route
  * query strings, so the /accept token cannot leak through the returned value.
@@ -83,6 +93,13 @@ export function parseRoute(input: string): Route {
       break;
   }
 
+  const repository = REGISTRY_REPOSITORY_PATTERN.exec(path);
+  if (repository) {
+    const registryId = canonicalPositiveId(repository[1]);
+    if (registryId === null || !validRepositoryName(repository[2])) return NOT_FOUND;
+    return { kind: "registry-repository", registryId, repositoryName: repository[2] };
+  }
+
   const match = REGISTRY_SECTION_PATTERN.exec(path);
   if (!match) return NOT_FOUND;
   const [, rawId, section] = match;
@@ -100,6 +117,7 @@ export function parseRoute(input: string): Route {
 export function registryIdForRoute(route: Route): number | null {
   switch (route.kind) {
     case "registry-repositories":
+    case "registry-repository":
     case "registry-members":
     case "registry-storage":
     case "registry-settings":

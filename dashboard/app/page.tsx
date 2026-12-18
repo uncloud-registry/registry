@@ -20,6 +20,8 @@ import { StorageView } from "../components/storage/StorageView";
 import { MemberTable } from "../components/members/MemberTable";
 import { RegistrySettings } from "../components/settings/RegistrySettings";
 import { AcceptInvite } from "../components/invites/AcceptInvite";
+import { AppShell } from "../components/layout/AppShell";
+import styles from "./page.module.css";
 
 const SESSION_EXPIRED_NOTICE = "Your session expired. Sign in again to continue.";
 const SESSION_UNAVAILABLE_NOTICE =
@@ -45,6 +47,7 @@ const PROTECTED_ROUTE_KINDS = new Set<Route["kind"]>([
   "registries",
   "registries-new",
   "registry-repositories",
+  "registry-repository",
   "registry-members",
   "registry-storage",
   "registry-settings",
@@ -330,6 +333,10 @@ export default function Home() {
             <RepositoryTable registryId={route.registryId} />
           </RegistryShell>
         );
+      case "registry-repository":
+        return <RegistryShell key={`${route.registryId}:${route.repositoryName}`} registryId={route.registryId} section="repositories" repositoryName={route.repositoryName} onNavigate={navigate}>
+          <div data-testid="route-registry-repository"><a href={`/registries/${route.registryId}/repositories`} onClick={(event) => { event.preventDefault(); navigate(`/registries/${route.registryId}/repositories`); }}>Back to repositories</a></div>
+        </RegistryShell>;
       case "registry-members":
         return (
           <RegistryShell key={route.registryId} registryId={route.registryId} section="members" onNavigate={navigate}>
@@ -356,44 +363,20 @@ export default function Home() {
     }
   }
 
+  const shellRoute = route?.kind === "registries" || route?.kind === "registry-repositories" || route?.kind === "registry-repository" || route?.kind === "registry-members" || route?.kind === "registry-storage" || route?.kind === "registry-settings";
+  const shellSection = route?.kind === "registry-repository" || route?.kind === "registry-repositories" ? "repositories" : route?.kind === "registry-members" ? "members" : route?.kind === "registry-storage" ? "storage" : route?.kind === "registry-settings" ? "settings" : undefined;
+  const shellVisible = shellRoute && status === "authenticated";
+  const sessionState = <section className={shellVisible ? "visually-hidden" : undefined} data-testid="session-state" data-session-status={status}>
+    {status === "authenticated" && user ? <span data-testid={shellVisible ? undefined : "session-user"}>{user.email}</span> : status === "loading" ? <span data-testid="session-loading">loading session</span> : <span data-testid="session-anonymous">anonymous</span>}
+    {!shellVisible && (status === "authenticated" || logoutError === LOGOUT_UNKNOWN_MESSAGE) ? <Button variant="link" data-testid="session-logout" onClick={handleLogout} disabled={logoutPending} aria-busy={logoutPending}>{logoutPending ? "Signing out…" : logoutError === LOGOUT_UNKNOWN_MESSAGE ? "Try logging out again" : "Log out"}</Button> : null}
+  </section>;
+  const content = <>{logoutError ? <Callout tone="danger" testId="logout-error">{logoutError}</Callout> : null}<section data-testid="route">{renderRoute()}</section></>;
   return (
     <>
       <a className="skip-link" data-testid="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <main id="main-content" tabIndex={-1}>
-        <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>
-        <section data-testid="session-state" data-session-status={status}>
-          {status === "authenticated" && user ? (
-            <span data-testid="session-user">{user.email}</span>
-          ) : status === "loading" ? (
-            <span data-testid="session-loading">loading session</span>
-          ) : (
-            <span data-testid="session-anonymous">anonymous</span>
-          )}
-          {status === "authenticated" || logoutError === LOGOUT_UNKNOWN_MESSAGE ? (
-            <Button
-              variant="link"
-              data-testid="session-logout"
-              onClick={handleLogout}
-              disabled={logoutPending}
-              aria-busy={logoutPending}
-            >
-              {logoutPending
-                ? "Signing out…"
-                : logoutError === LOGOUT_UNKNOWN_MESSAGE
-                  ? "Try logging out again"
-                  : "Log out"}
-            </Button>
-          ) : null}
-        </section>
-        {logoutError ? (
-          <Callout tone="danger" testId="logout-error">
-            {logoutError}
-          </Callout>
-        ) : null}
-        <section data-testid="route">{renderRoute()}</section>
-      </main>
+      {shellVisible ? <AppShell registryId={"registryId" in route! ? route.registryId : undefined} section={shellSection} onNavigate={navigate} onLogout={handleLogout} userEmail={user?.email} logoutPending={logoutPending} logoutUnknown={logoutError === LOGOUT_UNKNOWN_MESSAGE}>{sessionState}{content}</AppShell> : <main className={styles.standalone} id="main-content" tabIndex={-1}><h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>{sessionState}{content}</main>}
     </>
   );
 }

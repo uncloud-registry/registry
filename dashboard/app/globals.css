@@ -63,16 +63,11 @@
 
 body {
   margin: 0;
-  padding: var(--space-6);
+  padding: 0;
   min-height: 100vh;
   line-height: 1.5;
   background: var(--color-canvas);
   color: var(--color-text);
-}
-
-main {
-  max-width: 52rem;
-  margin: 0 auto;
 }
 
 h1 {
@@ -210,14 +205,12 @@ th { color: var(--color-text); background: var(--color-surface-raised); font-siz
 .registry-shell-nav { display: flex; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-4) 0; }
 
 @media (max-width: 40rem) {
-  body { padding: var(--space-3); }
   .registry-toolbar, .table-heading { align-items: stretch; }
   .registry-toolbar > *, .table-heading > * { max-width: 100%; }
   th, td { padding: var(--space-2); }
 }
 
 @media (max-width: 20rem) {
-  body { padding: var(--space-2); }
   h1 { font-size: 1.45rem; }
   h2 { font-size: 1.1rem; }
   .auth-card { padding: var(--space-3); }
@@ -365,12 +358,6 @@ th { color: var(--color-text); background: var(--color-surface-raised); font-siz
 .wizard-progress li[data-status="current"]::before {
   content: "●";
   color: var(--color-warning);
-}
-
-@media (max-width: 30rem) {
-  body {
-    padding: var(--space-3);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

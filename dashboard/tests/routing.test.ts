@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseRoute } from "../lib/routing";
+import { parseRoute, registryIdForRoute } from "../lib/routing";
 
 describe("parseRoute", () => {
   it("parses each approved route exactly", () => {
@@ -11,6 +11,7 @@ describe("parseRoute", () => {
       kind: "registry-repositories",
       registryId: 7,
     });
+    expect(parseRoute("/registries/42/repositories/org/app")).toEqual({ kind: "registry-repository", registryId: 42, repositoryName: "org/app" });
     expect(parseRoute("/registries/7/members")).toEqual({
       kind: "registry-members",
       registryId: 7,
@@ -89,6 +90,24 @@ describe("parseRoute", () => {
       "/registries/new/extra",
     ]) {
       expect(parseRoute(path)).toEqual({ kind: "not-found" });
+    }
+  });
+
+  it("rejects malformed or unsafe repository names", () => {
+    for (const name of ["/app", "org//app", "org//", ".", "..", "org/../app", "org/./app", "org%2Fapp", "org%5Capp", "org\\app"]) {
+      expect(parseRoute(`/registries/42/repositories/${name}`)).toEqual({ kind: "not-found" });
+    }
+  });
+
+  it("maps repository pages to their registry", () => {
+    expect(registryIdForRoute(parseRoute("/registries/42/repositories/org/app"))).toBe(42);
+  });
+
+  it("accepts repository names containing service-like segments", () => {
+    for (const name of ["backend/api", "api/app", "org/metrics"]) {
+      const route = parseRoute(`/registries/42/repositories/${name}`);
+      expect(route).toMatchObject({ repositoryName: name });
+      expect(registryIdForRoute(route)).toBe(42);
     }
   });
 

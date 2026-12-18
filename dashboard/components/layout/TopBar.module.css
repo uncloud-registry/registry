@@ -1,0 +1,7 @@
+.bar { grid-column:1/-1; grid-row:1; height:var(--topbar-height); display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); padding:0 var(--space-5); border-bottom:1px solid var(--color-border); background:var(--color-surface); min-width:0; }
+.left,.account { display:flex; align-items:center; gap:var(--space-3); min-width:0; }
+.brand { color:var(--color-text); font-weight:700; text-decoration:none; white-space:nowrap; }
+.account span { color:var(--color-text-muted); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:18rem; }
+.menuButton { display:none; width:var(--control-compact); height:var(--control-compact); align-items:center; justify-content:center; background:transparent; border:1px solid var(--color-border); border-radius:var(--radius-sm); color:var(--color-text); cursor:pointer; }
+@media(max-width:899px) { .bar { padding:0 var(--space-3); } .menuButton { display:flex; } }
+@media(max-width:540px) { .brand { display:none; } .account span { display:none; } .bar { gap:var(--space-1); } .left,.account { gap:var(--space-1); } }

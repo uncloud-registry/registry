@@ -76,6 +76,66 @@ afterEach(() => {
 });
 
 describe("Home authentication flows", () => {
+  it("protects repository pages and keeps their full return path", async () => {
+    setDefaultClient(fakeClient(() => false));
+    window.history.replaceState({}, "", "/registries/42/repositories/org/app");
+    const view = mount();
+    await flush();
+    expect(window.location.pathname).toBe("/login");
+    expect(new URLSearchParams(window.location.search).get("returnTo")).toBe("/registries/42/repositories/org/app");
+    expect(view.container.querySelector('[data-testid="registry-shell"]')).toBeNull();
+  });
+
+  it("returns to a protected repository after login", async () => {
+    let established = false;
+    setDefaultClient(fakeClient(() => established));
+    setDefaultAuthGateway(gateway({ authenticate: vi.fn(async () => { established = true; }) }));
+    window.history.replaceState({}, "", `/login?returnTo=${encodeURIComponent("/registries/42/repositories/org/app")}`);
+    const view = mount();
+    await flush();
+    setInputValue(query<HTMLInputElement>(view.container, "#login-email"), "alice@example.com");
+    setInputValue(query<HTMLInputElement>(view.container, "#login-password"), "password123");
+    await submitForm(query<HTMLFormElement>(view.container, '[data-testid="auth-form"]'));
+    await flush();
+    expect(window.location.pathname).toBe("/registries/42/repositories/org/app");
+    expect(query(view.container, '[data-testid="route-registry-repository"]')).toBeTruthy();
+  });
+
+  it("supports registry switcher keyboard navigation and dismissal", async () => {
+    const twoRegistries = { ...registryList, registries: [...registryList.registries, { ...registryList.registries[0], id: 43, slug: "second" }] };
+    setDefaultClient({ call: vi.fn(async (operation: string) => {
+      if (operation === "getSession") return authenticatedSession;
+      if (operation === "listRegistries") return twoRegistries;
+      throw new Error(`unexpected operation: ${operation}`);
+    }) } as unknown as ApiClient);
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    const trigger = query<HTMLButtonElement>(view.container, '[aria-haspopup="menu"]');
+    await act(async () => { trigger.click(); });
+    const menu = query<HTMLElement>(view.container, '[role="menu"]');
+    const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(items.length).toBeGreaterThan(1);
+    expect(document.activeElement).toBe(items[0]);
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })); });
+    expect(document.activeElement).toBe(items.at(-1));
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    expect(document.activeElement).toBe(items[0]);
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+    expect(document.activeElement).toBe(items.at(-1));
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })); });
+    expect(document.activeElement).toBe(items[0]);
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { trigger.click(); });
+    await act(async () => { document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })); });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => { trigger.click(); });
+    await act(async () => { query<HTMLElement>(view.container, '[role="menu"]').dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    await act(async () => { query<HTMLElement>(view.container, '[role="menu"]').dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect(window.location.pathname).toBe("/registries/43/repositories");
+  });
   it("withholds authentication controls until the initial session bootstrap settles", async () => {
     const initial = deferred<typeof authenticatedSession>();
     const client = {

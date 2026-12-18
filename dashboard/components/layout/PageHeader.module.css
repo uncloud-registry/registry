@@ -1,0 +1,4 @@
+.header { margin-bottom:var(--space-5); min-width:0; }
+.breadcrumbs { color:var(--color-text-muted); font-size:13px; line-height:20px; margin-bottom:var(--space-2); }
+.row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--space-3); }
+.row h1 { margin:0; font-size:24px; line-height:32px; overflow-wrap:anywhere; }

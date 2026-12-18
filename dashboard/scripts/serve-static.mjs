@@ -41,6 +41,10 @@ async function readFirst(candidates) {
 
 function isDashboardShellPath(urlPath) {
   const path = (urlPath ?? "/").split("?")[0];
+  // Mirrors internal/controlplane/dashboard.go isDashboardShellPath.
+  if (/^\/registries\/[1-9][0-9]*\/repositories\/[a-z0-9][a-z0-9._-]*(\/[a-z0-9][a-z0-9._-]*)*\/?$/.test(path)) {
+    return !path.includes("..") && path.split("/repositories/")[1].replace(/\/$/, "").length <= 200;
+  }
   return /^\/(login|register|registries(?:\/new|\/[1-9][0-9]*\/(repositories|members|storage|settings))?|accept)\/?$/.test(path);
 }
 

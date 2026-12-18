@@ -39,10 +39,12 @@ func TestDashboardRoutesAndSecurityBoundary(t *testing.T) {
 		"/registries/42/repositories", "/registries/42/members",
 		"/registries/42/storage", "/registries/42/settings", "/accept",
 	}
+	approvedRepository := []string{"/registries/42/repositories/org/app", "/registries/42/repositories/org/app/", "/registries/42/repositories/backend/api", "/registries/42/repositories/api/app"}
 	var approved []string
 	for _, base := range canonical {
 		approved = append(approved, base, base+"/")
 	}
+	approved = append(approved, approvedRepository...)
 	for _, route := range approved {
 		resp := request(http.MethodGet, route)
 		body, _ := io.ReadAll(resp.Result().Body)
@@ -67,13 +69,24 @@ func TestDashboardRoutesAndSecurityBoundary(t *testing.T) {
 		"/api/v1/session", "/token", "/internal/feed", "/livez", "/readyz", "/metrics",
 		"/registries/42", "/unknown", "/registries//members", "/api//v1/session",
 		"/registries/0/repositories", "/registries/42/repositories/..%2Fmembers",
-		"/registries/42/repositories//", "/registries/42/repositories/missing",
+		"/registries/42/repositories//", "/registries/42/repositories/org//app",
+		"/registries/42/repositories/org/../app", "/registries/42/repositories/org%2Fapp",
+		"/registries/42/repositories/org%5Capp",
 		"/ui", "/ui/login", "/ui/registries", "/ui/invites/accept",
 	} {
 		resp := request(http.MethodGet, path)
 		body, _ := io.ReadAll(resp.Result().Body)
 		if strings.Contains(string(body), "uncloud-registry dashboard") {
 			t.Fatalf("GET %s received dashboard HTML with status %d", path, resp.Code)
+		}
+	}
+	for _, path := range []string{
+		"/registries/42/repositories//app", "/registries/42/repositories/org//app",
+		"/registries/42/repositories/org%2Fapp", "/registries/42/repositories/org%5Capp",
+		"/registries/42/repositories/org/../app",
+	} {
+		if resp := request(http.MethodGet, path); resp.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", path, resp.Code)
 		}
 	}
 	// Retired template POST routes must be ordinary unknown paths and must not

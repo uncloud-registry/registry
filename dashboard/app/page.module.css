@@ -1,0 +1,2 @@
+.standalone { width:100%; max-width:52rem; margin:0 auto; padding:var(--space-6); }
+@media(max-width:400px) { .standalone { padding:var(--space-3); } }
