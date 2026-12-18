@@ -46,6 +46,7 @@ describe("repository page", () => {
     const view = render(createElement(RepositoryPage, { registryId: 42, repositoryName: "org/app", client }));
     await flush();
     expect(query(view.container, '[data-testid="tags-empty"]')).toBeTruthy();
+    expect(view.container.textContent).toContain("0 tags");
     expect(view.container.textContent).toContain("Never");
     expect(view.container.textContent).toContain("docker pull docs.example.com/org/app:latest");
     view.unmount();

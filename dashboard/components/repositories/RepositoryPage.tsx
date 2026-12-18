@@ -99,10 +99,11 @@ export function RepositoryPage({ registryId, repositoryName, client }: Repositor
   }
 
   const lastPush = repository?.lastPushAt ?? updatedAt;
+  const tagCount = repository?.tagCount ?? tags.length;
   return <section className={styles.page} data-testid="repository-page">
     {loaded && !error ? <div className={styles.summary}>
       <span className={styles.badge}>{repository?.mode === "dedicated" ? "Dedicated" : "Management"}</span>
-      <span>{repository?.tagCount ?? tags.length} tags</span>
+      <span>{tagCount} {tagCount === 1 ? "tag" : "tags"}</span>
       <span>Last push: {lastPush ? <time dateTime={lastPush} title={lastPush}>{formatTimestamp(lastPush)}</time> : "Never"}</span>
     </div> : null}
     {!loaded ? <LoadingState message="Loading repository…" testId="tags-loading" /> : error ? <ErrorState testId="tags-error" message="We couldn't load this repository. Try again." retry={load} /> : <div className={styles.layout}>
