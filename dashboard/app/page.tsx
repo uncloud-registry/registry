@@ -16,6 +16,7 @@ import { useRegistryStore } from "../lib/stores/registry";
 import { useSessionStore } from "../lib/stores/session";
 import { RegistryShell } from "../components/registry/RegistryShell";
 import { RepositoryTable } from "../components/repositories/RepositoryTable";
+import { RepositoryPage } from "../components/repositories/RepositoryPage";
 import { StorageView } from "../components/storage/StorageView";
 import { MemberTable } from "../components/members/MemberTable";
 import { RegistrySettings } from "../components/settings/RegistrySettings";
@@ -338,7 +339,7 @@ export default function Home() {
         );
       case "registry-repository":
         return <RegistryShell key={`${route.registryId}:${route.repositoryName}`} registryId={route.registryId} section="repositories" repositoryName={route.repositoryName} onNavigate={navigate}>
-          <div data-testid="route-registry-repository"><a href={`/registries/${route.registryId}/repositories`} onClick={(event) => { event.preventDefault(); navigate(`/registries/${route.registryId}/repositories`); }}>Back to repositories</a></div>
+          <div data-testid="route-registry-repository"><RepositoryPage registryId={route.registryId} repositoryName={route.repositoryName} /></div>
         </RegistryShell>;
       case "registry-members":
         return (

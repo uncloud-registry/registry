@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
-import { inviteAcceptResult, mainnetChain, memberList, registryList, repositoryList, stampList } from "../lib/api/fixtures";
+import { inviteAcceptResult, mainnetChain, memberList, registryList, repositoryList, stampList, tagPage } from "../lib/api/fixtures";
 
 const origin = "http://127.0.0.1:4318";
 const sessionFixture = JSON.parse(
@@ -85,6 +85,10 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await page.route("**/api/v1/registries/*/repos", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(repositoryList) }),
   );
+  // The repository page lists tags.
+  await page.route(/\/api\/v1\/registries\/\d+\/repos\/.+\/tags(?:\?.*)?$/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...tagPage, registryId: 7, repository: "org/app" }) }),
+  );
   await page.route("**/api/v1/invites/accept", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(inviteAcceptResult) }),
   );
@@ -115,7 +119,7 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await page.goto("/registries/7/repositories/org/app");
   await expect(page.getByTestId("route-registry-repository")).toBeVisible();
   await expect(page.locator('[data-testid="registry-shell"] h1')).toHaveText("org/app");
-  await expect(page.getByRole("link", { name: "Back to repositories" })).toHaveAttribute("href", "/registries/7/repositories");
+  await expect(page.locator('[data-testid="registry-shell"] header').getByRole("link", { name: "Repositories" })).toHaveAttribute("href", "/registries/7/repositories");
   const trailingSlashRoutes = ["/login/", "/register/", "/registries/", "/accept/"];
   for (const path of trailingSlashRoutes) {
     await page.goto(path);

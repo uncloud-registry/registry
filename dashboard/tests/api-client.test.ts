@@ -303,6 +303,17 @@ describe("FetchApiClient request safety", () => {
 });
 
 describe("FetchApiClient path parameters", () => {
+  it("preserves repository slashes and rejects malformed names before fetch", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => jsonResponse({ registryId: 42, repository: "org/app", tags: [], repoUpdatedAt: null, nextCursor: null }));
+    const client = new FetchApiClient({ fetch: fetchImpl });
+    await client.call("listRepositoryTags", { pathParams: { registryId: 42, repoName: "org/app" }, query: { limit: 50 } });
+    expect(calls[0].url).toBe("/api/v1/registries/42/repos/org/app/tags?limit=50");
+    const raw = rawClient(client);
+    for (const repoName of ["", "org//app", "org/./app", "org/../app", "org/App", "org%2Fapp", "org?app", "a".repeat(201), 42]) {
+      await expect(raw("listRepositoryTags", { pathParams: { registryId: 42, repoName }, query: { limit: 50 } })).rejects.toBeInstanceOf(ApiUsageError);
+    }
+    expect(calls).toHaveLength(1);
+  });
   it("builds only from the operation template with canonical ids", async () => {
     const { fetchImpl, calls } = recordingFetch((url) =>
       url.endsWith("/members") ? jsonResponse(memberList) : jsonResponse(stampList),

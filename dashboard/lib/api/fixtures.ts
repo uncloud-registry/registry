@@ -41,6 +41,7 @@ export const repositoryList = parseSchema(
   "RepositoryList",
   repositoriesJson.repositoryList,
 );
+export const tagPage = parseSchema("TagPage", repositoriesJson.tagPage);
 export const dedicatedRepository = parseSchema(
   "Repository",
   repositoriesJson.dedicatedRepository,

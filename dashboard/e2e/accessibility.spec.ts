@@ -210,3 +210,25 @@ test("200% reflow is represented by a 640-to-320 CSS-pixel viewport change", asy
   expect(reflow.width).toBe(320);
   expect(reflow.scrollWidth).toBeLessThanOrEqual(321);
 });
+
+test("repository commands support keyboard copy and 320px reflow", async ({ page, context }) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await installRegistry(page);
+  await page.goto("/registries/42/repositories/org/app");
+  const copy = page.getByRole("button", { name: "Copy Pull", exact: true });
+  await expect(copy).toBeVisible();
+  await copy.focus();
+  await expect(copy).toBeFocused();
+  const focus = await copy.evaluate((node) => getComputedStyle(node).outlineStyle);
+  expect(focus).not.toBe("none");
+  await copy.press("Enter");
+  await expect(page.locator('[aria-live="polite"]', { hasText: "Copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("docker pull docs.example.com/org/app:latest");
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect(page.getByTestId("repository-page")).toBeVisible();
+  const width = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, content: document.documentElement.scrollWidth }));
+  expect(width.content).toBeLessThanOrEqual(width.viewport + 1);
+  expect(consoleErrors).toEqual([]);
+});

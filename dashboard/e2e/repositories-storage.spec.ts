@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import { authenticatedSession, errorFixtures, mainnetChain, managementRepository, memberList, registryDetail, repositoryList, retryResult, stampList, topUpOperation, topUpQuote } from "../lib/api/fixtures";
+import { authenticatedSession, errorFixtures, mainnetChain, managementRepository, memberList, registryDetail, repositoryList, retryResult, stampList, tagPage, topUpOperation, topUpQuote } from "../lib/api/fixtures";
 import type { StampList, TopUpQuote } from "../lib/api/types";
 
 const registryId = registryDetail.registry.id;
@@ -28,6 +28,7 @@ async function installWallet(page: Page): Promise<void> {
 
 async function installCommon(page: Page, reader = false): Promise<void> {
   await page.route("**/api/v1/session", (route) => json(route, 200, authenticatedSession));
+  await page.route(/\/api\/v1\/registries\/42\/repos\/.+\/tags(?:\?.*)?$/, (route) => json(route, 200, { ...tagPage, repository: "org/app", nextCursor: null }));
   await page.route("**/api/v1/chain", (route) => json(route, 200, mainnetChain));
   await page.route(/\/api\/v1\/registries\/42(?:\?.*)?$/, (route) => json(route, 200, registryDetail));
   await page.route("**/api/v1/registries/42/members", (route) => json(route, 200, reader ? { ...memberList, members: [memberList.members[1]] } : memberList));
@@ -45,6 +46,8 @@ test("repository rows filter and navigate slash-containing names", async ({ page
   await page.getByRole("link", { name: "org/app" }).click();
   await expect(page).toHaveURL(/\/registries\/42\/repositories\/org\/app$/);
   await expect(page.getByTestId("route-registry-repository")).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Use this repository" })).toContainText("docker pull docs.example.com/org/app:latest");
+  await expect(page.getByRole("row", { name: /multi/ })).toBeVisible();
 });
 
 test("management repository request uses the generated body and renders success", async ({ page }) => {

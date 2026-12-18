@@ -12,6 +12,7 @@ import {
   registryQuote,
   registrySummary,
   repositoryList,
+  tagPage,
   retryResult,
   sentInvite,
   stampList,
@@ -62,13 +63,7 @@ const SUCCESS: OperationResponseMap = {
   getTopUpQuote: topUpQuote,
   startTopUp: topUpOperation,
   listRepositories: { ...repositoryList, repositories: [...repositoryList.repositories, { ...repositoryList.repositories[0], name: "org/app", tagCount: 3, lastPushAt: null }] },
-  listRepositoryTags: {
-    registryId: registrySummary.id,
-    repository: "team-docs",
-    tags: [],
-    repoUpdatedAt: null,
-    nextCursor: null,
-  },
+  listRepositoryTags: tagPage,
   createRepository: dedicatedRepository,
   listMembers: memberList,
   listInvites: { registryId: registrySummary.id, invites: [] },
@@ -98,6 +93,8 @@ export type MockBehaviorMap = {
 export interface MockCallOptions {
   readonly signal?: AbortSignal;
   readonly latencyMs?: number;
+  readonly pathParams?: Record<string, unknown>;
+  readonly query?: Record<string, unknown>;
 }
 
 export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -228,6 +225,15 @@ export class MockApiClient {
       const { code } = behavior;
       assertAllowedError(operationId, code);
       throw this.makeError(operationId, code);
+    }
+    if (operationId === "listRepositoryTags") {
+      const repository = typeof options.pathParams?.repoName === "string" ? options.pathParams.repoName : tagPage.repository;
+      const page = options.query?.cursor === tagPage.nextCursor
+        ? { ...tagPage, repository, tags: [{ ...tagPage.tags[0], tag: "stable" }], nextCursor: null }
+        : repository === "empty"
+          ? { ...tagPage, repository, tags: [], repoUpdatedAt: null, nextCursor: null }
+          : { ...tagPage, repository };
+      return page as OperationResponseMap[K];
     }
     return SUCCESS[operationId];
   }

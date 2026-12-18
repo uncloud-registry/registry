@@ -40,6 +40,7 @@ export interface PathParamsMap {
   getTopUpQuote: { readonly registryId: number; readonly batchId: BatchId };
   startTopUp: { readonly registryId: number; readonly batchId: BatchId };
   listRepositories: { readonly registryId: number };
+  listRepositoryTags: { readonly registryId: number; readonly repoName: string };
   createRepository: { readonly registryId: number };
   listMembers: { readonly registryId: number };
   updateMemberRole: { readonly registryId: number; readonly memberId: number };
@@ -103,6 +104,12 @@ function placeholderNames(template: string): string[] {
 }
 
 function canonicalPathParam(name: string, value: unknown): string {
+  if (name === "repoName") {
+    if (typeof value !== "string" || value.length > 200 ||
+        !/^[a-z0-9._-]+(\/[a-z0-9._-]+)*$/.test(value) ||
+        value.split("/").some((segment) => segment === "." || segment === "..")) throw new ApiUsageError();
+    return value;
+  }
   if (name === "batchId") {
     if (!isSchema("BatchId", value)) throw new ApiUsageError();
     return value as string;
