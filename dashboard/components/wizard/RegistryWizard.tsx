@@ -8,6 +8,7 @@ import { isResumableLifecycleState, resumeTargetForState } from "../../lib/lifec
 import { getDefaultClient } from "../../lib/stores/session";
 import type { WalletProvider } from "../../lib/wallet/types";
 import { Button } from "../ui/Button";
+import { Callout } from "../ui/Callout";
 import { BuyProgress } from "./BuyProgress";
 import { FundStep } from "./FundStep";
 import type { ChainLoadState } from "./FundStep";
@@ -50,6 +51,8 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   const [namingLoading, setNamingLoading] = useState(true);
   const [reviewStorage, setReviewStorage] = useState(false);
   const [quote, setQuote] = useState<RegistryQuote | null>(null);
+  const [resumeQuoteLoading, setResumeQuoteLoading] = useState(false);
+  const [resumeQuoteError, setResumeQuoteError] = useState(false);
   const [chain, setChain] = useState<Chain | null>(null);
   const [chainStatus, setChainStatus] = useState<ChainLoadState>("loading");
   const chainAttempt = useRef(0);
@@ -142,22 +145,30 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   const [resumeCandidates, setResumeCandidates] = useState<RegistrySummary[]>([]);
 
   const resumeRegistry = useCallback(
-    async (id: number) => {
+    async (id: number, explicit = false) => {
       try {
         const detail = await activeClient.call("getRegistry", {
           pathParams: { registryId: id },
         });
-        const target = resumeTargetForState(detail.lifecycle.state);
+        const target = explicit && detail.lifecycle.state === "failed"
+          ? "progress" : resumeTargetForState(detail.lifecycle.state);
         if (target === null) {
           setResumeStatus("none");
           return;
         }
         setRegistryId(detail.registry.id);
         setFundingAddress(detail.registry.fundingAddress);
-        setQuote(detail.quote);
+        setQuote(target === "fund" ? null : detail.quote);
         setReviewStorage(false);
         setStep(target);
-        if (target === "fund") void activeClient.call("getRegistryQuote", { pathParams: { registryId: id } }).then(setQuote).catch(() => {});
+        if (target === "fund") {
+          setResumeQuoteLoading(true);
+          setResumeQuoteError(false);
+          void activeClient.call("getRegistryQuote", { pathParams: { registryId: id } })
+            .then(setQuote)
+            .catch(() => setResumeQuoteError(true))
+            .finally(() => setResumeQuoteLoading(false));
+        }
         setResumeStatus("single");
       } catch {
         setResumeStatus("none");
@@ -169,7 +180,7 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   useEffect(() => {
     let cancelled = false;
     if (resumeRegistryId !== undefined && Number.isSafeInteger(resumeRegistryId) && resumeRegistryId > 0) {
-      void Promise.resolve().then(() => resumeRegistry(resumeRegistryId));
+      void Promise.resolve().then(() => resumeRegistry(resumeRegistryId, true));
       return;
     }
     activeClient
@@ -231,6 +242,9 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
     if (registryId === null) return;
     setQuoteLoading(true);
     setQuoteError(null);
+    setResumeQuoteLoading(true);
+    setResumeQuoteError(false);
+    setQuote(null);
     try {
       const next = await activeClient.call("getRegistryQuote", {
         pathParams: { registryId },
@@ -238,8 +252,10 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       setQuote(next);
     } catch {
       setQuoteError("We couldn't refresh the quote. Try again.");
+      setResumeQuoteError(true);
     } finally {
       setQuoteLoading(false);
+      setResumeQuoteLoading(false);
     }
   }, [activeClient, registryId]);
 
@@ -290,6 +306,11 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       );
     case "fund":
       return (
+        <>
+        {resumeQuoteLoading ? <p role="status">Refreshing registry quote…</p> : null}
+        {resumeQuoteError ? <><Callout tone="danger" testId="wizard-resume-quote-error">
+          We couldn&apos;t refresh the registry quote. Retry before funding.
+        </Callout><Button data-testid="wizard-resume-quote-retry" onClick={() => void handleRefreshQuote()}>Retry quote</Button></> : null}
         <FundStep
           chain={chain}
           chainState={chainStatus}
@@ -301,6 +322,7 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
           now={now}
           onRetryChain={loadChain}
         />
+        </>
       );
     case "progress":
       return registryId !== null ? (

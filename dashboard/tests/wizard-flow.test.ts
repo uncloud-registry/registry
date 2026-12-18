@@ -89,8 +89,11 @@ function fillName(view: ReturnType<typeof render>): void {
 
 describe("RegistryWizard", () => {
   it("returns a create conflict to Name and preserves storage", async () => {
+    let createCalls = 0;
     const call = vi.fn((operationId: string) => {
-      if (operationId === "createRegistry") return Promise.reject(new ApiError("conflict", 409, false));
+      if (operationId === "createRegistry") return ++createCalls === 1
+        ? Promise.reject(new ApiError("conflict", 409, false))
+        : Promise.resolve(registryDetail);
       if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
       if (operationId === "getChain") return Promise.resolve(sepoliaChain);
       if (operationId === "listRegistries") return Promise.resolve({ registries: [] });
@@ -104,6 +107,7 @@ describe("RegistryWizard", () => {
     act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
     await act(async () => query<HTMLButtonElement>(view.container, '[aria-label="Storage size"] button:nth-child(3)').click());
+    await act(async () => query<HTMLButtonElement>(view.container, '[aria-label="Storage duration"] button:nth-child(3)').click());
     await flush(300);
     await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-storage-continue"]').click());
     await flush();
@@ -111,6 +115,12 @@ describe("RegistryWizard", () => {
     act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
     expect(view.container.querySelector('[aria-label="Storage size"] button:nth-child(3)')?.getAttribute("aria-pressed")).toBe("true");
+    expect(view.container.querySelector('[aria-label="Storage duration"] button:nth-child(3)')?.getAttribute("aria-pressed")).toBe("true");
+    await flush(300);
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-storage-continue"]').click());
+    expect(call).toHaveBeenLastCalledWith("createRegistry", { body: {
+      slug: "team-docs", storage: { sizeBytes: 10737418240, durationDays: 90, redundancy: "medium" },
+    } });
   });
 
   it("ignores a stale quote after storage changes", async () => {
@@ -348,7 +358,7 @@ describe("RegistryWizard", () => {
       case "getChain":
           return Promise.resolve(sepoliaChain);
         case "listRegistries":
-          return Promise.resolve({ registries: [summary(42, "team-docs", "ready")] });
+          return Promise.resolve({ registries: [summary(42, "team-docs", "failed")] });
         default:
           return Promise.reject(new Error(`unexpected operation: ${operationId}`));
       }
@@ -368,6 +378,60 @@ describe("RegistryWizard", () => {
 
     expect(view.container.querySelector('[data-testid="wizard-name-step"]')).not.toBeNull();
     expect(view.container.querySelector('[data-testid="wizard-buy-step"]')).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("getRegistry", expect.anything());
+  });
+
+  it("explicitly resumes a failed registry in Activate with retry", async () => {
+    const call = vi.fn((operationId: string) => {
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "getRegistry") return Promise.resolve({
+        ...detail("failed"), lifecycle: { ...detail("failed").lifecycle, retryable: true },
+      });
+      if (operationId === "retryRegistry") return Promise.resolve(retryResult);
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const view = render(createElement(RegistryWizard, {
+      client: { call } as unknown as ApiClient, resumeRegistryId: 42, now: () => FRESH_NOW,
+    }));
+    cleanups.push(view.unmount);
+    await flush();
+    await flush();
+    expect(query(view.container, '[data-testid="wizard-buy-failed"]')).toBeTruthy();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-buy-retry"]').click());
+    expect(call).toHaveBeenCalledWith("retryRegistry", { pathParams: { registryId: 42 } });
+    expect(call).not.toHaveBeenCalledWith("listRegistries");
+  });
+
+  it("blocks funding until a resumed quote refresh succeeds after retry", async () => {
+    let rejectQuote: ((error: Error) => void) | undefined;
+    let quoteCalls = 0;
+    const call = vi.fn((operationId: string) => {
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "getRegistry") return Promise.resolve(detail("awaiting_funds"));
+      if (operationId === "getRegistryQuote") return ++quoteCalls === 1
+        ? new Promise<typeof registryQuote>((_resolve, reject) => { rejectQuote = reject; })
+        : Promise.resolve(registryQuote);
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const fake = new FakeWalletProvider({ address: FUNDING, chainId: 11155111n });
+    const view = render(createElement(RegistryWizard, {
+      client: { call } as unknown as ApiClient, provider: fake,
+      resumeRegistryId: 42, now: () => FRESH_NOW,
+    }));
+    cleanups.push(view.unmount);
+    await flush();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-wallet-connect"]').click());
+    expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
+    await act(async () => rejectQuote?.(new Error("unavailable")));
+    expect(query(view.container, '[data-testid="wizard-resume-quote-error"]')).toBeTruthy();
+    expect(view.container.querySelector('[data-testid="wizard-fund-send"]')).toBeNull();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-resume-quote-retry"]').click());
+    await flush();
+    expect(quoteCalls).toBe(2);
+    expect(query<HTMLButtonElement>(view.container, '[data-testid="wizard-fund-send"]').disabled).toBe(false);
+    expect(fake.sent).toHaveLength(0);
   });
 
   it("offers an explicit choice when multiple registries are resumable", async () => {

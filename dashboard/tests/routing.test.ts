@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { parseRoute, registryIdForRoute } from "../lib/routing";
+import { parseResumeRegistryId, parseRoute, registryIdForRoute } from "../lib/routing";
+
+describe("parseResumeRegistryId", () => {
+  it("accepts positive safe integer query values", () => {
+    expect(parseResumeRegistryId("?resume=42")).toBe(42);
+    expect(parseResumeRegistryId("?other=1&resume=9007199254740991")).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each(["", "?resume=", "?resume=0", "?resume=-1", "?resume=1.5", "?resume=1e2", "?resume=9007199254740992", "?resume=abc"])(
+    "rejects invalid resume query %s", (search) => {
+      expect(parseResumeRegistryId(search)).toBeUndefined();
+    },
+  );
+});
 
 describe("parseRoute", () => {
   it("parses each approved route exactly", () => {

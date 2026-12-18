@@ -8,7 +8,7 @@ import { RegistryWizard } from "../components/wizard/RegistryWizard";
 import { Button } from "../components/ui/Button";
 import { Callout } from "../components/ui/Callout";
 import { AuthSessionVerificationError, getDefaultAuthGateway } from "../lib/auth";
-import { parseRoute } from "../lib/routing";
+import { parseResumeRegistryId, parseRoute } from "../lib/routing";
 import type { Route } from "../lib/routing";
 import { serializeSessionTransition } from "../lib/session-transitions";
 import { attachRegistryPoller } from "../lib/stores/registry-lifecycle";
@@ -118,9 +118,7 @@ export default function Home() {
     const token = captureInviteTokenAtRouteBoundary();
     if (token !== null) setAcceptToken(token);
     setRoute(parseRoute(window.location.pathname));
-    const resume = new URLSearchParams(window.location.search).get("resume");
-    const id = resume && /^\d+$/.test(resume) ? Number(resume) : NaN;
-    setResumeRegistryId(Number.isSafeInteger(id) && id > 0 ? id : undefined);
+    setResumeRegistryId(parseResumeRegistryId(window.location.search));
   }, []);
 
   useEffect(() => {
@@ -133,9 +131,7 @@ export default function Home() {
         setAcceptToken(null);
       }
       setRoute(parseRoute(window.location.pathname));
-    const resume = new URLSearchParams(window.location.search).get("resume");
-    const id = resume && /^\d+$/.test(resume) ? Number(resume) : NaN;
-    setResumeRegistryId(Number.isSafeInteger(id) && id > 0 ? id : undefined);
+      setResumeRegistryId(parseResumeRegistryId(window.location.search));
     };
     sync();
     window.addEventListener("popstate", sync);

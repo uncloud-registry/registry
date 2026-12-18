@@ -26,6 +26,14 @@ const REGISTRY_SECTION_PATTERN = /^\/registries\/([^/]*)\/([^/]*)$/;
 const REGISTRY_REPOSITORY_PATTERN = /^\/registries\/([^/]*)\/repositories\/(.+)$/;
 const REPOSITORY_SEGMENT = /^[a-z0-9][a-z0-9._-]*$/;
 
+/** Parses the optional wizard resume id from a location search string. */
+export function parseResumeRegistryId(search: string): number | undefined {
+  const raw = new URLSearchParams(search).get("resume");
+  if (raw === null || !/^\d+$/.test(raw)) return undefined;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
+
 /**
  * Service surfaces that coexist on the origin but are never dashboard routes.
  * Kept explicit so the exclusion is documented rather than incidental.
