@@ -144,12 +144,17 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   const [resumeStatus, setResumeStatus] = useState<ResumeStatus>("loading");
   const [resumeCandidates, setResumeCandidates] = useState<RegistrySummary[]>([]);
 
+  const resumeAttempt = useRef(0);
   const resumeRegistry = useCallback(
     async (id: number, explicit = false) => {
+      // A newer resume supersedes this one; stale responses must not set the
+      // registry, funding address or quote.
+      const attempt = ++resumeAttempt.current;
       try {
         const detail = await activeClient.call("getRegistry", {
           pathParams: { registryId: id },
         });
+        if (attempt !== resumeAttempt.current) return;
         const target = explicit && detail.lifecycle.state === "failed"
           ? "progress" : resumeTargetForState(detail.lifecycle.state);
         if (target === null) {
@@ -165,13 +170,13 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
           setResumeQuoteLoading(true);
           setResumeQuoteError(false);
           void activeClient.call("getRegistryQuote", { pathParams: { registryId: id } })
-            .then(setQuote)
-            .catch(() => setResumeQuoteError(true))
-            .finally(() => setResumeQuoteLoading(false));
+            .then((next) => { if (attempt === resumeAttempt.current) setQuote(next); })
+            .catch(() => { if (attempt === resumeAttempt.current) setResumeQuoteError(true); })
+            .finally(() => { if (attempt === resumeAttempt.current) setResumeQuoteLoading(false); });
         }
         setResumeStatus("single");
       } catch {
-        setResumeStatus("none");
+        if (attempt === resumeAttempt.current) setResumeStatus("none");
       }
     },
     [activeClient],
@@ -240,6 +245,7 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
 
   const handleRefreshQuote = useCallback(async () => {
     if (registryId === null) return;
+    const attempt = resumeAttempt.current;
     setQuoteLoading(true);
     setQuoteError(null);
     setResumeQuoteLoading(true);
@@ -249,13 +255,17 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       const next = await activeClient.call("getRegistryQuote", {
         pathParams: { registryId },
       });
+      if (attempt !== resumeAttempt.current) return;
       setQuote(next);
     } catch {
+      if (attempt !== resumeAttempt.current) return;
       setQuoteError("We couldn't refresh the quote. Try again.");
       setResumeQuoteError(true);
     } finally {
-      setQuoteLoading(false);
-      setResumeQuoteLoading(false);
+      if (attempt === resumeAttempt.current) {
+        setQuoteLoading(false);
+        setResumeQuoteLoading(false);
+      }
     }
   }, [activeClient, registryId]);
 
@@ -347,5 +357,5 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       );
   }
   })();
-  return <div className={styles.page}><header className={styles.header}><a href="/registries" onClick={event => { if (onNavigate) { event.preventDefault(); onNavigate("/registries"); } }}>← Exit setup</a><span>New registry</span></header><main className={styles.content}><nav className={styles.steps} aria-label="Setup progress">{["Name", "Storage", "Fund", "Activate"].map((label, index) => <span key={label} aria-current={index === ["name", "storage", "fund", "progress"].indexOf(step) ? "step" : undefined}>{label}</span>)}</nav>{stepContent}</main></div>;
+  return <div className={styles.page}><header className={styles.header}><a href="/registries" onClick={event => { if (onNavigate) { event.preventDefault(); onNavigate("/registries"); } }}>← Exit setup</a><span>New registry</span></header><div className={styles.content}><nav className={styles.steps} aria-label="Setup progress">{["Name", "Storage", "Fund", "Activate"].map((label, index) => <span key={label} aria-current={index === ["name", "storage", "fund", "progress"].indexOf(step) ? "step" : undefined}>{label}</span>)}</nav>{stepContent}</div></div>;
 }

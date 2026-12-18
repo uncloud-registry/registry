@@ -381,6 +381,37 @@ describe("RegistryWizard", () => {
     expect(call).not.toHaveBeenCalledWith("getRegistry", expect.anything());
   });
 
+  it("ignores a superseded resume that resolves after the current one", async () => {
+    const OTHER_FUNDING = "0x1111111111111111111111111111111111111111";
+    let resolveFirst: ((value: ReturnType<typeof detail>) => void) | undefined;
+    const call = vi.fn((operationId: string, options?: { pathParams?: { registryId?: number } }) => {
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "getRegistryQuote") return Promise.resolve(registryQuote);
+      if (operationId === "getRegistry") {
+        if (options?.pathParams?.registryId === 42) return new Promise((resolve) => { resolveFirst = resolve; });
+        const other = detail("awaiting_funds", 43);
+        return Promise.resolve({ ...other, registry: { ...other.registry, fundingAddress: OTHER_FUNDING } });
+      }
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const props = { client: { call } as unknown as ApiClient, now: () => FRESH_NOW,
+      provider: new FakeWalletProvider({ address: "0x2222222222222222222222222222222222222222", chainId: 11155111n }) };
+    const view = render(createElement(RegistryWizard, { ...props, resumeRegistryId: 42 }));
+    cleanups.push(view.unmount);
+    await flush();
+    view.rerender(createElement(RegistryWizard, { ...props, resumeRegistryId: 43 }));
+    await flush();
+    await flush();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-wallet-connect"]').click());
+    await flush();
+    expect(view.container.textContent).toContain(OTHER_FUNDING);
+    await act(async () => resolveFirst?.(detail("awaiting_funds", 42)));
+    await flush();
+    expect(view.container.textContent).toContain(OTHER_FUNDING);
+    expect(view.container.textContent).not.toContain(FUNDING);
+  });
+
   it("explicitly resumes a failed registry in Activate with retry", async () => {
     const call = vi.fn((operationId: string) => {
       if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
