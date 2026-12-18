@@ -74,10 +74,10 @@ test("dedicated selection is visible but frozen by the contract without requests
 
 test("storage stamps render active, expiring, and expired status with the worst banner", async ({ page }) => {
   await installCommon(page);
-  const stamps: StampList = { ...stampList, stamps: stampList.stamps.map((stamp, index) => ({ ...stamp, status: index === 0 ? "active" : "expiring", expiresInSeconds: index === 0 ? 30 * 86400 : 3 * 86400, estimatedExpiryAt: futureIso(index === 0 ? 30 : 3) })) };
+  const stamps: StampList = { ...stampList, stamps: stampList.stamps.map((stamp, index) => ({ ...stamp, status: index === 0 ? "active" : "expiring", utilizationBps: index === 0 ? 0 : 10000, expiresInSeconds: index === 0 ? 30 * 86400 : 3 * 86400, estimatedExpiryAt: futureIso(index === 0 ? 30 : 3) })) };
   stamps.stamps.push({ ...stamps.stamps[1], batchId: `${dedicatedBatchId.slice(0, 63)}e`, status: "expired", expiresInSeconds: 0, estimatedExpiryAt: new Date().toISOString() });
   await page.route("**/api/v1/registries/42/stamps", (route) => json(route, 200, stamps)); await page.route("**/api/v1/registries/42/repos", (route) => json(route, 200, repositoryList));
-  await page.goto(`/registries/${registryId}/storage/`); await expect(page.locator('[data-stamp-status="active"]')).toBeVisible(); await expect(page.locator('[data-stamp-status="expiring"]')).toBeVisible(); await expect(page.locator('[data-stamp-status="expired"]')).toBeVisible(); await expect(page.getByTestId("storage-banner")).toContainText("expired");
+  await page.goto(`/registries/${registryId}/storage/`); await expect(page.locator('[data-stamp-status="active"]')).toBeVisible(); await expect(page.locator('[data-stamp-status="expiring"]')).toBeVisible(); await expect(page.locator('[data-stamp-status="expired"]')).toBeVisible(); await expect(page.getByTestId("stamp-table").locator("progress")).toHaveCount(3); await expect(page.locator('[data-stamp-status="active"] progress')).toHaveAttribute("value", "0"); await expect(page.locator('[data-stamp-status="expiring"] progress')).toHaveAttribute("value", "100"); await expect(page.locator('[data-stamp-status="expired"]')).toContainText("expired"); await expect(page.getByTestId("storage-banner")).toContainText("expired");
 });
 
 test("successful top-up uses canonical days, wallet sends, and reaches terminal success", async ({ page }) => {

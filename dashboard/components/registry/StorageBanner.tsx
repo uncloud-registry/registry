@@ -31,7 +31,7 @@ export function StorageBanner({ registryId, client, onTopUp, refreshKey = 0 }: S
       api.call("listMembers", { pathParams: { registryId }, signal: controller.signal }),
     ])
       .then(([result, members]) => {
-        if (result.registryId !== registryId || members.registryId !== registryId) return;
+        if (controller.signal.aborted || result.registryId !== registryId || members.registryId !== registryId) return;
         setStamp(selectWorstStamp(result.stamps));
         setCanTopUp(members.members.find((member) => member.userId === userId)?.capabilities.canTopUp ?? false);
       })

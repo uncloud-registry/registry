@@ -9,6 +9,7 @@ import { useSessionStore } from "../lib/stores/session";
 import { useWalletStore } from "../lib/stores/wallet";
 import { FakeWalletProvider } from "../lib/wallet/fake";
 import { TopUpDialog } from "../components/storage/TopUpDialog";
+import { StampTable } from "../components/storage/StampTable";
 import { formatStampUtilization, selectWorstStamp, stampExpiryCopy } from "../lib/storage";
 import { createTopUpActivationLock } from "../lib/top-up-lock";
 import { clearTopUpAttempts, saveTopUpAttempt, topUpAttemptKey } from "../lib/top-up-attempt";
@@ -19,6 +20,29 @@ function clientFor(values: Record<string, unknown>): ApiClient { return { call: 
 afterEach(() => { document.body.innerHTML = ""; clearTopUpAttempts(); useSessionStore.getState().reset(); useWalletStore.getState().disconnect(); });
 
 describe("repositories and storage helpers", () => {
+  it("renders batch cards with clamped capacity, expiry, status, and authorized top-up", async () => {
+    const onTopUp = vi.fn();
+    const zero = { ...stampList.stamps[0], utilizationBps: 0 };
+    const full = { ...stampList.stamps[1], utilizationBps: 10000, status: "expired" as const, expiresInSeconds: 0 };
+    const client = clientFor({ listStamps: { ...stampList, stamps: [zero, full] } });
+    const view = render(createElement(StampTable, { registryId: 42, client, canTopUp: true, onTopUp }));
+    await flush();
+    const cards = view.container.querySelectorAll('[data-testid="stamp-table"] [data-stamp-status]');
+    expect(cards).toHaveLength(2);
+    expect(cards[0].querySelector("progress")?.value).toBe(0);
+    expect(cards[1].querySelector("progress")?.value).toBe(100);
+    expect(cards[0].textContent).toContain(zero.batchId);
+    expect(cards[1].textContent).toContain("expired");
+    expect(cards[1].textContent).toContain(full.estimatedExpiryAt);
+    await act(async () => { (query(cards[1] as HTMLElement, "button") as HTMLButtonElement).click(); });
+    expect(onTopUp).toHaveBeenCalledWith(full);
+    view.unmount();
+
+    const reader = render(createElement(StampTable, { registryId: 42, client, canTopUp: false, onTopUp }));
+    await flush();
+    expect(reader.container.querySelectorAll("button")).toHaveLength(0);
+    reader.unmount();
+  });
   it("filters repository rows and navigates slash-containing names with server push times", async () => {
     const navigate = vi.fn();
     const pushed = { ...repositoryList.repositories[0], name: "org/app" };
