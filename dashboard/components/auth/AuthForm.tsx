@@ -3,8 +3,9 @@
 import { useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { AuthRequestError, AuthSessionVerificationError } from "../../lib/auth";
+import styles from "./AuthForm.module.css";
+import { Banner } from "../ui/Banner";
 import { Button } from "../ui/Button";
-import { Callout } from "../ui/Callout";
 import { ErrorSummary } from "../ui/ErrorSummary";
 import { TextField } from "../ui/TextField";
 
@@ -113,64 +114,64 @@ export function AuthForm({ mode, onSubmit, onNavigate, notice }: AuthFormProps) 
   const switchLabel = isLogin ? "Create an account" : "Sign in";
 
   return (
-    <section className="auth-card" aria-labelledby={`${mode}-heading`}>
-      {notice ? (
-        <Callout tone="warning" testId="auth-notice">
-          {notice}
-        </Callout>
-      ) : null}
-      <h1 id={`${mode}-heading`}>{isLogin ? "Sign in" : "Create an account"}</h1>
-      <p className="auth-lede">
-        {isLogin
-          ? "Sign in with your email address and password."
-          : "Create an account with your email address and a password."}
-      </p>
-      <ErrorSummary id={summaryId} message={formError} focusKey={focusKey} />
-      <form data-testid="auth-form" data-mode={mode} onSubmit={handleSubmit} noValidate>
-        <TextField
-          ref={emailRef}
-          id={emailId}
-          label="Email"
-          type="email"
-          name="email"
-          autoComplete={isLogin ? "username" : "email"}
-          required
-          error={fieldErrors.email}
-        />
-        <TextField
-          ref={passwordRef}
-          id={passwordId}
-          label="Password"
-          type="password"
-          name="password"
-          autoComplete={isLogin ? "current-password" : "new-password"}
-          required
-          error={fieldErrors.password}
-          hint={isLogin ? undefined : `Use at least ${MIN_PASSWORD_LENGTH} characters.`}
-        />
-        <Button type="submit" data-testid="auth-submit" disabled={pending} aria-busy={pending}>
-          {pending
-            ? isLogin
-              ? "Signing in…"
-              : "Creating account…"
-            : isLogin
-              ? "Sign in"
-              : "Create account"}
-        </Button>
-      </form>
-      <p className="auth-switch">
-        {isLogin ? "Need an account? " : "Already registered? "}
-        <a
-          href={switchPath}
-          data-testid="auth-switch"
-          onClick={(event) => {
-            event.preventDefault();
-            onNavigate(switchPath);
-          }}
-        >
-          {switchLabel}
-        </a>
-      </p>
-    </section>
+    <div className={styles.page}>
+      <section className={styles.card} aria-labelledby={`${mode}-heading`}>
+        {notice ? (
+          <div data-testid="auth-notice"><Banner tone="warning">{notice}</Banner></div>
+        ) : null}
+        <h1 id={`${mode}-heading`}>{isLogin ? "Sign in" : "Create an account"}</h1>
+        <p className={styles.lede}>
+          {isLogin
+            ? "Sign in with your email address and password."
+            : "Create an account with your email address and a password."}
+        </p>
+        <ErrorSummary id={summaryId} message={formError} focusKey={focusKey} />
+        <form data-testid="auth-form" data-mode={mode} onSubmit={handleSubmit} noValidate>
+          <TextField
+            ref={emailRef}
+            id={emailId}
+            label="Email"
+            type="email"
+            name="email"
+            autoComplete={isLogin ? "username" : "email"}
+            required
+            error={fieldErrors.email}
+          />
+          <TextField
+            ref={passwordRef}
+            id={passwordId}
+            label="Password"
+            type="password"
+            name="password"
+            autoComplete={isLogin ? "current-password" : "new-password"}
+            required
+            error={fieldErrors.password}
+            hint={isLogin ? undefined : `Use at least ${MIN_PASSWORD_LENGTH} characters.`}
+          />
+          <Button type="submit" data-testid="auth-submit" disabled={pending} aria-busy={pending}>
+            {pending
+              ? isLogin
+                ? "Signing in…"
+                : "Creating account…"
+              : isLogin
+                ? "Sign in"
+                : "Create account"}
+          </Button>
+        </form>
+        <p className={styles.switch}>
+          {isLogin ? "Need an account? " : "Already registered? "}
+          <a
+            href={switchPath}
+            data-testid="auth-switch"
+            onClick={(event) => {
+              event.preventDefault();
+              onNavigate(switchPath);
+            }}
+          >
+            {switchLabel}
+          </a>
+        </p>
+      </section>
+    </div>
   );
 }

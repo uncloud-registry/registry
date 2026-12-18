@@ -37,6 +37,9 @@ describe("AuthForm static markup", () => {
   it("renders a labeled, password-manager-compatible login form", () => {
     const markup = authMarkup("login");
 
+    expect(markup).toContain('aria-labelledby="login-heading"');
+    expect(markup).toContain('id="login-heading"');
+    expect(markup).not.toContain('class="auth-card"');
     expect(markup).toContain('data-testid="auth-form"');
     expect(markup).toContain('data-mode="login"');
 
@@ -59,6 +62,7 @@ describe("AuthForm static markup", () => {
   it("renders a labeled registration form that opts into new-password autofill", () => {
     const markup = authMarkup("register");
 
+    expect(markup).toContain('aria-labelledby="register-heading"');
     expect(markup).toContain('data-mode="register"');
     expect(markup).toContain('<label for="register-email">Email</label>');
     expect(markup).toContain('<label for="register-password">Password</label>');

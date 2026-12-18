@@ -1,0 +1,22 @@
+.page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: var(--space-5);
+}
+
+.card {
+  width: min(100%, 440px);
+  padding: var(--space-5);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.lede { color: var(--color-text-muted); }
+.switch { margin-top: var(--space-4); }
+
+@media (max-width: 20rem) {
+  .page { padding: var(--space-3); }
+  .card { padding: var(--space-3); }
+}

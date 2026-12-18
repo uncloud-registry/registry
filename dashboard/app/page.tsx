@@ -370,6 +370,7 @@ export default function Home() {
   const shellRoute = route?.kind === "registries" || route?.kind === "registry-repositories" || route?.kind === "registry-repository" || route?.kind === "registry-members" || route?.kind === "registry-storage" || route?.kind === "registry-settings";
   const shellSection = route?.kind === "registry-repository" || route?.kind === "registry-repositories" ? "repositories" : route?.kind === "registry-members" ? "members" : route?.kind === "registry-storage" ? "storage" : route?.kind === "registry-settings" ? "settings" : undefined;
   const shellVisible = shellRoute && status === "authenticated";
+  const centeredRoute = route?.kind === "login" || route?.kind === "register" || route?.kind === "accept";
   const sessionState = <section className={shellVisible ? "visually-hidden" : undefined} data-testid="session-state" data-session-status={status}>
     {status === "authenticated" && user ? <span data-testid={shellVisible ? undefined : "session-user"}>{user.email}</span> : status === "loading" ? <span data-testid="session-loading">loading session</span> : <span data-testid="session-anonymous">anonymous</span>}
     {!shellVisible && (status === "authenticated" || logoutError === LOGOUT_UNKNOWN_MESSAGE) ? <Button variant="link" data-testid="session-logout" onClick={handleLogout} disabled={logoutPending} aria-busy={logoutPending}>{logoutPending ? "Signing out…" : logoutError === LOGOUT_UNKNOWN_MESSAGE ? "Try logging out again" : "Log out"}</Button> : null}
@@ -380,7 +381,7 @@ export default function Home() {
       <a className="skip-link" data-testid="skip-link" href="#main-content">
         Skip to main content
       </a>
-      {shellVisible ? <AppShell registryId={"registryId" in route! ? route.registryId : undefined} section={shellSection} onNavigate={navigate} onLogout={handleLogout} userEmail={user?.email} logoutPending={logoutPending} logoutUnknown={logoutError === LOGOUT_UNKNOWN_MESSAGE}>{sessionState}{content}</AppShell> : <main className={route?.kind === "registries-new" ? styles.wizardStandalone : styles.standalone} id="main-content" tabIndex={-1}>{route?.kind !== "registries-new" && <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>}{sessionState}{content}</main>}
+      {shellVisible ? <AppShell registryId={"registryId" in route! ? route.registryId : undefined} section={shellSection} onNavigate={navigate} onLogout={handleLogout} userEmail={user?.email} logoutPending={logoutPending} logoutUnknown={logoutError === LOGOUT_UNKNOWN_MESSAGE}>{sessionState}{content}</AppShell> : <main className={centeredRoute ? styles.authStandalone : route?.kind === "registries-new" ? styles.wizardStandalone : styles.standalone} id="main-content" tabIndex={-1}>{route?.kind !== "registries-new" && !centeredRoute && <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>}{sessionState}{content}</main>}
     </>
   );
 }

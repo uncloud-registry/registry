@@ -131,7 +131,12 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
 
   await navigate("/accept?token=top-secret-invite");
   await expect(page.getByTestId("route-accept")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Invitation accepted", exact: true })).toBeVisible();
+  expect(page.url()).not.toContain("top-secret-invite");
   await expect(page.locator("body")).not.toContainText("top-secret-invite");
+  expect(await page.content()).not.toContain("top-secret-invite");
+  expect(requests.join("\n")).not.toContain("top-secret-invite");
+  expect(consoleErrors.join("\n")).not.toContain("top-secret-invite");
 
   await navigate("/api/v1/session");
   await expect(page.getByTestId("route-not-found")).toBeVisible();

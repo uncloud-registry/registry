@@ -117,8 +117,8 @@ test("signs in with a safe return target, lists registries, and logs out", async
 
   await navigate(page, "/login?returnTo=%2Fregistries");
   await expect(page.getByTestId("auth-form")).toBeVisible();
-  await page.getByLabel("Email").fill("alice@example.com");
-  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByLabel("Email", { exact: true }).fill("alice@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("correct-horse-battery");
   await page.getByTestId("auth-submit").click();
 
   await expect(page.getByTestId("registry-list")).toBeVisible();
@@ -156,8 +156,8 @@ test("registers, establishes the mocked session, and lists registries", async ({
 
   await page.goto("/");
   await navigate(page, "/register");
-  await page.getByLabel("Email").fill("new@example.com");
-  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByLabel("Email", { exact: true }).fill("new@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("correct-horse-battery");
   await page.getByTestId("auth-submit").click();
 
   await expect(page.getByTestId("session-user")).toBeVisible();
@@ -184,8 +184,8 @@ test("shows one generic credential failure, focuses the summary, blocks duplicat
 
   await page.goto("/");
   await navigate(page, "/login");
-  await page.getByLabel("Email").fill("nobody@example.com");
-  await page.getByLabel("Password").fill(secret);
+  await page.getByLabel("Email", { exact: true }).fill("nobody@example.com");
+  await page.getByLabel("Password", { exact: true }).fill(secret);
 
   const submit = page.getByTestId("auth-submit");
   await submit.click();
@@ -232,8 +232,8 @@ test("redirects an expired session to login and returns to the requested route",
   expect(new URL(page.url()).pathname).toBe("/login");
   expect(new URL(page.url()).searchParams.get("returnTo")).toBe("/registries");
 
-  await page.getByLabel("Email").fill("alice@example.com");
-  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByLabel("Email", { exact: true }).fill("alice@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("correct-horse-battery");
   await page.getByTestId("auth-submit").click();
   await expect(page.getByTestId("registry-list")).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/registries");
@@ -326,8 +326,8 @@ test("refuses an unsafe return target and falls back to /registries", async ({ p
 
   await page.goto("/");
   await navigate(page, "/login?returnTo=https%3A%2F%2Fevil.example.com%2Fsteal");
-  await page.getByLabel("Email").fill("alice@example.com");
-  await page.getByLabel("Password").fill("correct-horse-battery");
+  await page.getByLabel("Email", { exact: true }).fill("alice@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("correct-horse-battery");
   await page.getByTestId("auth-submit").click();
 
   await expect(page.getByTestId("registry-list")).toBeVisible();
@@ -394,7 +394,7 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
   });
-  await expect(page.getByLabel("Email")).toBeVisible();
+  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
   await expect(page.getByTestId("auth-submit")).toBeVisible();
   const zoomLayout = await page.getByTestId("auth-form").evaluate((form) => {
     const bounds = form.getBoundingClientRect();
@@ -441,12 +441,12 @@ test("supports keyboard-only login, reduced motion, 200% zoom, and leaks no secr
   expect(browserZoomLayout.controls.every((control) => control.width > 0 && control.height > 0)).toBe(
     true,
   );
-  await page.getByLabel("Email").focus();
-  await expect(page.getByLabel("Email")).toBeFocused();
+  await page.getByLabel("Email", { exact: true }).focus();
+  await expect(page.getByLabel("Email", { exact: true })).toBeFocused();
   await browserZoom.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
   await browserZoom.detach();
 
-  await page.getByLabel("Email").focus();
+  await page.getByLabel("Email", { exact: true }).focus();
   await page.keyboard.type("alice@example.com");
   await page.keyboard.press("Tab");
   await page.keyboard.type(secret);

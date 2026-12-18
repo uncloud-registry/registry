@@ -144,7 +144,7 @@ test("populated tables, quote, dialogs, and 320 CSS-pixel reflow stay bounded", 
   const expectBounded = async () => {
     const metrics = await page.evaluate(() => {
       const documentWidth = document.documentElement.clientWidth;
-      const fixed = [...document.querySelectorAll<HTMLElement>("main, .registry-toolbar, .registry-card, .state-panel, .auth-card, .dialog, .wizard-quote-panel")]
+      const fixed = [...document.querySelectorAll<HTMLElement>("main, .registry-toolbar, .registry-card, .state-panel, [data-testid=auth-form], [data-testid=accept-invite], .dialog, .wizard-quote-panel")]
         .filter((node) => node.getBoundingClientRect().height > 0)
         .map((node) => ({ right: node.getBoundingClientRect().right, left: node.getBoundingClientRect().left }));
       const tables = [...document.querySelectorAll<HTMLElement>("[data-testid=member-table] table")].map((node) => ({

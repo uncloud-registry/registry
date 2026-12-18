@@ -114,6 +114,28 @@ describe("Home authentication flows", () => {
     expect(query(view.container, '[data-testid="route-registry-repository"]')).toBeTruthy();
   });
 
+  it("shows a standalone login card without the dashboard heading", async () => {
+    setDefaultClient(fakeClient(() => false));
+    window.history.replaceState({}, "", "/login");
+    const view = mount();
+    await flush();
+    expect(query(view.container, '[data-testid="route-login"] [data-testid="auth-form"]')).toBeTruthy();
+    expect(view.container.querySelector('[data-testid="smoke-heading"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="registry-shell"]')).toBeNull();
+  });
+
+  it("redacts an invite token before rendering the standalone accept card", async () => {
+    setDefaultClient(fakeClient(() => false));
+    const token = "top-secret-invite-token-12";
+    window.history.replaceState({}, "", `/accept?token=${token}`);
+    const view = mount();
+    await flush();
+    expect(query(view.container, '[data-testid="route-accept"] [data-testid="accept-invite"]')).toBeTruthy();
+    expect(window.location.href).not.toContain(token);
+    expect(view.container.innerHTML).not.toContain(token);
+    expect(view.container.querySelector('[data-testid="smoke-heading"]')).toBeNull();
+  });
+
   it("supports registry switcher keyboard navigation and dismissal", async () => {
     const twoRegistries = { ...registryList, registries: [...registryList.registries, { ...registryList.registries[0], id: 43, slug: "second" }] };
     setDefaultClient({ call: vi.fn(async (operation: string) => {
