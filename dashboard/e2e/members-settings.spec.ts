@@ -74,6 +74,23 @@ test("anonymous accept provides sign-in, preserves the token in memory, and acce
 
 test("settings exact body renders authoritative response", async ({ page }) => { await common(page); await memberList(page); let summary: RegistrySummary = registryDetail.registry; await page.route(`**/api/v1/registries/${id}`, async r => r.request().method() === "PATCH" ? (expect(await r.request().postDataJSON()).toEqual({ anonymousPull: !summary.anonymousPull }), summary = parseSchema("RegistrySummary", { ...summary, anonymousPull: !summary.anonymousPull }), json(r, 200, summary)) : json(r, 200, parseSchema("RegistryDetail", registryDetail))); await page.goto(`${base}/settings`); const toggle = page.getByLabel("Allow anonymous pulls"); await expect(page.getByTestId("registry-settings")).toBeVisible(); const before = await toggle.isChecked(); await toggle.click(); await expect(toggle).toHaveJSProperty("checked", !before); });
 
+test("settings details copy exact values and show an unconfigured ENS name", async ({ page }) => {
+  await common(page); await memberList(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const withoutEns = parseSchema("RegistryDetail", { ...registryDetail, registry: { ...registryDetail.registry, ensName: null } });
+  await page.route(`**/api/v1/registries/${id}`, r => json(r, 200, withoutEns));
+  await page.goto(`${base}/settings`);
+  const settings = page.getByTestId("registry-settings");
+  await expect(settings).toContainText("Not configured");
+  for (const [label, value] of [["Host", registryDetail.registry.host], ["ENS name", "Not configured"], ["Feed owner address", registryDetail.registry.feedOwnerAddress], ["Chain", mainnetChain.chainName]]) {
+    await settings.getByRole("button", { name: `Copy ${label}`, exact: true }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(value);
+  }
+  await page.setViewportSize({ width: 320, height: 720 });
+  const width = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, content: document.documentElement.scrollWidth }));
+  expect(width.content).toBeLessThanOrEqual(width.viewport + 1);
+});
+
 test("settings failure rolls back", async ({ page }) => { await common(page); await memberList(page); await page.route(`**/api/v1/registries/${id}`, r => r.request().method() === "PATCH" ? json(r, 403, forbidden()) : json(r, 200, parseSchema("RegistryDetail", registryDetail))); await page.goto(`${base}/settings`); await expect(page.getByTestId("registry-settings")).toBeVisible(); const toggle = page.getByLabel("Allow anonymous pulls"); const before = await toggle.isChecked(); await toggle.click(); await expect(page.getByTestId("registry-settings").getByRole("alert")).toContainText("restored"); expect(await toggle.isChecked()).toBe(before); });
 
 test("settings mismatched response identity rolls back as a failed confirmation", async ({ page }) => { await common(page); await memberList(page); await page.route(`**/api/v1/registries/${id}`, r => r.request().method() === "PATCH" ? json(r, 200, parseSchema("RegistrySummary", { ...registryDetail.registry, id: 43, anonymousPull: !registryDetail.registry.anonymousPull })) : json(r, 200, parseSchema("RegistryDetail", registryDetail))); await page.goto(`${base}/settings`); const toggle = page.getByLabel("Allow anonymous pulls"); await expect(toggle).toBeVisible(); const before = await toggle.isChecked(); await toggle.click(); await expect(page.getByTestId("registry-settings").getByRole("alert")).toContainText("restored"); expect(await toggle.isChecked()).toBe(before); });

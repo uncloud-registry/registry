@@ -1,0 +1,7 @@
+.details { display:grid;gap:var(--space-4); }
+.detailRow { display:flex;align-items:center;gap:var(--space-2);min-width:0; }
+.detailRow dl { flex:1;min-width:0; }
+.detailRow button { flex:none;padding:0;width:var(--control-compact); }
+.toggleLabel { display:flex;align-items:center;gap:var(--space-2); }
+.toggle { min-height:var(--control-default);accent-color:var(--color-accent); }
+.announcement { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%); }

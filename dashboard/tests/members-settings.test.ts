@@ -314,6 +314,7 @@ describe("members route", () => {
   it("rolls back and reports a mismatched settings identity", async () => {
     const client: ApiClient = { call: vi.fn(async (operation: string) => {
       if (operation === "getRegistry") return registryDetail;
+      if (operation === "getChain") return mainnetChain;
       if (operation === "listMembers") return memberList;
       if (operation === "updateRegistrySettings") return { ...registryDetail.registry, id: 43, anonymousPull: !registryDetail.registry.anonymousPull };
       throw new Error("unexpected operation");
@@ -326,6 +327,59 @@ describe("members route", () => {
     await act(async () => { toggle.click(); await Promise.resolve(); });
     expect(toggle.checked).toBe(previous);
     expect(view.container.textContent).toContain("server value was restored");
+    view.unmount();
+  });
+
+  it("shows copyable settings details, including an unconfigured ENS name", async () => {
+    const writeText = vi.fn(async (_value: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const withoutEns = { ...registryDetail, registry: { ...registryDetail.registry, ensName: null } };
+    const client: ApiClient = { call: vi.fn(async (operation: string) => {
+      if (operation === "getRegistry") return withoutEns;
+      if (operation === "getChain") return mainnetChain;
+      if (operation === "listMembers") return memberList;
+      throw new Error("unexpected operation");
+    }) } as unknown as ApiClient;
+    useSessionStore.setState({ status: "authenticated", user: authenticatedSession.user, csrfToken: authenticatedSession.csrfToken, endReason: null });
+    const view = render(createElement(RegistrySettings, { registryId: 42, client }));
+    await act(async () => { await Promise.resolve(); });
+    const rows = [...view.container.querySelectorAll("dl")];
+    expect(rows.map((row) => [row.querySelector("dt")?.textContent, row.querySelector("dd")?.textContent])).toEqual([
+      ["Host", registryDetail.registry.host], ["ENS name", "Not configured"],
+      ["Feed owner address", registryDetail.registry.feedOwnerAddress], ["Chain", mainnetChain.chainName],
+    ]);
+    for (const label of ["Host", "ENS name", "Feed owner address", "Chain"]) {
+      await act(async () => { query<HTMLButtonElement>(view.container, `[aria-label="Copy ${label}"]`).click(); await Promise.resolve(); });
+    }
+    expect(writeText.mock.calls).toEqual([
+      [registryDetail.registry.host], ["Not configured"], [registryDetail.registry.feedOwnerAddress], [mainnetChain.chainName],
+    ]);
+    view.unmount();
+  });
+
+  it("persists the anonymous-pull setting and restores it after a rejected update", async () => {
+    let rejectUpdate = false;
+    const call = vi.fn(async (operation: string, options?: { body?: { anonymousPull: boolean } }) => {
+      if (operation === "getRegistry") return registryDetail;
+      if (operation === "getChain") return mainnetChain;
+      if (operation === "listMembers") return memberList;
+      if (operation === "updateRegistrySettings") {
+        if (rejectUpdate) throw new ApiError("csrf_invalid", 403, false);
+        return { ...registryDetail.registry, anonymousPull: options!.body!.anonymousPull };
+      }
+      throw new Error("unexpected operation");
+    });
+    useSessionStore.setState({ status: "authenticated", user: authenticatedSession.user, csrfToken: authenticatedSession.csrfToken, endReason: null });
+    const view = render(createElement(RegistrySettings, { registryId: 42, client: { call } as unknown as ApiClient }));
+    await act(async () => { await Promise.resolve(); });
+    const toggle = query<HTMLInputElement>(view.container, "input[type=checkbox]");
+    await act(async () => { toggle.click(); await Promise.resolve(); });
+    expect(toggle.checked).toBe(false);
+    expect(call).toHaveBeenCalledWith("updateRegistrySettings", { pathParams: { registryId: 42 }, body: { anonymousPull: false } });
+    rejectUpdate = true;
+    await act(async () => { toggle.click(); await Promise.resolve(); });
+    expect(toggle.checked).toBe(false);
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toContain("restored");
     view.unmount();
   });
 });
