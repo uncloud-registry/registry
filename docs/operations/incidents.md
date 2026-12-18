@@ -233,6 +233,38 @@ which material was exposed and which rotations ran.
 
 ---
 
+## 7. Registry activation fails on storage purchase gas
+
+**Signals**
+
+- The registry is `failed` (retryable) and the dashboard's Activate step or
+  `GET /api/v1/registries/{id}` shows `failureReason` `storage purchase needs
+  more gas than the quote allowed` or `storage purchase gas could not be
+  estimated`.
+- Control-plane log: `registry lifecycle worker: registry <id>: createBatch
+  gas estimate failed: ...` (the raw RPC cause is only in the log).
+- Dedicated-repository creation or top-up answers `503 chain_unavailable`.
+
+**Response**
+
+1. Scope: nothing was broadcast. The worker estimates `createBatch` from the
+   registry key after the BZZ approval and refuses before signing, so no gas
+   was spent on a doomed transaction; the approval (if confirmed) is reused.
+2. *Could not be estimated*: check the chain RPC and the PostageStamp
+   contract (paused, price oracle, allowance) and retry the registry from the
+   dashboard (Retry) or `POST /api/v1/registries/{id}/retry`.
+3. *Needs more gas than the quote allowed*: the estimate plus margin exceeds
+   the fixed budget `createBatchGasLimit` (`topUpGasLimit` for top-ups) in
+   `internal/controlplane/lifecycle.go`. Retrying re-quotes but keeps the same
+   budget, so it fails again. Raise the budget in code and redeploy; quotes
+   then ask for more native gas, so the registry key may need extra native
+   funds before the retry (`fundedForQuote` waits until it holds them).
+
+**Verify/close:** the registry reaches `ready`, the `createBatch` receipt has
+status 1, and its `gasUsed` is below the gas limit sent.
+
+---
+
 ## Post-incident discipline
 
 - Record: date, signals, scope, backup labels used, commands run, verify

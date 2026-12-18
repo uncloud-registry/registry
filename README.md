@@ -20,7 +20,7 @@ This repo currently supports:
 - in-memory mode for local testing
 - chunk gateway mode (chunk GET/PUT plus the control-plane stamp API) for real object/document reads and feed publication
 - static or ENS-backed registry-owner resolution
-- a server-rendered dashboard for registry creation, settings, collaborator invites, and invite acceptance
+- an embedded single-page dashboard for creating and funding registries, browsing repositories and tags, storage top-ups, members, invites, and settings
 
 ## Architecture at a glance
 
@@ -566,8 +566,8 @@ The control plane is a separate binary. It manages:
 - Docker token issuance
 - publication of auth and stamp policy topics
 - an embedded SPA dashboard at `/login`, `/register`, `/registries`, and
-  `/accept` (with registry subroutes for repositories, members, storage, and
-  settings)
+  `/accept` (with registry subroutes for repositories, a page per
+  repository, members, storage, and settings)
 
 Local SQLite mode:
 
@@ -606,27 +606,42 @@ The control plane includes an embedded SPA dashboard:
 - `/registries`
 - `/registries/new`
 - `/registries/{id}/{repositories,members,storage,settings}`
+- `/registries/{id}/repositories/{repository}` (slash-separated names such as `org/app`)
 - `/accept`
 
-The registry detail page is the main settings surface. It includes:
+Pages:
 
-- registry overview and ENS setup instructions
-- current auth policy document
-- current stamp policy document
-- editable default stamp and anonymous-pull settings
-- JSON editors for auth and stamp policy publication
-- collaborator list
-- pending invites with shareable accept links and a copy action
+- **Registries**: every registry you belong to, with its state, host and
+  repository count. A registry switcher in the top bar moves between them.
+- **New registry** (`/registries/new`), a full-screen four-step setup:
+  1. *Name*: the slug, with a live preview of the registry host
+     (`<slug>.<CONTROLPLANE_REGISTRY_DOMAIN>`) and ENS name when configured.
+  2. *Storage*: size, duration and redundancy, with a live storage quote.
+     The registry is created when you continue.
+  3. *Fund*: a browser wallet sends the quoted BZZ and native gas to the
+     registry key held by the control plane.
+  4. *Activate*: the control plane approves BZZ, buys the postage batch and
+     publishes the registry's policies; progress, a failure reason and Retry
+     are shown here. A setup left in progress can be resumed.
+- **Repositories**: name, tag count, last push time and storage mode, a
+  filter, and *New repository*. Each repository page lists its tags (digest,
+  size) beside a *Use this repository* panel with copyable `docker pull`,
+  `docker login` and `docker push` commands.
+- **Storage**: the registry's postage batches with time remaining, and *Top
+  up* paid from a browser wallet.
+- **Members**: members and roles (*Change role*), *Invite member*, and pending
+  invites. Without SMTP an invite returns a one-time manual accept link.
+- **Settings**: host, ENS name, feed owner address, chain, and the
+  anonymous-pull switch.
 
 The intended setup flow is:
 
-1. Create a registry in the UI.
-2. Review the generated ENS setup instructions on the registry detail page.
-3. Update the ENS address record for the chosen ENS name externally.
-4. Invite collaborators from the same page and share the accept link.
-5. Collaborators open the accept page, create an account, and accept the invite.
-6. Run the registry server in `ens` resolution mode.
-7. Push and pull using the registry host.
+1. Create and fund a registry with the *New registry* setup.
+2. If ENS resolution is used, point the registry's ENS name at the feed owner
+   address shown in *Settings* (externally).
+3. Invite collaborators from *Members* and share the accept link.
+4. Collaborators open the accept page, create an account, and accept the invite.
+5. Push and pull using the commands on a repository page.
 
 ## Operations
 

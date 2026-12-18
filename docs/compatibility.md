@@ -21,8 +21,11 @@ to the matrix before it can be called supported.
 The control-plane binary embeds the deterministic dashboard export produced by
 the pinned `dashboard/package-lock.json`. Only the approved SPA routes
 (`/login`, `/register`, `/registries`, `/registries/new`, `/registries/<positive
-id>/{repositories,members,storage,settings}`, and `/accept`, with at most one
-trailing slash) receive the shell. API, token, internal, health, metrics,
+id>/{repositories,members,storage,settings}`,
+`/registries/<positive id>/repositories/<repository name>` (lowercase
+slash-separated segments, no `..`), and `/accept`, with at most one
+trailing slash) receive the shell. Registry ids are bounded to
+9007199254740991, the largest id the browser can address. API, token, internal, health, metrics,
 unknown, malformed, and missing-static paths retain their own status and
 content type. Hashed `_next/static` assets are immutable-cacheable; shell HTML
 is `no-cache` and uses a self-only CSP with `nosniff`, frame denial, and a
@@ -357,6 +360,18 @@ same binary, is the only client.
   succeeded feed signer operation time; both remain null until a push commits.
   `GET /api/v1/registries/{id}/repos` declares 503 for storage read failures.
 - `GET /api/v1/registry-naming` exposes authenticated host/ENS suffix preview configuration.
+- `POST /api/v1/registries/{id}/repos` and
+  `POST /api/v1/registries/{id}/stamps/{batchId}/topup` declare
+  `503 chain_unavailable` (retryable) for chain and storage dependency
+  failures, including a postage gas estimate that fails or exceeds the quoted
+  gas budget. They previously fell back to `409 conflict`.
+- Registry lifecycle `failureReason` is a fixed string: `storage purchase
+  needs more gas than the quote allowed`, `storage purchase gas could not be
+  estimated`, or `registry operation failed` for every other failure.
+- Postage `createBatch` and `topUp` are sent with a gas limit estimated after
+  the BZZ approval plus the configured margin. Quotes price a gas budget
+  (600,000 for `createBatch`, 350,000 for `topUp`); a margined estimate above
+  the budget is refused before signing.
 
 - `POST /api/v1/registries` takes `slug`, optional `anonymousPull` and
   optional `storage {sizeBytes, durationDays, redundancy}`. `host` and
