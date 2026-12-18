@@ -65,6 +65,15 @@ function assetViolations(markup: string): string[] {
   return violations;
 }
 
+function inlineContentViolations(markup: string): string[] {
+  const violations: string[] = [];
+  for (const script of tags(markup, "script")) {
+    if (attribute(script, "src") === null) violations.push(`inline script: ${script}`);
+  }
+  if (tags(markup, "style").length > 0) violations.push("inline style");
+  return violations;
+}
+
 const relativeMutation = html.replace('src="/_next/', 'src="_next/');
 const nonNextRelativeMutation = html.replace(
   /<script src="\/_next\//,
@@ -84,6 +93,7 @@ test.describe("static export asset paths", () => {
       expect(assets.length, page.path).toBeGreaterThan(0);
       expect(assets.filter((url) => !url.startsWith("/_next/")), page.path).toEqual([]);
       expect(assetViolations(page.html), page.path).toEqual([]);
+      expect(inlineContentViolations(page.html), page.path).toEqual([]);
     }
   });
 
@@ -115,5 +125,10 @@ test.describe("static export asset paths", () => {
 
   test("requires at least one Next asset", () => {
     expect(assetViolations("<html><head></head><body></body></html>")).not.toEqual([]);
+  });
+
+  test("flags inline scripts and styles after export postprocessing", () => {
+    expect(inlineContentViolations(`${html}<script>bootstrap()</script>`)).not.toEqual([]);
+    expect(inlineContentViolations(`${html}<style>.app { color: red; }</style>`)).not.toEqual([]);
   });
 });

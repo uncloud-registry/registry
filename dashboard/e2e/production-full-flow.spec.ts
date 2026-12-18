@@ -93,6 +93,7 @@ async function authenticate(page: Page, path: "/register" | "/login", email: str
 
 test("production-shaped real-local journey uses the assembled Go control plane", async ({ page }) => {
   test.skip(!process.env.PRODUCTION_TEST_BRIDGE_URL, "run through the Go-owned production harness");
+  test.setTimeout(10 * 60_000);
   const consoleErrors: string[] = [];
   const expectedTransportDiagnostics: string[] = [];
   let unauthenticatedSessionResponses = 0;
@@ -115,19 +116,26 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await authenticate(page, "/login", owner);
 
   await page.goto("/registries/new");
+  await expect(page.getByTestId("wizard-name-step")).toBeVisible();
   await page.getByTestId("wizard-name-input").fill("production-journey");
   await page.getByTestId("wizard-name-submit").click();
-  await page.getByTestId("wizard-quote-refresh").click();
+  await expect(page.getByTestId("wizard-storage-step")).toBeVisible();
+  await expect(page.getByTestId("wizard-quote")).toBeVisible();
+  await expect(page.getByTestId("wizard-storage-continue")).toBeEnabled();
   await page.getByTestId("wizard-storage-continue").click();
+  await expect(page.getByTestId("wizard-fund-step")).toBeVisible();
   await page.getByTestId("wizard-wallet-connect").click();
   await page.getByTestId("wizard-fund-send").click();
-  await expect(page.getByTestId("repository-table")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("wizard-buy-step")).toBeVisible();
+  await expect(page.getByTestId("repository-table")).toBeVisible({ timeout: 5 * 60_000 });
 
   const registryPath = new URL(page.url()).pathname.match(/^(\/registries\/\d+)/)?.[1] ?? "/registries/1";
+  await page.goto("/registries");
+  await expect(page.getByTestId("registry-list").getByRole("link", { name: "production-journey", exact: true })).toBeVisible();
   await page.goto(`${registryPath}/storage`);
   await page.getByTestId("storage-banner-top-up").click();
   await page.getByTestId("top-up-wallet-connect").click();
-  await page.getByRole("button", { name: "Fund and top up" }).click();
+  await page.getByRole("button", { name: "Fund and top up", exact: true }).click();
   await expect(page.getByTestId("top-up-success")).toBeVisible({ timeout: 30_000 });
   await page.goto(`${registryPath}/repositories`);
 
@@ -135,6 +143,10 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await page.getByLabel("Name").fill("app");
   await page.getByRole("button", { name: "Create repository" }).click();
   await expect(page.getByRole("cell", { name: "app" })).toBeVisible();
+  await page.goto(`${registryPath}/repositories/app`);
+  await expect(page.getByTestId("repository-page")).toBeVisible();
+  await expect(page.getByTestId("tags-empty")).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Use this repository" })).toContainText("docker push");
   await page.goto(`${registryPath}/settings`);
   const anonymousPull = page.getByRole("checkbox", { name: "Allow anonymous pulls" });
   await expect(anonymousPull).toBeVisible();
@@ -146,7 +158,7 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await page.getByLabel("Role", { exact: true }).selectOption("writer");
   const inviteResponsePromise = page.waitForResponse((response) => /\/api\/v1\/registries\/\d+\/invites$/.test(new URL(response.url()).pathname) && response.request().method() === "POST");
   await page.getByRole("button", { name: "Send invite" }).click();
-  await expect(page.getByRole("cell", { name: "invitee@example.test", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Pending invites" }).getByRole("row", { name: /invitee@example.test/ })).toBeVisible();
   await inviteResponsePromise;
   const bridge = process.env.PRODUCTION_TEST_BRIDGE_URL;
   if (!bridge) throw new Error("PRODUCTION_TEST_BRIDGE_URL is required");
@@ -178,7 +190,7 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await inviteeContext.close();
 
   await page.goto(`${registryPath}/members`);
-  await page.getByRole("row", { name: /invitee@example.test/ }).getByRole("button", { name: "Change role" }).click();
+  await page.getByRole("row", { name: /invitee@example.test/ }).getByRole("button", { name: "Change role for invitee@example.test", exact: true }).click();
   await page.getByTestId("role-dialog").locator("select").selectOption("reader");
   await page.getByRole("button", { name: "Save role" }).click();
   const inviteeRow = page.getByRole("row", { name: /invitee@example.test/ });

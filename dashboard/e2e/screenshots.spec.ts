@@ -9,12 +9,17 @@ const screenshotPath = (name: string): string => {
   return path.pathname;
 };
 
-function observe(page: Page): { pageErrors: string[]; consoleErrors: string[] } {
+function observe(page: Page): { pageErrors: string[]; consoleErrors: string[]; externalRequests: string[] } {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
+  const externalRequests: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
-  return { pageErrors, consoleErrors };
+  page.on("request", (request) => {
+    const url = request.url();
+    if (!url.startsWith("data:") && !url.startsWith("blob:") && new URL(url).origin !== "http://127.0.0.1:4318") externalRequests.push(url);
+  });
+  return { pageErrors, consoleErrors, externalRequests };
 }
 
 async function assertScreenshotStateHasNoSecrets(page: Page): Promise<void> {
@@ -42,6 +47,62 @@ async function capture(page: Page, name: string): Promise<void> {
   await assertScreenshotStateHasNoSecrets(page);
   await page.screenshot({ path: screenshotPath(name), fullPage: true });
 }
+
+async function assertDocumentFits(page: Page, width: number): Promise<void> {
+  await expect(page.locator("html")).toHaveJSProperty("scrollWidth", width);
+}
+
+test("captures ready registries, slash repository, and wizard at three widths", async ({ page }) => {
+  const diagnostics = observe(page);
+  await installAuthenticated(page);
+  await page.route("**/api/v1/registries", (route) => body(route, 200, parsed("RegistryList", registries.registryList)));
+  await page.route("**/api/v1/registries/42", (route) => body(route, 200, parsed("RegistryDetail", registries.registryDetail)));
+  // RegistryShell loads chain, members and stamps for the storage banner.
+  await page.route("**/api/v1/chain", (route) => body(route, 200, parsed("Chain", chain.mainnetChain)));
+  await page.route("**/api/v1/registries/42/members", (route) => body(route, 200, parsed("MemberList", members.memberList)));
+  await page.route("**/api/v1/registries/42/stamps", (route) => body(route, 200, parsed("StampList", stamps.stampList)));
+  await page.goto("/");
+  for (const width of [1440, 1024, 768] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await navigate(page, "/registries");
+    await expect(page.getByTestId("registry-list")).toBeVisible();
+    await expect(page.getByTestId("registry-list").getByRole("link", { name: "team-docs", exact: true })).toBeVisible();
+    await expect(page.getByTestId("registry-list").getByRole("cell", { name: "3", exact: true })).toBeVisible();
+    await expect(page.getByTestId("registries-loading")).toHaveCount(0);
+    await assertDocumentFits(page, width);
+    await capture(page, `dashboard-registries-${width}.png`);
+
+    await navigate(page, "/registries/42/repositories/org/app");
+    await expect(page.getByTestId("repository-page")).toBeVisible();
+    await expect(page.getByRole("row", { name: /latest/ })).toBeVisible();
+    await expect(page.getByRole("complementary", { name: "Use this repository" })).toContainText("docker pull docs.example.com/org/app:latest");
+    await expect(page.getByTestId("repository-page")).toContainText("Last push: 17 Dec 2026, 11:00 UTC");
+    await expect(page.getByTestId("tags-loading")).toHaveCount(0);
+    await assertDocumentFits(page, width);
+    await capture(page, `dashboard-repository-${width}.png`);
+
+    await navigate(page, "/registries/new");
+    await expect(page.getByTestId("wizard-name-input")).toBeVisible();
+    await page.getByTestId("wizard-name-input").fill("team-docs");
+    await page.getByTestId("wizard-name-submit").click();
+    await expect(page.getByTestId("wizard-storage-step")).toBeVisible();
+    await expect(page.getByTestId("wizard-quote")).toBeVisible();
+    await expect(page.getByTestId("wizard-storage-continue")).toBeEnabled();
+    await assertDocumentFits(page, width);
+    await capture(page, `dashboard-wizard-${width}.png`);
+  }
+  await page.setViewportSize({ width: 320, height: 720 });
+  await assertDocumentFits(page, 320);
+  await navigate(page, "/registries/42/repositories/org/app");
+  await expect(page.getByRole("row", { name: /latest/ })).toBeVisible();
+  await assertDocumentFits(page, 320);
+  await navigate(page, "/registries");
+  await expect(page.getByTestId("registry-list")).toBeVisible();
+  await assertDocumentFits(page, 320);
+  expect(diagnostics.pageErrors).toEqual([]);
+  expect(diagnostics.consoleErrors).toEqual([]);
+  expect(diagnostics.externalRequests).toEqual([]);
+});
 
 async function listState(page: Page, value: unknown, status = 200): Promise<void> {
   await installAuthenticated(page);
@@ -123,6 +184,7 @@ test("captures stable mocked registry states", async ({ page }) => {
   expect(expected503Diagnostics).toBe(1);
   expect(diagnostics.pageErrors).toEqual([]);
   expect(diagnostics.consoleErrors.filter((message) => message !== "Failed to load resource: the server responded with a status of 503 (Service Unavailable)")).toEqual([]);
+  expect(diagnostics.externalRequests).toEqual([]);
 });
 
 test("captures validated wrong-network and expired-quote states", async ({ page }) => {
@@ -143,6 +205,7 @@ test("captures validated wrong-network and expired-quote states", async ({ page 
   await capture(page, "phase5-quote-expired.png");
   expect(diagnostics.pageErrors).toEqual([]);
   expect(diagnostics.consoleErrors).toEqual([]);
+  expect(diagnostics.externalRequests).toEqual([]);
 });
 
 test("captures members dialog and mobile geometry from asserted states", async ({ page }) => {
@@ -152,8 +215,10 @@ test("captures members dialog and mobile geometry from asserted states", async (
   await page.route("**/api/v1/chain", (route) => body(route, 200, parsed("Chain", chain.mainnetChain)));
   await page.route("**/api/v1/registries/42/members", (route) => body(route, 200, parsed("MemberList", members.memberList)));
   await page.route("**/api/v1/registries/42/stamps", (route) => body(route, 200, parsed("StampList", stamps.stampList)));
+  await page.route("**/api/v1/registries/42/invites", (route) => body(route, 200, parsed("PendingInviteList", members.pendingInviteList)));
   await page.goto("/");
   await navigate(page, "/registries/42/members");
+  await expect(page.getByRole("region", { name: "Pending invites" }).getByRole("row", { name: /carol@example.com/ })).toBeVisible();
   await page.getByRole("button", { name: "Invite member" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await capture(page, "phase5-members-dialog.png");
@@ -162,7 +227,9 @@ test("captures members dialog and mobile geometry from asserted states", async (
   await page.route("**/api/v1/registries", (route) => body(route, 200, parsed("RegistryList", registries.registryList)));
   await navigate(page, "/registries");
   await expect(page.getByTestId("registry-list")).toBeVisible();
+  await assertDocumentFits(page, 320);
   await capture(page, "phase5-mobile-320.png");
   expect(diagnostics.pageErrors).toEqual([]);
   expect(diagnostics.consoleErrors).toEqual([]);
+  expect(diagnostics.externalRequests).toEqual([]);
 });

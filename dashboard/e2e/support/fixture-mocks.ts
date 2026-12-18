@@ -25,7 +25,9 @@ export function parsed<K extends Parameters<typeof parseSchema>[0]>(schema: K, v
 
 export async function installAuthenticated(page: Page): Promise<void> {
   // Registered first so specs can override repository listings per registry.
-  await page.route("**/api/v1/registries/*/repos", (route) => body(route, 200, parsed("RepositoryList", repositories.repositoryList)));
+  const repositoryList = repositories.repositoryList as { registryId: number; repositories: Array<Record<string, unknown>> };
+  const orgApp = { ...repositoryList.repositories[0], name: "org/app", lastPushAt: "2026-12-17T11:00:00Z" };
+  await page.route("**/api/v1/registries/*/repos", (route) => body(route, 200, parsed("RepositoryList", { ...repositoryList, repositories: [...repositoryList.repositories, orgApp] })));
   await page.route(/\/api\/v1\/registries\/\d+\/repos\/.+\/tags(?:\?.*)?$/, (route) => body(route, 200, parsed("TagPage", { ...(repositories.tagPage as Record<string, unknown>), repository: decodeURI(new URL(route.request().url()).pathname.split("/repos/")[1].slice(0, -5)) })));
   await page.route(/\/api\/v1\/registries\/\d+\/invites$/, (route) => body(route, 200, parsed("PendingInviteList", { registryId: Number(new URL(route.request().url()).pathname.split("/")[4]), invites: [] })));
   await page.route("**/api/v1/registry-naming", (route) => body(route, 200, parsed("RegistryNaming", naming.withEns)));
