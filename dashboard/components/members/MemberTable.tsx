@@ -43,7 +43,7 @@ function MemberTableSession({ registryId, client, userId }: { readonly registryI
         const canManage = result.members.find((member) => member.userId === userId)?.capabilities.canManageMembers === true;
         if (canManage) { const inviteRequest = ++inviteSequence.current; void client.call("listInvites", { pathParams: { registryId }, signal: abort.signal }).then((listed) => {
           if (current === generation.current && !abort.signal.aborted && inviteRequest === inviteSequence.current && listed.registryId === registryId) setInvites(listed.invites.map(inviteRow));
-        }).catch(() => { if (current === generation.current && !abort.signal.aborted && inviteRequest === inviteSequence.current) setError("We couldn't load pending invites. Try again."); });
+        }).catch(() => { if (current === generation.current && !abort.signal.aborted && inviteRequest === inviteSequence.current) setError("We couldn't load pending invites. Reload the page to try again."); });
         }
       }
       setLoading(false);
