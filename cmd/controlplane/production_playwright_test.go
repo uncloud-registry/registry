@@ -261,7 +261,14 @@ func (b *productionBridge) validateWalletStep(to, value string, data *string) er
 	if b.step >= 4 {
 		return errors.New("unexpected extra wallet transaction")
 	}
-	if !strings.EqualFold(value, map[int]string{0: "0x0", 1: "0x1adb0", 2: "0x0", 3: "0x1adb0"}[b.step]) {
+	// Native amounts follow the server quote (gas budgets and fee-cap rules), so
+	// they are only required to be positive here; the browser spec asserts each
+	// equals the quote's nativeGasCost.
+	if b.step == 0 || b.step == 2 {
+		if !strings.EqualFold(value, "0x0") {
+			return fmt.Errorf("wallet transaction %d has unexpected value", b.step)
+		}
+	} else if v, ok := new(big.Int).SetString(strings.TrimPrefix(strings.ToLower(value), "0x"), 16); !ok || !strings.HasPrefix(strings.ToLower(value), "0x") || v.Sign() <= 0 {
 		return fmt.Errorf("wallet transaction %d has unexpected value", b.step)
 	}
 	switch b.step {

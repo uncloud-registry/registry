@@ -122,7 +122,11 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await expect(page.getByTestId("wizard-storage-step")).toBeVisible();
   await expect(page.getByTestId("wizard-quote")).toBeVisible();
   await expect(page.getByTestId("wizard-storage-continue")).toBeEnabled();
+  // Native funding must equal the server's authoritative quote, not a pinned
+  // number: gas budgets and fee-cap rules change the amount.
+  const createdResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/registries" && response.request().method() === "POST");
   await page.getByTestId("wizard-storage-continue").click();
+  const createdNative = BigInt(((await (await createdResponse).json()) as { quote: { nativeGasCost: string } }).quote.nativeGasCost);
   await expect(page.getByTestId("wizard-fund-step")).toBeVisible();
   await page.getByTestId("wizard-wallet-connect").click();
   await page.getByTestId("wizard-fund-send").click();
@@ -133,7 +137,9 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await page.goto("/registries");
   await expect(page.getByTestId("registry-list").getByRole("link", { name: "production-journey", exact: true })).toBeVisible();
   await page.goto(`${registryPath}/storage`);
+  const topUpQuoteResponse = page.waitForResponse((response) => /\/stamps\/[0-9a-f]+\/topup-quote/.test(new URL(response.url()).pathname));
   await page.getByTestId("storage-banner-top-up").click();
+  const topUpNative = BigInt(((await (await topUpQuoteResponse).json()) as { nativeGasCost: string }).nativeGasCost);
   await page.getByTestId("top-up-wallet-connect").click();
   await page.getByRole("button", { name: "Fund and top up", exact: true }).click();
   await expect(page.getByTestId("top-up-success")).toBeVisible({ timeout: 30_000 });
@@ -211,14 +217,14 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   expect(BigInt(`0x${transactions[0]?.data?.slice(-64)}`)).toBe(5_435_817_984_000n);
   const fundingAddress = `0x${transactions[0]?.data?.slice(34, 74)}`.toLowerCase();
   expect(transactions[1]?.to.toLowerCase()).toBe(fundingAddress);
-  expect(transactions[1]?.value).toBe("0x1adb0");
+  expect(BigInt(transactions[1]?.value ?? "0x0")).toBe(createdNative);
   expect(transactions[1]?.data).toBeUndefined();
   expect(transactions[2]?.to.toLowerCase()).toBe("0x00000000000000000000000000000000000000b1");
   expect(transactions[2]?.value).toBe("0x0");
   expect(transactions[2]?.data).toMatch(/^0xa9059cbb[0-9a-f]{128}$/i);
   expect(BigInt(`0x${transactions[2]?.data?.slice(-64)}`)).toBe(2_592_000n);
   expect(transactions[3]?.to.toLowerCase()).toBe(fundingAddress);
-  expect(transactions[3]?.value).toBe("0x1adb0");
+  expect(BigInt(transactions[3]?.value ?? "0x0")).toBe(topUpNative);
   expect(transactions[3]?.data).toBeUndefined();
   expect(unauthenticatedSessionResponses).toBe(4);
   expect(expectedTransportDiagnostics).toHaveLength(unauthenticatedSessionResponses);
