@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import { inviteAcceptResult, mainnetChain, memberList, registryList, repositoryList, stampList, tagPage } from "../lib/api/fixtures";
@@ -41,7 +41,7 @@ function sameOriginOnly(requests: string[]): string[] {
 
 test("bootstraps a mocked session and classifies only approved routes", async ({
   page,
-}) => {
+}, testInfo) => {
   const requests: string[] = [];
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -133,6 +133,15 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await expect(page.getByTestId("route-accept")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Invitation accepted", exact: true })).toBeVisible();
   expect(page.url()).not.toContain("top-secret-invite");
+  const redactedDocument = await page.evaluate(() => ({
+    html: document.documentElement.outerHTML,
+    text: document.body.innerText,
+  }));
+  expect(redactedDocument.html).not.toContain("top-secret-invite");
+  expect(redactedDocument.text).not.toContain("top-secret-invite");
+  const screenshotPath = testInfo.outputPath("accept-redacted.png");
+  await page.screenshot({ path: screenshotPath });
+  expect(existsSync(screenshotPath)).toBe(true);
   await expect(page.locator("body")).not.toContainText("top-secret-invite");
   expect(await page.content()).not.toContain("top-secret-invite");
   expect(requests.join("\n")).not.toContain("top-secret-invite");

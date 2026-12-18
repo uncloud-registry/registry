@@ -7,6 +7,7 @@ import { getDefaultClient, useSessionStore } from "../../lib/stores/session";
 import styles from "./AcceptInvite.module.css";
 import { Banner } from "../ui/Banner";
 import { Button } from "../ui/Button";
+import { Panel } from "../ui/Panel";
 
 const GENERIC_FAILURE = "This invitation can't be accepted. It may be invalid or expired.";
 const MIN_TOKEN_LENGTH = 16;
@@ -43,26 +44,26 @@ export function AcceptInvite({ token, client = getDefaultClient(), onConsumed }:
   }, [client, csrfToken, onConsumed, status, token, userId]);
   if (state === "loading" && status !== "anonymous" && token && token.length >= MIN_TOKEN_LENGTH) return (
     <div className={styles.page}>
-      <section className={styles.card} data-testid="accept-invite">
+      <Panel className={styles.card} data-testid="accept-invite">
         <p role="status">Checking invitation…</p>
-      </section>
+      </Panel>
     </div>
   );
   if (state === "success") return (
     <div className={styles.page}>
-      <section className={styles.card} data-testid="accept-invite" aria-labelledby="accept-heading">
+      <Panel className={styles.card} data-testid="accept-invite" aria-labelledby="accept-heading">
         <h2 id="accept-heading">Invitation accepted</h2>
         <p>You can now access the registry.</p>
-      </section>
+      </Panel>
     </div>
   );
   return (
     <div className={styles.page}>
-      <section className={styles.card} data-testid="accept-invite" aria-labelledby="accept-heading">
+      <Panel className={styles.card} data-testid="accept-invite" aria-labelledby="accept-heading">
         <h2 id="accept-heading">Invitation unavailable</h2>
         <Banner tone="danger">{status === "anonymous" ? "Sign in to accept this invitation." : GENERIC_FAILURE}</Banner>
         {status === "anonymous" ? <Button onClick={() => { window.history.pushState({}, "", "/login?returnTo=%2Faccept"); window.dispatchEvent(new PopStateEvent("popstate")); }}>Go to sign in</Button> : null}
-      </section>
+      </Panel>
     </div>
   );
 }

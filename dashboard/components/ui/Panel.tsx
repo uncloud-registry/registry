@@ -1,4 +1,6 @@
-import type { ReactNode } from "react";
+import type { ComponentPropsWithoutRef } from "react";
 import styles from "./Panel.module.css";
 
-export function Panel({ children }: { readonly children: ReactNode }) { return <section className={styles.panel}>{children}</section>; }
+export function Panel({ children, className, ...sectionProps }: ComponentPropsWithoutRef<"section">) {
+  return <section {...sectionProps} className={[styles.panel, className].filter(Boolean).join(" ")}>{children}</section>;
+}

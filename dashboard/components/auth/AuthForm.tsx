@@ -7,6 +7,7 @@ import styles from "./AuthForm.module.css";
 import { Banner } from "../ui/Banner";
 import { Button } from "../ui/Button";
 import { ErrorSummary } from "../ui/ErrorSummary";
+import { Panel } from "../ui/Panel";
 import { TextField } from "../ui/TextField";
 
 export interface Credentials {
@@ -115,7 +116,7 @@ export function AuthForm({ mode, onSubmit, onNavigate, notice }: AuthFormProps) 
 
   return (
     <div className={styles.page}>
-      <section className={styles.card} aria-labelledby={`${mode}-heading`}>
+      <Panel className={styles.card} aria-labelledby={`${mode}-heading`}>
         {notice ? (
           <div data-testid="auth-notice"><Banner tone="warning">{notice}</Banner></div>
         ) : null}
@@ -171,7 +172,7 @@ export function AuthForm({ mode, onSubmit, onNavigate, notice }: AuthFormProps) 
             {switchLabel}
           </a>
         </p>
-      </section>
+      </Panel>
     </div>
   );
 }
