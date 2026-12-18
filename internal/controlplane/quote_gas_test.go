@@ -131,6 +131,9 @@ func TestChainQuoteSourceQuoteWorksForUnapprovedOwner(t *testing.T) {
 	if q.CreateGas != createBatchGasLimit {
 		t.Fatalf("CreateGas = %d, want createBatchGasLimit %d", q.CreateGas, createBatchGasLimit)
 	}
+	if q.CreateGas != 600_000 {
+		t.Fatalf("CreateGas budget = %d, want 600000", q.CreateGas)
+	}
 	need := requiredNative(q.ApproveGas+q.CreateGas, priced.GasFeeCap)
 	if q.NativeGasCost.Cmp(need) < 0 {
 		t.Fatalf("quoted native %s is below the node submission requirement %s", q.NativeGasCost, need)
@@ -158,6 +161,9 @@ func TestChainQuoteSourceQuoteTopUpWorksForUnapprovedOwner(t *testing.T) {
 	}
 	if pricing.TopUpGas != topUpGasLimit {
 		t.Fatalf("TopUpGas = %d, want topUpGasLimit %d", pricing.TopUpGas, topUpGasLimit)
+	}
+	if pricing.TopUpGas != 350_000 {
+		t.Fatalf("TopUpGas budget = %d, want 350000", pricing.TopUpGas)
 	}
 	need := requiredNative(pricing.ApproveGas+pricing.TopUpGas, pricing.GasFeeCap)
 	if pricing.NativeGasCost.Cmp(need) < 0 {

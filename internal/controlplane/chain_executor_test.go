@@ -110,7 +110,13 @@ func (f *fakePostageTransactions) TopUp(req TopUpRequest) (SignedTransaction, er
 }
 
 type fakeTransactionNetwork struct {
-	mu sync.Mutex
+	mu            sync.Mutex
+	estimateCalls int
+	estimateFrom  common.Address
+	estimateTo    common.Address
+	estimateData  []byte
+	estimateValue uint64
+	estimateErr   error
 
 	broadcastCalls int
 	broadcastRaws  [][]byte
@@ -129,6 +135,21 @@ type fakeTransactionNetwork struct {
 	receiptBlock         uint64
 	receiptLogs          []types.Log
 	receiptHash          *common.Hash
+}
+
+func (f *fakeTransactionNetwork) EstimateGas(_ context.Context, from, to common.Address, data []byte) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.estimateCalls++
+	f.estimateFrom, f.estimateTo = from, to
+	f.estimateData = append([]byte(nil), data...)
+	if f.estimateErr != nil {
+		return 0, f.estimateErr
+	}
+	if f.estimateValue != 0 {
+		return f.estimateValue, nil
+	}
+	return 18_000, nil
 }
 
 func (f *fakeTransactionNetwork) Broadcast(_ context.Context, raw []byte) error {
@@ -275,6 +296,7 @@ func newChainExecutorHarness(t *testing.T) *chainExecutorHarness {
 		BZZToken:        testBZZToken,
 		PostageContract: testPostageContract,
 		BatchCreated:    decoder,
+		GasMarginBPS:    1000,
 	})
 	if err != nil {
 		t.Fatalf("new chain executor: %v", err)

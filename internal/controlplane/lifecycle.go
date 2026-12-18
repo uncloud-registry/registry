@@ -735,6 +735,14 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return false, err
 	}
+	createGas, err := w.Executor.EstimateCreateBatchGas(ctx, CreateBatchRequest{
+		Owner: owner, InitialBalance: priced.Quote.InitialBalancePerChunk, Depth: priced.Quote.Depth,
+		BucketDepth: chainpkg.BucketDepth, BatchNonce: nonce, Immutable: true,
+	}, priced.Quote.CreateGas)
+	if err != nil {
+		log.Printf("registry lifecycle worker: registry %d: createBatch gas estimate failed: %v", reg.ID, err)
+		return false, w.fail(ctx, claim, LifecycleStateBuying, err.Error(), true)
+	}
 	_, created, err := w.Executor.ExecuteCreateBatchFenced(ctx, reg.ID, CreateBatchRequest{
 		Owner:          owner,
 		InitialBalance: priced.Quote.InitialBalancePerChunk,
@@ -742,7 +750,7 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 		BucketDepth:    chainpkg.BucketDepth,
 		BatchNonce:     nonce,
 		Immutable:      true,
-		GasLimit:       priced.Quote.CreateGas,
+		GasLimit:       createGas,
 		GasFeeCap:      priced.GasFeeCap,
 		GasTipCap:      priced.GasTipCap,
 	}, fence)
@@ -950,20 +958,16 @@ func quoteRedundancyFor(name string) (quote.Redundancy, bool) {
 	return 0, false
 }
 
-// createBatchGasLimit and topUpGasLimit are the fixed gas limits used for
-// PostageStamp createBatch/topUp. Their gas cannot be estimated at quote time:
-// the registry owner has no BZZ allowance yet, so the contract reverts every
-// estimate. Measured on PostageStamp: createBatch uses ~275k (estimate ~295k),
-// topUp estimates ~182k. Only gas actually used is charged.
+// createBatchGasLimit and topUpGasLimit are quote-time gas budgets, not sent
+// limits. Postage calls are estimated after approval, when the owner has BZZ
+// allowance. These budgets cap the signed limit and fund the native gas cost.
 const (
-	createBatchGasLimit uint64 = 400_000
-	topUpGasLimit       uint64 = 250_000
+	createBatchGasLimit uint64 = 600_000
+	topUpGasLimit       uint64 = 350_000
 )
 
-// approveGasLimit adds the gas margin to an approve estimate. The estimate is
-// taken with a placeholder amount; the real amount's extra non-zero calldata
-// bytes cost more, so the exact estimate as a limit runs out of gas.
-func approveGasLimit(estimate uint64, marginBPS uint32) (uint64, bool) {
+// gasLimitWithMargin rounds the estimate and configured margin up to whole gas.
+func gasLimitWithMargin(estimate uint64, marginBPS uint32) (uint64, bool) {
 	limit := new(big.Int).SetUint64(estimate)
 	limit.Mul(limit, big.NewInt(10000+int64(marginBPS)))
 	limit.Add(limit, big.NewInt(9999))
@@ -1021,7 +1025,7 @@ func (s *ChainQuoteSource) Quote(ctx context.Context, owner common.Address, inpu
 	if err != nil {
 		return LifecycleQuote{}, err
 	}
-	approveGas, fits := approveGasLimit(approveEstimate, s.GasMarginBPS)
+	approveGas, fits := gasLimitWithMargin(approveEstimate, s.GasMarginBPS)
 	if !fits {
 		return LifecycleQuote{}, quote.ErrOverflow
 	}

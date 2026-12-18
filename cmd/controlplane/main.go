@@ -441,6 +441,7 @@ func buildChainExecutor(cfg *config.ControlPlaneConfig, store *controlplane.Stor
 		BZZToken:        cfg.ChainBZZToken,
 		PostageContract: cfg.ChainPostageContract,
 		BatchCreated:    client,
+		GasMarginBPS:    cfg.ChainGasMarginBPS,
 	})
 	if err != nil {
 		return nil, nil, err

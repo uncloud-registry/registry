@@ -119,9 +119,9 @@ func TestPhase4LocalRoundTrip(t *testing.T) {
 	if createBody.Registry.ID == 0 {
 		t.Fatal("registry create route returned no id")
 	}
-	// nativeGasCost = (approve ceil(50000*1.1) + createBatch fixed 400000)
-	// * fee cap (2 * gasPrice 1) * 1.1 margin = 1001000.
-	if createBody.Quote.Depth != 21 || createBody.Quote.TotalBZZ != "5435817984000" || createBody.Quote.NativeGasCost != "1001000" {
+	// nativeGasCost = (approve ceil(50000*1.1) + createBatch budget 600000)
+	// * fee cap (2 * gasPrice 1) * 1.1 margin = 1441000.
+	if createBody.Quote.Depth != 21 || createBody.Quote.TotalBZZ != "5435817984000" || createBody.Quote.NativeGasCost != "1441000" {
 		t.Fatalf("create route did not return the scripted production quote: %+v", createBody.Quote)
 	}
 	createdReg, err := store.FindRegistryByID(ctx, createBody.Registry.ID)

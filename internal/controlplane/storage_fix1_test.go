@@ -124,6 +124,10 @@ func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 				t.Fatalf("first StartTopUp error = %v, want injected crash", err)
 			}
 			*hook = nil
+			estimates := h.network.estimateCalls
+			if tc.name == "after topup receipt" {
+				h.network.estimateErr = errors.New("replay must not estimate")
+			}
 			var beforeApprove, beforeTopUp int64
 			if err := h.store.DB.QueryRow(`select coalesce(approve_operation_id,0), coalesce(topup_operation_id,0) from storage_topups where registry_id=? and days=30`, h.reg.ID).Scan(&beforeApprove, &beforeTopUp); err != nil {
 				t.Fatalf("read pre-crash bindings: %v", err)
@@ -148,6 +152,9 @@ func TestStartTopUpResumesDurableIntentAfterCrash(t *testing.T) {
 			}
 			if op.State != "succeeded" {
 				t.Fatalf("resumed operation = %+v", op)
+			}
+			if tc.name == "after topup receipt" && h.network.estimateCalls != estimates {
+				t.Fatalf("topUp replay re-estimated: %d -> %d", estimates, h.network.estimateCalls)
 			}
 			wantApprove := 2
 			if tc.blocked {
@@ -251,6 +258,10 @@ func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 				t.Fatal("first CreateRepository succeeded, want injected crash")
 			}
 			*hook = nil
+			estimates := h.network.estimateCalls
+			if tc.name == "after create receipt" {
+				h.network.estimateErr = errors.New("replay must not estimate")
+			}
 			var beforeApprove, beforeCreate int64
 			if err := h.store.DB.QueryRow(`select coalesce(approve_operation_id,0), coalesce(create_operation_id,0) from repository_creates where registry_id=? and name=?`, h.reg.ID, req.Name).Scan(&beforeApprove, &beforeCreate); err != nil {
 				t.Fatalf("read pre-crash bindings: %v", err)
@@ -273,6 +284,9 @@ func TestCreateDedicatedRepositoryResumesDurableIntentAfterCrash(t *testing.T) {
 			}
 			if repo.BatchID == nil || *repo.BatchID != hex.EncodeToString(dedicated[:]) {
 				t.Fatalf("resumed repository = %+v", repo)
+			}
+			if tc.name == "after create receipt" && h.network.estimateCalls != estimates {
+				t.Fatalf("createBatch replay re-estimated: %d -> %d", estimates, h.network.estimateCalls)
 			}
 			wantTopUpCalls := 1
 			if tc.blocked {

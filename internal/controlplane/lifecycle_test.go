@@ -150,6 +150,7 @@ func newLifecycleHarnessAt(t *testing.T, path string) *lifecycleHarness {
 	decoder := &lifecycleDecoder{batchID: testBatchID("lifecycle-batch")}
 	exec, err := NewChainExecutor(store, service, txs, network, ChainExecutorConfig{
 		ChainID: testExecutorChainID, BZZToken: testBZZToken, PostageContract: testPostageContract, BatchCreated: decoder,
+		GasMarginBPS: 1000,
 	})
 	if err != nil {
 		t.Fatalf("chain executor: %v", err)
@@ -422,12 +423,17 @@ func TestLifecycleCrashAfterConfirmedCreateCommitsOnRestart(t *testing.T) {
 	if _, err := h.store.DB.Exec(`drop trigger lifecycle_abort_batch`); err != nil {
 		t.Fatalf("drop crash trigger: %v", err)
 	}
+	estimates := h.network.estimateCalls
+	h.network.estimateErr = errors.New("replay must not estimate")
 	h.advance(2 * time.Minute)
 	if err := h.worker.RunOnce(context.Background()); err != nil {
 		t.Fatalf("restart run: %v", err)
 	}
 	if h.txs.approveCalls != 1 || h.txs.createCalls != 1 {
 		t.Fatalf("restart re-signed: approve=%d create=%d", h.txs.approveCalls, h.txs.createCalls)
+	}
+	if h.network.estimateCalls != estimates {
+		t.Fatalf("restart re-estimated createBatch: %d -> %d", estimates, h.network.estimateCalls)
 	}
 	if got := h.registry(t, reg.ID); got.ProvisioningState != LifecycleStatePublishing {
 		t.Fatalf("state after restart = %q, want publishing", got.ProvisioningState)

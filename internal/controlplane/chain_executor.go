@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -142,6 +143,7 @@ type ChainExecutorConfig struct {
 	BZZToken        common.Address
 	PostageContract common.Address
 	BatchCreated    BatchCreatedDecoder
+	GasMarginBPS    uint32
 }
 
 // ChainExecutor owns the durable approve/create/top-up state machine. It
@@ -157,6 +159,7 @@ type ChainExecutor struct {
 	bzzToken        common.Address
 	postageContract common.Address
 	batchCreated    BatchCreatedDecoder
+	gasMarginBPS    uint32
 }
 
 func NewChainExecutor(store *Store, keys FeedKeyProvider, transactions PostageTransactions, network TransactionNetwork, cfg ChainExecutorConfig) (*ChainExecutor, error) {
@@ -175,7 +178,44 @@ func NewChainExecutor(store *Store, keys FeedKeyProvider, transactions PostageTr
 		bzzToken:        cfg.BZZToken,
 		postageContract: cfg.PostageContract,
 		batchCreated:    cfg.BatchCreated,
+		gasMarginBPS:    cfg.GasMarginBPS,
 	}, nil
+}
+
+type chainGasEstimator interface {
+	EstimateGas(context.Context, common.Address, common.Address, []byte) (uint64, error)
+}
+
+func (e *ChainExecutor) estimatePostageGas(ctx context.Context, owner common.Address, data []byte, budget uint64, operation string) (uint64, error) {
+	estimator, ok := e.network.(chainGasEstimator)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s gas estimate unavailable", ErrChainExecutorFailed, operation)
+	}
+	estimate, err := estimator.EstimateGas(ctx, owner, e.postageContract, data)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s gas estimate failed: %w", ErrChainExecutorFailed, operation, err)
+	}
+	limit, fits := gasLimitWithMargin(estimate, e.gasMarginBPS)
+	if !fits || limit > budget {
+		return 0, fmt.Errorf("%w: %s gas estimate %d exceeds quoted budget %d", ErrChainExecutorFailed, operation, limit, budget)
+	}
+	return limit, nil
+}
+
+func (e *ChainExecutor) EstimateCreateBatchGas(ctx context.Context, req CreateBatchRequest, budget uint64) (uint64, error) {
+	data, err := chainpkg.EncodeCreateBatch(req.Owner, req.InitialBalance, req.Depth, req.BucketDepth, req.BatchNonce, req.Immutable)
+	if err != nil {
+		return 0, err
+	}
+	return e.estimatePostageGas(ctx, req.Owner, data, budget, "createBatch")
+}
+
+func (e *ChainExecutor) EstimateTopUpGas(ctx context.Context, owner common.Address, req TopUpRequest, budget uint64) (uint64, error) {
+	data, err := chainpkg.EncodeTopUp(req.BatchID, req.AmountPerChunk)
+	if err != nil {
+		return 0, err
+	}
+	return e.estimatePostageGas(ctx, owner, data, budget, "topUp")
 }
 
 type batchExpectation struct {

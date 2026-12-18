@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log"
 	"math"
 	"math/big"
 	"regexp"
@@ -338,7 +339,7 @@ func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address,
 	if err != nil || approveEstimate == 0 {
 		return TopUpPricing{}, ErrStorageUnavailable
 	}
-	approveGas, fits := approveGasLimit(approveEstimate, s.GasMarginBPS)
+	approveGas, fits := gasLimitWithMargin(approveEstimate, s.GasMarginBPS)
 	if !fits {
 		return TopUpPricing{}, ErrStorageInvalid
 	}
@@ -724,13 +725,21 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 			}
 		}
 		row = bound
-		op, err := s.ChainExecutor.ExecuteTopUpExact(ctx, topUpOp.ID, registryID, TopUpRequest{
+		topUpReq := TopUpRequest{
 			BatchID:        id,
 			AmountPerChunk: new(big.Int).Set(row.Pricing.AmountPerChunk),
 			GasLimit:       row.Pricing.TopUpGas,
 			GasFeeCap:      new(big.Int).Set(row.Pricing.GasFeeCap),
 			GasTipCap:      new(big.Int).Set(row.Pricing.GasTipCap),
-		})
+		}
+		if len(topUpOp.RawTransaction) == 0 {
+			topUpReq.GasLimit, err = s.ChainExecutor.EstimateTopUpGas(ctx, common.HexToAddress(reg.FeedOwnerAddress), topUpReq, row.Pricing.TopUpGas)
+			if err != nil {
+				log.Printf("storage topUp: registry %d: %v", registryID, err)
+				return Operation{}, err
+			}
+		}
+		op, err := s.ChainExecutor.ExecuteTopUpExact(ctx, topUpOp.ID, registryID, topUpReq)
 		if err != nil {
 			if chainFailureTerminal(err) {
 				_ = s.Store.FailStorageTopUp(ctx, row.ID, s.storageNow())
@@ -1216,11 +1225,19 @@ func (s *Service) resumeDedicatedRepositoryCreate(ctx context.Context, reg Regis
 			}
 		}
 		row = bound
-		op, created, err := s.ChainExecutor.ExecuteCreateBatchExact(ctx, createOp.ID, reg.ID, CreateBatchRequest{
+		createReq := CreateBatchRequest{
 			Owner: owner, InitialBalance: new(big.Int).Set(row.InitialBalancePerChunk),
 			Depth: row.Depth, BucketDepth: chainpkg.BucketDepth, BatchNonce: *row.BatchNonce, Immutable: true,
 			GasLimit: row.CreateGas, GasFeeCap: new(big.Int).Set(row.GasFeeCap), GasTipCap: new(big.Int).Set(row.GasTipCap),
-		})
+		}
+		if len(createOp.RawTransaction) == 0 {
+			createReq.GasLimit, err = s.ChainExecutor.EstimateCreateBatchGas(ctx, createReq, row.CreateGas)
+			if err != nil {
+				log.Printf("repository createBatch: registry %d: %v", reg.ID, err)
+				return Repository{}, err
+			}
+		}
+		op, created, err := s.ChainExecutor.ExecuteCreateBatchExact(ctx, createOp.ID, reg.ID, createReq)
 		if err != nil {
 			if chainFailureTerminal(err) {
 				if failErr := s.Store.FailRepositoryCreate(ctx, row.ID, false, s.storageNow()); failErr != nil {
