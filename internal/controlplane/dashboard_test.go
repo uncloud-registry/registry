@@ -45,6 +45,7 @@ func TestDashboardRoutesAndSecurityBoundary(t *testing.T) {
 		approved = append(approved, base, base+"/")
 	}
 	approved = append(approved, approvedRepository...)
+	approved = append(approved, "/registries/9007199254740991/repositories", "/registries/9007199254740991/repositories/org/app")
 	for _, route := range approved {
 		resp := request(http.MethodGet, route)
 		body, _ := io.ReadAll(resp.Result().Body)
@@ -69,6 +70,7 @@ func TestDashboardRoutesAndSecurityBoundary(t *testing.T) {
 		"/api/v1/session", "/token", "/internal/feed", "/livez", "/readyz", "/metrics",
 		"/registries/42", "/unknown", "/registries//members", "/api//v1/session",
 		"/registries/0/repositories", "/registries/42/repositories/..%2Fmembers",
+		"/registries/9007199254740992/repositories", "/registries/1234567890123456789012345/repositories/org/app",
 		"/registries/42/repositories//", "/registries/42/repositories/org//app",
 		"/registries/42/repositories/org/../app", "/registries/42/repositories/org%2Fapp",
 		"/registries/42/repositories/org%5Capp",

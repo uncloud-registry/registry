@@ -22,6 +22,12 @@ var dashboardFiles embed.FS
 var dashboardRegistryRoute = regexp.MustCompile(`^/registries/[1-9][0-9]*/(repositories|members|storage|settings)/?$`)
 var dashboardRepositoryRoute = regexp.MustCompile(`^/registries/[1-9][0-9]*/repositories/([a-z0-9][a-z0-9._-]*)(/[a-z0-9][a-z0-9._-]*)*/?$`)
 
+func dashboardRegistryIDInRange(p string) bool {
+	parts := strings.SplitN(strings.TrimPrefix(p, "/registries/"), "/", 2)
+	id, err := strconv.ParseUint(parts[0], 10, 53)
+	return err == nil && id > 0
+}
+
 // NewDashboardHTTPHandler adds the embedded dashboard to the public control
 // plane without changing API, token, internal, or operational routing.
 func NewDashboardHTTPHandler(next http.Handler) http.Handler {
@@ -64,10 +70,10 @@ func isDashboardShellPath(p string) bool {
 	case "/login", "/login/", "/register", "/register/", "/registries", "/registries/", "/registries/new", "/registries/new/", "/accept", "/accept/":
 		return true
 	default:
-		if dashboardRegistryRoute.MatchString(p) {
+		if dashboardRegistryRoute.MatchString(p) && dashboardRegistryIDInRange(p) {
 			return true
 		}
-		if !dashboardRepositoryRoute.MatchString(p) || strings.Contains(p, "..") {
+		if !dashboardRepositoryRoute.MatchString(p) || !dashboardRegistryIDInRange(p) || strings.Contains(p, "..") {
 			return false
 		}
 		name := strings.SplitN(p, "/repositories/", 2)[1]

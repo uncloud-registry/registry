@@ -53,12 +53,21 @@ describe("repositories and storage helpers", () => {
     await flush();
     expect([...view.container.querySelectorAll("th")].map((cell) => cell.textContent)).toEqual(["Repository", "Tags", "Last pushed", "Storage mode"]);
     expect(view.container.textContent).toContain(formatTimestamp(pushed.lastPushAt!));
-    expect(view.container.textContent).toContain("Never");
+    expect(view.container.textContent).toContain("Unknown");
     expect(view.container.querySelector('a[href="/registries/42/repositories/org/app"]')).toBeTruthy();
     setInputValue(query(view.container, "#repository-filter"), " ORG ");
     expect(view.container.querySelectorAll("tbody tr")).toHaveLength(1);
     await act(async () => { (query(view.container, 'a[href="/registries/42/repositories/org/app"]') as HTMLAnchorElement).click(); });
     expect(navigate).toHaveBeenCalledWith("/registries/42/repositories/org/app");
+    view.unmount();
+  });
+
+  it("shows Unknown when a tagged repository has no known push time", async () => {
+    const tagged = { ...repositoryList.repositories[0], lastPushAt: null, tagCount: 1 };
+    const client = clientFor({ listRepositories: { ...repositoryList, repositories: [tagged] }, listMembers: memberList, listStamps: stampList });
+    const view = render(createElement(RepositoryTable, { registryId: 42, client, onNavigate: vi.fn() }));
+    await flush();
+    expect(view.container.querySelector("tbody")?.textContent).toContain("Unknown");
     view.unmount();
   });
 

@@ -41,7 +41,7 @@ test("repository rows filter and navigate slash-containing names", async ({ page
   await page.route("**/api/v1/registries/42/repos", (route) => json(route, 200, { ...repositoryList, repositories: [{ ...repositoryList.repositories[0], name: "org/app" }, repositoryList.repositories[1]] }));
   await page.goto(`/registries/${registryId}/repositories`);
   await expect(page.getByRole("row", { name: /org\/app/ })).toContainText(formatTimestamp(repositoryList.repositories[0].lastPushAt!));
-  await expect(page.getByRole("row", { name: /media/ })).toContainText("Never");
+  await expect(page.getByRole("row", { name: /media/ })).toContainText("Unknown");
   await page.getByLabel("Filter repositories").fill(" ORG ");
   await expect(page.locator("tbody tr")).toHaveCount(1);
   await page.getByRole("link", { name: "org/app" }).click();

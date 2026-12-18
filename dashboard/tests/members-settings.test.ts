@@ -357,6 +357,22 @@ describe("members route", () => {
     view.unmount();
   });
 
+  it("keeps settings available when the chain label fails to load", async () => {
+    const client: ApiClient = { call: vi.fn(async (operation: string) => {
+      if (operation === "getRegistry") return registryDetail;
+      if (operation === "listMembers") return memberList;
+      if (operation === "getChain") throw new Error("chain unavailable");
+      throw new Error("unexpected operation");
+    }) } as unknown as ApiClient;
+    useSessionStore.setState({ status: "authenticated", user: authenticatedSession.user, csrfToken: authenticatedSession.csrfToken, endReason: null });
+    const view = render(createElement(RegistrySettings, { registryId: 42, client }));
+    await act(async () => { await Promise.resolve(); });
+    expect(query(view.container, '[data-testid="registry-settings"]')).toBeTruthy();
+    expect(view.container.textContent).toContain("Unavailable");
+    expect(query<HTMLInputElement>(view.container, "input[type=checkbox]").disabled).toBe(false);
+    view.unmount();
+  });
+
   it("persists the anonymous-pull setting and restores it after a rejected update", async () => {
     let rejectUpdate = false;
     const call = vi.fn(async (operation: string, options?: { body?: { anonymousPull: boolean } }) => {

@@ -9,6 +9,7 @@ import { getDefaultClient } from "../../lib/stores/session";
 import type { WalletProvider } from "../../lib/wallet/types";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
+import { Stepper } from "../ui/Stepper";
 import { BuyProgress } from "./BuyProgress";
 import { FundStep } from "./FundStep";
 import type { ChainLoadState } from "./FundStep";
@@ -364,5 +365,5 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       );
   }
   })();
-  return <div className={styles.page}><header className={styles.header}><a href="/registries" onClick={event => { if (onNavigate) { event.preventDefault(); onNavigate("/registries"); } }}>← Exit setup</a><span>New registry</span></header><div className={styles.content}><nav className={styles.steps} aria-label="Setup progress">{["Name", "Storage", "Fund", "Activate"].map((label, index) => <span key={label} aria-current={index === ["name", "storage", "fund", "progress"].indexOf(step) ? "step" : undefined}>{label}</span>)}</nav>{stepContent}</div></div>;
+  return <div className={styles.page}><header className={styles.header}><a href="/registries" onClick={event => { if (onNavigate) { event.preventDefault(); onNavigate("/registries"); } }}>← Exit setup</a><span>New registry</span></header><div className={styles.content}><Stepper steps={["Name", "Storage", "Fund", "Activate"]} current={["name", "storage", "fund", "progress"].indexOf(step)} label="Setup progress" />{stepContent}</div></div>;
 }

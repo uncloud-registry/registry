@@ -1,4 +1,4 @@
-.steps { display:flex;flex-wrap:wrap;gap:var(--space-4);list-style:none;margin:0;padding:0; }
+.steps { display:flex;flex-wrap:wrap;gap:var(--space-4);list-style:none;margin:0 0 var(--space-6);padding:0; }
 .step { display:flex;align-items:center;gap:var(--space-2);color:var(--color-text-muted);font-size:14px;line-height:20px; }
 .number { display:grid;place-items:center;width:24px;height:24px;border:1px solid var(--color-border-strong);border-radius:50%; }
 .current { color:var(--color-text);font-weight:600; }

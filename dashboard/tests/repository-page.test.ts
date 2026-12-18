@@ -52,6 +52,14 @@ describe("repository page", () => {
     view.unmount();
   });
 
+  it("shows Unknown for a tagged repository without a push timestamp", async () => {
+    const client = clientFor(first, { ...repo, tagCount: 2, lastPushAt: null });
+    const view = render(createElement(RepositoryPage, { registryId: 42, repositoryName: "org/app", client }));
+    await flush();
+    expect(view.container.textContent).toContain("Last push: Unknown");
+    view.unmount();
+  });
+
   it("shows loading and a retryable error separately", async () => {
     const pending = deferred<TagPage>();
     let calls = 0;
