@@ -176,11 +176,14 @@ interface WizardRoutes {
   readonly createQuote: () => Record<string, unknown>;
   readonly getRegistry: () => Record<string, unknown>;
   readonly quote?: () => Record<string, unknown>;
+  readonly storageQuote?: () => Record<string, unknown>;
   readonly onRetry?: () => void;
   readonly list?: () => Record<string, unknown>;
 }
 
 async function setupRoutes(page: Page, options: WizardRoutes): Promise<void> {
+  await page.route("**/api/v1/registry-naming", (route) => json(route, 200, { registryDomain: "uncloud-registry.com", ensSuffix: "eth" }));
+  await page.route("**/api/v1/quote*", (route) => { const { registryId: _registryId, ...storageQuote } = (options.storageQuote ?? options.createQuote)(); return json(route, 200, storageQuote); });
   await page.route("**/api/v1/session", (route) =>
     json(route, 200, sessionFixture.authenticatedSession),
   );
@@ -334,9 +337,11 @@ test("surfaces a wallet rejection as a bounded, recoverable error", async ({ pag
 test("treats an expired quote as recoverable and cannot fund it", async ({ page }) => {
   const observed = observe(page);
   const expired = freshQuote(-1000);
+  let storageRequests = 0;
   await installFakeEthereum(page, { address: WALLET_ADDRESS, chainId: 1 });
   await setupRoutes(page, {
-    createQuote: () => expired,
+    createQuote: () => freshQuote(),
+    storageQuote: () => ++storageRequests === 1 ? expired : freshQuote(),
     quote: () => freshQuote(),
     getRegistry: () => detail("buying", expired),
   });

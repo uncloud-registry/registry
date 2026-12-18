@@ -9,6 +9,7 @@ import type { RegistryRuntime } from "../../lib/stores/registry";
 import { getDefaultClient } from "../../lib/stores/session";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
+import styles from "./BuyProgress.module.css";
 
 export interface BuyProgressProps {
   readonly registryId: number;
@@ -87,7 +88,7 @@ export function BuyProgress({
 
   return (
     <section data-testid="wizard-buy-step" aria-labelledby="wizard-buy-heading">
-      <h2 id="wizard-buy-heading">Buy stamp</h2>
+      <h2 id="wizard-buy-heading">Activate registry</h2>
 
       {lastError === "unauthenticated" ? (
         <Callout tone="danger" testId="wizard-buy-unauthenticated">
@@ -114,7 +115,7 @@ export function BuyProgress({
         </p>
       ) : null}
 
-      <ol className="wizard-progress" data-testid="wizard-buy-progress">
+      <ol className={styles.progress} data-testid="wizard-buy-progress">
         {BUY_PROGRESS_STEPS.map((step, index) => (
           <li key={step.id} data-step={step.id} data-status={statusFor(index, state)}>
             {step.label}

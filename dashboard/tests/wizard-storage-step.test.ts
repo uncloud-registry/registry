@@ -16,8 +16,9 @@ afterEach(() => {
 const FRESH_NOW = Date.parse("2026-10-17T09:30:00Z");
 const EXPIRED_NOW = Date.parse("2026-10-17T09:36:00Z");
 
-function mount(overrides: Partial<Parameters<typeof StorageStep>[0]> = {}) {
+function mount(overrides: Record<string, unknown> = {}) {
   const props = {
+    mode: "review" as const,
     quote: registryQuote as RegistryQuote | null,
     quoteLoading: false,
     quoteError: null,
@@ -26,20 +27,26 @@ function mount(overrides: Partial<Parameters<typeof StorageStep>[0]> = {}) {
     now: () => FRESH_NOW,
     ...overrides,
   };
-  const view = render(createElement(StorageStep, props));
+  const view = render(createElement(StorageStep, props as Parameters<typeof StorageStep>[0]));
   cleanups.push(view.unmount);
   return { view, props };
 }
 
 describe("StorageStep", () => {
-  it("renders no editable size, duration, or redundancy controls", () => {
+  it("offers editable pre-create selections", () => {
+    const onChange = vi.fn();
+    const { view } = mount({ mode: "select", storage: { sizeBytes: 1073741824, durationDays: 30, redundancy: "medium" }, onChange, onBack: vi.fn() });
+    act(() => query<HTMLButtonElement>(view.container, '[aria-label="Storage size"] button:nth-child(3)').click());
+    expect(onChange).toHaveBeenCalledWith({ sizeBytes: 10737418240, durationDays: 30, redundancy: "medium" });
+  });
+  it("renders no editable controls in post-create review", () => {
     const { view } = mount();
     // The server-returned quote is authoritative; no interactive selection exists.
     expect(view.container.querySelectorAll("input")).toHaveLength(0);
     expect(view.container.querySelectorAll("fieldset")).toHaveLength(0);
   });
 
-  it("renders the server-returned size, duration, and redundancy as read-only terms", () => {
+  it("renders the server-returned size, duration, and redundancy in review", () => {
     const { view } = mount({
       quote: {
         ...registryQuote,

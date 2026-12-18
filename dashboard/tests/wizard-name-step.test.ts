@@ -16,6 +16,8 @@ function mount(onSubmit = vi.fn(), props: { busy?: boolean; error?: string | nul
     createElement(NameStep, {
       busy: props.busy ?? false,
       error: props.error ?? null,
+      registryDomain: "uncloud-registry.com",
+      ensSuffix: "eth",
       onSubmit,
     }),
   );
@@ -40,6 +42,8 @@ describe("NameStep", () => {
     setInputValue(field(view, "wizard-name-input"), "team-docs");
     await submitForm(query<HTMLFormElement>(view.container, "form"));
     expect(onSubmit).toHaveBeenCalledWith({ slug: "team-docs" });
+    expect(view.container.textContent).toContain("team-docs.uncloud-registry.com");
+    expect(view.container.textContent).toContain("team-docs.eth");
   });
 
   it("rejects a slug outside the contract grammar without submitting", async () => {

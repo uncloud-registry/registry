@@ -6,6 +6,7 @@ import { parseSchema } from "../../lib/api/types";
 const root = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`../../../api/fixtures/${name}.json`, import.meta.url)), "utf8")) as Record<string, unknown>;
 export const session = root("session-authenticated");
 export const registries = root("registries");
+export const naming = root("registry-naming");
 export const chain = root("chain");
 export const quote = root("quote");
 export const lifecycle = root("registry-lifecycle");
@@ -25,6 +26,8 @@ export function parsed<K extends Parameters<typeof parseSchema>[0]>(schema: K, v
 export async function installAuthenticated(page: Page): Promise<void> {
   // Registered first so specs can override repository listings per registry.
   await page.route("**/api/v1/registries/*/repos", (route) => body(route, 200, parsed("RepositoryList", repositories.repositoryList)));
+  await page.route("**/api/v1/registry-naming", (route) => body(route, 200, parsed("RegistryNaming", naming.withEns)));
+  await page.route("**/api/v1/quote*", (route) => body(route, 200, parsed("StorageQuote", { ...Object.fromEntries(Object.entries(quote.registryQuote as Record<string, unknown>).filter(([key]) => key !== "registryId")), expiresAt: "2099-01-01T00:00:00Z" })));
   await page.route("**/api/v1/session", (route) => body(route, 200, parsed("Session", session.authenticatedSession)));
 }
 

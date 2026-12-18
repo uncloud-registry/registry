@@ -63,12 +63,11 @@ export function isResumableLifecycleState(state: LifecycleState): boolean {
 }
 
 /** The wizard step that owns a resumable lifecycle state, or null for terminal states. */
-export type ResumeTarget = "storage" | "fund" | "progress";
+export type ResumeTarget = "fund" | "progress";
 
 export function resumeTargetForState(state: LifecycleState): ResumeTarget | null {
   switch (state) {
     case "created":
-      return "storage";
     case "awaiting_funds":
       return "fund";
     case "funded":

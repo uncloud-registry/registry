@@ -87,6 +87,7 @@ export default function Home() {
   }, []);
   const consumeInviteToken = useCallback(() => { boundaryInviteToken = null; setAcceptToken(null); }, []);
   const [route, setRoute] = useState<Route | null>(null);
+  const [resumeRegistryId, setResumeRegistryId] = useState<number | undefined>();
   const [notice, setNotice] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [initialSessionReady, setInitialSessionReady] = useState(false);
@@ -117,6 +118,9 @@ export default function Home() {
     const token = captureInviteTokenAtRouteBoundary();
     if (token !== null) setAcceptToken(token);
     setRoute(parseRoute(window.location.pathname));
+    const resume = new URLSearchParams(window.location.search).get("resume");
+    const id = resume && /^\d+$/.test(resume) ? Number(resume) : NaN;
+    setResumeRegistryId(Number.isSafeInteger(id) && id > 0 ? id : undefined);
   }, []);
 
   useEffect(() => {
@@ -129,6 +133,9 @@ export default function Home() {
         setAcceptToken(null);
       }
       setRoute(parseRoute(window.location.pathname));
+    const resume = new URLSearchParams(window.location.search).get("resume");
+    const id = resume && /^\d+$/.test(resume) ? Number(resume) : NaN;
+    setResumeRegistryId(Number.isSafeInteger(id) && id > 0 ? id : undefined);
     };
     sync();
     window.addEventListener("popstate", sync);
@@ -324,7 +331,7 @@ export default function Home() {
       case "registries-new":
         return (
           <div data-testid="route-registries-new">
-            <RegistryWizard onNavigate={navigate} />
+            <RegistryWizard onNavigate={navigate} resumeRegistryId={resumeRegistryId} />
           </div>
         );
       case "registry-repositories":
@@ -376,7 +383,7 @@ export default function Home() {
       <a className="skip-link" data-testid="skip-link" href="#main-content">
         Skip to main content
       </a>
-      {shellVisible ? <AppShell registryId={"registryId" in route! ? route.registryId : undefined} section={shellSection} onNavigate={navigate} onLogout={handleLogout} userEmail={user?.email} logoutPending={logoutPending} logoutUnknown={logoutError === LOGOUT_UNKNOWN_MESSAGE}>{sessionState}{content}</AppShell> : <main className={styles.standalone} id="main-content" tabIndex={-1}><h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>{sessionState}{content}</main>}
+      {shellVisible ? <AppShell registryId={"registryId" in route! ? route.registryId : undefined} section={shellSection} onNavigate={navigate} onLogout={handleLogout} userEmail={user?.email} logoutPending={logoutPending} logoutUnknown={logoutError === LOGOUT_UNKNOWN_MESSAGE}>{sessionState}{content}</AppShell> : <main className={route?.kind === "registries-new" ? styles.wizardStandalone : styles.standalone} id="main-content" tabIndex={-1}>{route?.kind !== "registries-new" && <h1 data-testid="smoke-heading">uncloud-registry dashboard</h1>}{sessionState}{content}</main>}
     </>
   );
 }

@@ -4,10 +4,12 @@ import { RegistryWizard } from "../components/wizard/RegistryWizard";
 import {
   registryDetail,
   registryQuote,
+  registryNamingWithEns,
   retryResult,
   sepoliaChain,
 } from "../lib/api/fixtures";
 import type { ApiClient } from "../lib/api/client";
+import { ApiError } from "../lib/api/errors";
 import type { LifecycleState } from "../lib/api/types";
 import { useWalletStore } from "../lib/stores/wallet";
 import { FakeWalletProvider } from "../lib/wallet/fake";
@@ -49,6 +51,10 @@ function readyDetail() {
 function wizardClient() {
   const call = vi.fn((operationId: string) => {
     switch (operationId) {
+      case "getRegistryNaming":
+        return Promise.resolve(registryNamingWithEns);
+      case "getStorageQuote":
+        return Promise.resolve({ ...registryQuote, totalBzz: "1" });
       case "getChain":
         return Promise.resolve(sepoliaChain);
       case "listRegistries":
@@ -68,9 +74,9 @@ function wizardClient() {
   return { client: { call } as unknown as ApiClient, call };
 }
 
-async function flush(): Promise<void> {
+async function flush(delay = 0): Promise<void> {
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, delay));
   });
 }
 
@@ -82,6 +88,56 @@ function fillName(view: ReturnType<typeof render>): void {
 }
 
 describe("RegistryWizard", () => {
+  it("returns a create conflict to Name and preserves storage", async () => {
+    const call = vi.fn((operationId: string) => {
+      if (operationId === "createRegistry") return Promise.reject(new ApiError("conflict", 409, false));
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "listRegistries") return Promise.resolve({ registries: [] });
+      if (operationId === "getStorageQuote") return Promise.resolve(registryQuote);
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const client = { call } as unknown as ApiClient;
+    const view = render(createElement(RegistryWizard, { client, now: () => FRESH_NOW }));
+    cleanups.push(view.unmount);
+    await flush();
+    act(() => fillName(view));
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+    await act(async () => query<HTMLButtonElement>(view.container, '[aria-label="Storage size"] button:nth-child(3)').click());
+    await flush(300);
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-storage-continue"]').click());
+    await flush();
+    expect(query(view.container, '[data-testid="wizard-name-error"]')).toBeTruthy();
+    act(() => fillName(view));
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+    expect(view.container.querySelector('[aria-label="Storage size"] button:nth-child(3)')?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("ignores a stale quote after storage changes", async () => {
+    let resolveFirst: ((value: typeof registryQuote) => void) | undefined;
+    let requests = 0;
+    const call = vi.fn((operationId: string) => {
+      if (operationId === "getStorageQuote") return ++requests === 1
+        ? new Promise<typeof registryQuote>((resolve) => { resolveFirst = resolve; })
+        : Promise.resolve({ ...registryQuote, sizeBytes: 10737418240 });
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "listRegistries") return Promise.resolve({ registries: [] });
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const client = { call } as unknown as ApiClient;
+    const view = render(createElement(RegistryWizard, { client, now: () => FRESH_NOW }));
+    cleanups.push(view.unmount);
+    await flush();
+    act(() => fillName(view));
+    await submitForm(query<HTMLFormElement>(view.container, "form"));
+    await flush(300);
+    await act(async () => query<HTMLButtonElement>(view.container, '[aria-label="Storage size"] button:nth-child(3)').click());
+    await flush(300);
+    await act(async () => resolveFirst?.(registryQuote));
+    expect(query(view.container, '[data-testid="wizard-quote-size"]').textContent).toBe("10 GiB");
+  });
+
   it("creates a registry from a validated name and advances to storage", async () => {
     const { client, call } = wizardClient();
     const view = render(
@@ -95,15 +151,20 @@ describe("RegistryWizard", () => {
     cleanups.push(view.unmount);
 
     await flush();
-    fillName(view);
+    act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
     await flush();
 
-    expect(call).toHaveBeenCalledWith("createRegistry", {
-      body: { slug: "team-docs" },
-    });
+    expect(call).not.toHaveBeenCalledWith("createRegistry", expect.anything());
     expect(query(view.container, '[data-testid="wizard-storage-step"]')).toBeTruthy();
-    expect(query(view.container, '[data-testid="wizard-quote"]')).toBeTruthy();
+    await flush(300);
+    expect(call).toHaveBeenCalledWith("getStorageQuote", expect.objectContaining({ query: { sizeBytes: 1073741824, durationDays: 30, redundancy: "medium" } }));
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-storage-continue"]').click());
+    await flush();
+    expect(call).toHaveBeenCalledWith("createRegistry", { body: { slug: "team-docs", storage: { sizeBytes: 1073741824, durationDays: 30, redundancy: "medium" } } });
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-fund-back"]').click());
+    expect(query(view.container, '[data-testid="wizard-quote-total-bzz-base"]').textContent).toBe(registryQuote.totalBzz);
+    expect(view.container.querySelector('[aria-label="Storage size"]')).toBeNull();
   });
 
   it("advances from storage to the funding step", async () => {
@@ -119,9 +180,9 @@ describe("RegistryWizard", () => {
     cleanups.push(view.unmount);
 
     await flush();
-    fillName(view);
+    act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
-    await flush();
+    await flush(300);
 
     await act(async () => {
       query<HTMLButtonElement>(
@@ -150,9 +211,9 @@ describe("RegistryWizard", () => {
     cleanups.push(view.unmount);
 
     await flush();
-    fillName(view);
+    act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
-    await flush();
+    await flush(300);
     await act(async () => {
       query<HTMLButtonElement>(
         view.container,
@@ -181,7 +242,11 @@ describe("RegistryWizard", () => {
     let chainCalls = 0;
     const call = vi.fn((operationId: string) => {
       switch (operationId) {
-        case "getChain":
+        case "getRegistryNaming":
+        return Promise.resolve(registryNamingWithEns);
+      case "getStorageQuote":
+        return Promise.resolve(registryQuote);
+      case "getChain":
           chainCalls += 1;
           return chainCalls === 1
             ? Promise.reject(new Error("chain unavailable"))
@@ -209,9 +274,9 @@ describe("RegistryWizard", () => {
     cleanups.push(view.unmount);
 
     await flush();
-    fillName(view);
+    act(() => fillName(view));
     await submitForm(query<HTMLFormElement>(view.container, "form"));
-    await flush();
+    await flush(300);
     await act(async () => {
       query<HTMLButtonElement>(
         view.container,
@@ -238,7 +303,11 @@ describe("RegistryWizard", () => {
     const fake = new FakeWalletProvider({ address: FUNDING, chainId: 11155111n });
     const call = vi.fn((operationId: string) => {
       switch (operationId) {
-        case "getChain":
+        case "getRegistryNaming":
+        return Promise.resolve(registryNamingWithEns);
+      case "getStorageQuote":
+        return Promise.resolve(registryQuote);
+      case "getChain":
           return Promise.resolve(sepoliaChain);
         case "listRegistries":
           return Promise.resolve({ registries: [summary(42, "team-docs", "buying")] });
@@ -272,7 +341,11 @@ describe("RegistryWizard", () => {
   it("does not hijack creation when only terminal registries exist", async () => {
     const call = vi.fn((operationId: string) => {
       switch (operationId) {
-        case "getChain":
+        case "getRegistryNaming":
+        return Promise.resolve(registryNamingWithEns);
+      case "getStorageQuote":
+        return Promise.resolve(registryQuote);
+      case "getChain":
           return Promise.resolve(sepoliaChain);
         case "listRegistries":
           return Promise.resolve({ registries: [summary(42, "team-docs", "ready")] });
@@ -304,7 +377,11 @@ describe("RegistryWizard", () => {
     );
     const call = vi.fn((operationId: string, options?: { pathParams?: { registryId?: number } }) => {
       switch (operationId) {
-        case "getChain":
+        case "getRegistryNaming":
+        return Promise.resolve(registryNamingWithEns);
+      case "getStorageQuote":
+        return Promise.resolve(registryQuote);
+      case "getChain":
           return Promise.resolve(sepoliaChain);
         case "listRegistries":
           return Promise.resolve({
@@ -345,6 +422,6 @@ describe("RegistryWizard", () => {
     await flush();
 
     expect(getRegistry).toHaveBeenCalledWith("getRegistry", { pathParams: { registryId: 42 } });
-    expect(query(view.container, '[data-testid="wizard-storage-step"]')).toBeTruthy();
+    expect(query(view.container, '[data-testid="wizard-fund-step"]')).toBeTruthy();
   });
 });

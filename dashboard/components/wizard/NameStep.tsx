@@ -6,6 +6,7 @@ import { validateRegistryName } from "../../lib/registry";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { TextField } from "../ui/TextField";
+import styles from "./NameStep.module.css";
 
 export interface RegistryNameFields {
   readonly slug: string;
@@ -14,6 +15,10 @@ export interface RegistryNameFields {
 export interface NameStepProps {
   readonly busy: boolean;
   readonly error: string | null;
+  readonly registryDomain: string;
+  readonly ensSuffix: string | null;
+  readonly namingError?: boolean;
+  readonly onRetryNaming?: () => void;
   readonly onSubmit: (fields: RegistryNameFields) => void;
 }
 
@@ -21,7 +26,7 @@ export interface NameStepProps {
  * First wizard step. Collects the registry name; the server derives host and
  * ENS name (contract 1.1.0).
  */
-export function NameStep({ busy, error, onSubmit }: NameStepProps) {
+export function NameStep({ busy, error, registryDomain, ensSuffix, namingError, onRetryNaming, onSubmit }: NameStepProps) {
   const [slug, setSlug] = useState("");
   const [fieldError, setFieldError] = useState<string | null>(null);
 
@@ -37,13 +42,14 @@ export function NameStep({ busy, error, onSubmit }: NameStepProps) {
   }
 
   return (
-    <section data-testid="wizard-name-step" aria-labelledby="wizard-name-heading">
+    <section className={styles.section} data-testid="wizard-name-step" aria-labelledby="wizard-name-heading">
       <h2 id="wizard-name-heading">Name your registry</h2>
       {error ? (
         <Callout tone="danger" testId="wizard-name-error">
           {error}
         </Callout>
       ) : null}
+      {namingError ? <Callout tone="danger" testId="wizard-naming-error">Naming configuration unavailable. <Button type="button" onClick={onRetryNaming}>Retry</Button></Callout> : null}
       <form onSubmit={handleSubmit} noValidate>
         <TextField
           id="registry-name"
@@ -59,6 +65,8 @@ export function NameStep({ busy, error, onSubmit }: NameStepProps) {
           autoComplete="off"
           spellCheck={false}
         />
+        <p className={styles.preview}>Host {slug ? `${slug}.${registryDomain}` : ""}</p>
+        {ensSuffix && <p className={styles.preview}>ENS {slug ? `${slug}.${ensSuffix}` : ""}</p>}
         <Button
           type="submit"
           variant="primary"
@@ -66,7 +74,7 @@ export function NameStep({ busy, error, onSubmit }: NameStepProps) {
           disabled={busy}
           aria-busy={busy}
         >
-          {busy ? "Creating…" : "Continue"}
+          {busy ? "Loading…" : "Continue"}
         </Button>
       </form>
     </section>

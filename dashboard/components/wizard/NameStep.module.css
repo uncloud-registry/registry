@@ -1,0 +1,3 @@
+.section { display:grid; gap:var(--space-4); }
+.section form { display:grid; gap:var(--space-4); }
+.preview { padding:var(--space-3); background:var(--color-surface); font:13px/20px var(--font-mono); overflow-wrap:anywhere; }

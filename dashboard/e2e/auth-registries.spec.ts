@@ -91,6 +91,10 @@ async function navigate(page: Page, path: string): Promise<void> {
   }, path);
 }
 
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/v1/registry-naming", (route) => json(route, 200, { registryDomain: "uncloud-registry.com", ensSuffix: "eth" }));
+});
+
 test("signs in with a safe return target, lists registries, and logs out", async ({ page }) => {
   const observed = observe(page);
   let authenticated = false;

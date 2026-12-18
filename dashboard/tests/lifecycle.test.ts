@@ -92,7 +92,7 @@ describe("resume helpers", () => {
   });
 
   it("maps each resumable state to its owning wizard step", () => {
-    expect(resumeTargetForState("created")).toBe("storage");
+    expect(resumeTargetForState("created")).toBe("fund");
     expect(resumeTargetForState("awaiting_funds")).toBe("fund");
     expect(resumeTargetForState("funded")).toBe("progress");
     expect(resumeTargetForState("buying")).toBe("progress");

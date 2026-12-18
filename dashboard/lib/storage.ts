@@ -1,12 +1,7 @@
 import type { Redundancy } from "./api/types";
 import type { Stamp } from "./api/types";
 
-/**
- * Approved redundancy vocabulary and size formatting for the registry quote.
- * Size, duration, and redundancy are authoritative server-returned terms — the
- * frozen `getRegistryQuote` operation accepts only a registry id, so the UI
- * renders them read-only and never offers an interactive selection.
- */
+/** Redundancy vocabulary and size formatting shared by storage views. */
 export interface RedundancyOption {
   readonly label: string;
   readonly value: Redundancy;

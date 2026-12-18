@@ -1,0 +1,6 @@
+.page { min-height:100vh; background:var(--color-canvas); padding:var(--space-5); }
+.header { display:flex; justify-content:space-between; gap:var(--space-4); max-width:1200px; margin:0 auto var(--space-6); padding-bottom:var(--space-4); border-bottom:1px solid var(--color-border); }
+.content { max-width:800px; margin:auto; }
+.steps { display:flex; gap:var(--space-3); flex-wrap:wrap; margin-bottom:var(--space-6); color:var(--color-text-muted); }
+.steps span { padding:var(--space-2); }
+.steps [aria-current] { color:var(--color-text); border-bottom:2px solid var(--color-accent); }

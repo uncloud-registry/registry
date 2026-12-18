@@ -68,9 +68,14 @@ async function installWallet(page: Page, chainId = "0x1"): Promise<void> {
   }, chainId);
 }
 
-async function wizardState(page: Page, detail: Record<string, unknown>, walletChain = "0x1"): Promise<void> {
+async function wizardState(page: Page, detail: Record<string, unknown>, walletChain = "0x1", storageQuoteExpiresAt?: string): Promise<void> {
   await installAuthenticated(page);
   await installWallet(page, walletChain);
+  if (storageQuoteExpiresAt) {
+    // Overrides the default pre-create quote installed by installAuthenticated.
+    const storageQuote = Object.fromEntries(Object.entries(quote.registryQuote as Record<string, unknown>).filter(([key]) => key !== "registryId"));
+    await page.route("**/api/v1/quote*", (route) => body(route, 200, parsed("StorageQuote", { ...storageQuote, expiresAt: storageQuoteExpiresAt })));
+  }
   await page.route("**/api/v1/chain", (route) => body(route, 200, parsed("Chain", chain.mainnetChain)));
   await page.route("**/api/v1/registries", (route) => route.request().method() === "GET"
     ? body(route, 200, parsed("RegistryList", { registries: [] }))
@@ -132,7 +137,7 @@ test("captures validated wrong-network and expired-quote states", async ({ page 
   await expect(page.getByTestId("wizard-wrong-network")).toBeVisible();
   await capture(page, "phase5-wrong-network.png");
 
-  await wizardState(page, { ...detail, quote: { ...(quote.registryQuote as Record<string, unknown>), expiresAt: "2000-01-01T00:00:00Z" } });
+  await wizardState(page, detail, "0x1", "2000-01-01T00:00:00Z");
   await expect(page.getByTestId("wizard-quote-countdown")).toContainText("Quote expired");
   await expect(page.getByTestId("wizard-storage-continue")).toBeDisabled();
   await capture(page, "phase5-quote-expired.png");

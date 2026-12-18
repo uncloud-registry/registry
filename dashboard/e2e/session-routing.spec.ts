@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
-import { inviteAcceptResult, mainnetChain, memberList, registryList, stampList } from "../lib/api/fixtures";
+import { inviteAcceptResult, mainnetChain, memberList, registryList, repositoryList, stampList } from "../lib/api/fixtures";
 
 const origin = "http://127.0.0.1:4318";
 const sessionFixture = JSON.parse(
@@ -80,6 +80,10 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   );
   await page.route("**/api/v1/registries", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(registryList) }),
+  );
+  // The home table fetches per-registry repository counts.
+  await page.route("**/api/v1/registries/*/repos", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(repositoryList) }),
   );
   await page.route("**/api/v1/invites/accept", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(inviteAcceptResult) }),

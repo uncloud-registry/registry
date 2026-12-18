@@ -16,6 +16,7 @@ import type { WalletErrorCategory, WalletProvider } from "../../lib/wallet/types
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { activationCoordinator } from "../../lib/activation-coordinator";
+import styles from "./FundStep.module.css";
 
 export type ChainLoadState = "loading" | "ready" | "error";
 
@@ -181,7 +182,7 @@ export function FundStep({
       ) : null}
 
       {chain !== null && status !== "connected" ? (
-        <div className="wizard-connect">
+        <div className={styles.connect}>
           <p>Connect your wallet to fund the registry key.</p>
           {noWallet ? (
             <Callout tone="warning" testId="wizard-wallet-unavailable">
@@ -211,31 +212,31 @@ export function FundStep({
       !wrongNetwork &&
       !quoteExpired &&
       quote !== null ? (
-        <div className="wizard-fund-review">
+        <div className={styles.review}>
           <p data-testid="wizard-connected">Wallet connected.</p>
-          <dl className="wizard-quote">
-            <div className="wizard-quote-line">
+          <dl className={styles.quote}>
+            <div className={styles.line}>
               <dt>Send to</dt>
               <dd>{fundingAddress}</dd>
             </div>
-            <div className="wizard-quote-line">
+            <div className={styles.line}>
               <dt>BZZ</dt>
               <dd>
-                <span className="wizard-quote-base" data-testid="wizard-fund-bzz-base">
+                <span className={styles.base} data-testid="wizard-fund-bzz-base">
                   {quote.totalBzz}
                 </span>{" "}
-                <span className="wizard-quote-formatted" data-testid="wizard-fund-bzz-formatted">
+                <span className={styles.formatted} data-testid="wizard-fund-bzz-formatted">
                   {formatBzz(quote.totalBzz)} BZZ
                 </span>
               </dd>
             </div>
-            <div className="wizard-quote-line">
+            <div className={styles.line}>
               <dt>Native gas (estimated)</dt>
               <dd>
-                <span className="wizard-quote-base" data-testid="wizard-fund-native-base">
+                <span className={styles.base} data-testid="wizard-fund-native-base">
                   {quote.nativeGasCost}
                 </span>{" "}
-                <span className="wizard-quote-formatted" data-testid="wizard-fund-native-formatted">
+                <span className={styles.formatted} data-testid="wizard-fund-native-formatted">
                   {formatNative(quote.nativeGasCost)}
                 </span>
               </dd>
@@ -268,11 +269,9 @@ export function FundStep({
         </Button>
       ) : null}
 
-      {quoteExpired ? (
-        <Button variant="secondary" data-testid="wizard-fund-back" onClick={onBack}>
-          Back to storage
-        </Button>
-      ) : null}
+      <Button variant="secondary" data-testid="wizard-fund-back" onClick={onBack}>
+        Review storage quote
+      </Button>
     </section>
   );
 }
