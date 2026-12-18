@@ -54,7 +54,12 @@ async function assertDocumentFits(page: Page, width: number): Promise<void> {
 
 test("captures ready registries, slash repository, and wizard at three widths", async ({ page }) => {
   const diagnostics = observe(page);
+  // Fixed clock with a quote expiring ~15 minutes later, so captures show a
+  // realistic countdown.
+  await page.clock.setFixedTime(new Date("2026-12-17T10:00:00Z"));
   await installAuthenticated(page);
+  const storageQuote = Object.fromEntries(Object.entries(quote.registryQuote as Record<string, unknown>).filter(([key]) => key !== "registryId"));
+  await page.route("**/api/v1/quote*", (route) => body(route, 200, parsed("StorageQuote", { ...storageQuote, expiresAt: "2026-12-17T10:15:00Z" })));
   await page.route("**/api/v1/registries", (route) => body(route, 200, parsed("RegistryList", registries.registryList)));
   await page.route("**/api/v1/registries/42", (route) => body(route, 200, parsed("RegistryDetail", registries.registryDetail)));
   // RegistryShell loads chain, members and stamps for the storage banner.
