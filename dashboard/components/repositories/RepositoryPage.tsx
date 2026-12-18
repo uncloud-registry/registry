@@ -10,6 +10,7 @@ import { EmptyState } from "../ui/EmptyState";
 import { ErrorState } from "../ui/ErrorState";
 import { Icon } from "../ui/Icon";
 import { LoadingState } from "../ui/LoadingState";
+import { formatTimestamp } from "../../lib/dates";
 import styles from "./RepositoryPage.module.css";
 
 export interface RepositoryPageProps {
@@ -97,12 +98,12 @@ export function RepositoryPage({ registryId, repositoryName, client }: Repositor
     } catch { if (current === requestId.current) setCopiedTag(null); }
   }
 
+  const lastPush = repository?.lastPushAt ?? updatedAt;
   return <section className={styles.page} data-testid="repository-page">
     {loaded && !error ? <div className={styles.summary}>
       <span className={styles.badge}>{repository?.mode === "dedicated" ? "Dedicated" : "Management"}</span>
       <span>{repository?.tagCount ?? tags.length} tags</span>
-      <span>Last push: {repository?.lastPushAt ?? "Never"}</span>
-      <span>Updated: {updatedAt ?? "Never"}</span>
+      <span>Last push: {lastPush ? <time dateTime={lastPush} title={lastPush}>{formatTimestamp(lastPush)}</time> : "Never"}</span>
     </div> : null}
     {!loaded ? <LoadingState message="Loading repository…" testId="tags-loading" /> : error ? <ErrorState testId="tags-error" message="We couldn't load this repository. Try again." retry={load} /> : <div className={styles.layout}>
       <div className={styles.tags}>

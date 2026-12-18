@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { formatTimestamp } from "../lib/dates";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryTable } from "../components/repositories/RepositoryTable";
@@ -51,7 +52,7 @@ describe("repositories and storage helpers", () => {
     const view = render(createElement(RepositoryTable, { registryId: 42, client, canCreateRepo: false, onNavigate: navigate }));
     await flush();
     expect([...view.container.querySelectorAll("th")].map((cell) => cell.textContent)).toEqual(["Repository", "Tags", "Last pushed", "Storage mode"]);
-    expect(view.container.textContent).toContain(pushed.lastPushAt);
+    expect(view.container.textContent).toContain(formatTimestamp(pushed.lastPushAt!));
     expect(view.container.textContent).toContain("Never");
     expect(view.container.querySelector('a[href="/registries/42/repositories/org/app"]')).toBeTruthy();
     setInputValue(query(view.container, "#repository-filter"), " ORG ");

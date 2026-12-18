@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { formatTimestamp } from "../lib/dates";
 import { authenticatedSession, errorFixtures, mainnetChain, managementRepository, memberList, registryDetail, repositoryList, retryResult, stampList, tagPage, topUpOperation, topUpQuote } from "../lib/api/fixtures";
 import type { StampList, TopUpQuote } from "../lib/api/types";
 
@@ -39,7 +40,7 @@ test("repository rows filter and navigate slash-containing names", async ({ page
   await page.route("**/api/v1/registries/42/stamps", (route) => json(route, 200, stampList));
   await page.route("**/api/v1/registries/42/repos", (route) => json(route, 200, { ...repositoryList, repositories: [{ ...repositoryList.repositories[0], name: "org/app" }, repositoryList.repositories[1]] }));
   await page.goto(`/registries/${registryId}/repositories`);
-  await expect(page.getByRole("row", { name: /org\/app/ })).toContainText(repositoryList.repositories[0].lastPushAt ?? "");
+  await expect(page.getByRole("row", { name: /org\/app/ })).toContainText(formatTimestamp(repositoryList.repositories[0].lastPushAt!));
   await expect(page.getByRole("row", { name: /media/ })).toContainText("Never");
   await page.getByLabel("Filter repositories").fill(" ORG ");
   await expect(page.locator("tbody tr")).toHaveCount(1);

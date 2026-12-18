@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { formatTimestamp } from "../lib/dates";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryPage } from "../components/repositories/RepositoryPage";
@@ -14,9 +15,10 @@ const first: TagPage = { registryId: 42, repository: "org/app", tags: [
 const second: TagPage = { ...first, tags: [{ ...first.tags[0], tag: "stable" }], nextCursor: null };
 const repo = { ...repositoryList.repositories[0], name: "org/app" };
 const values = { getRegistry: registryDetail, listRepositories: { ...repositoryList, repositories: [repo] } };
-function clientFor(tags: TagPage = first): ApiClient {
+function clientFor(tags: TagPage = first, repository: typeof repo = repo): ApiClient {
+  const byOperation = { ...values, listRepositories: { ...repositoryList, repositories: [repository] } };
   return { call: vi.fn(async (operation: string, options?: { query?: { cursor?: string } }) =>
-    operation === "listRepositoryTags" ? options?.query?.cursor ? second : tags : values[operation as keyof typeof values]) } as unknown as ApiClient;
+    operation === "listRepositoryTags" ? options?.query?.cursor ? second : tags : byOperation[operation as keyof typeof byOperation]) } as unknown as ApiClient;
 }
 async function flush() { await act(async () => { await Promise.resolve(); }); }
 afterEach(() => { document.body.innerHTML = ""; vi.restoreAllMocks(); });
@@ -27,8 +29,8 @@ describe("repository page", () => {
     const view = render(createElement(RepositoryPage, { registryId: 42, repositoryName: "org/app", client }));
     await flush();
     expect(client.call).toHaveBeenCalledWith("listRepositoryTags", { pathParams: { registryId: 42, repoName: "org/app" }, query: { limit: 50 } });
-    expect(view.container.textContent).toContain(first.repoUpdatedAt);
-    expect(view.container.textContent).toContain(repo.lastPushAt);
+    expect(view.container.querySelector("time")?.getAttribute("dateTime")).toBe(repo.lastPushAt);
+    expect(view.container.textContent).toContain(formatTimestamp(repo.lastPushAt!));
     expect(view.container.textContent).toContain("7 KB");
     expect(view.container.textContent).toContain("multi");
     expect(view.container.textContent).toContain("docker pull docs.example.com/org/app:latest");
@@ -40,7 +42,7 @@ describe("repository page", () => {
   });
 
   it("keeps latest commands available for an empty repository", async () => {
-    const client = clientFor({ ...first, tags: [], repoUpdatedAt: null, nextCursor: null });
+    const client = clientFor({ ...first, tags: [], repoUpdatedAt: null, nextCursor: null }, { ...repo, tagCount: 0, lastPushAt: null });
     const view = render(createElement(RepositoryPage, { registryId: 42, repositoryName: "org/app", client }));
     await flush();
     expect(query(view.container, '[data-testid="tags-empty"]')).toBeTruthy();

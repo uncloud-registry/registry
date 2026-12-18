@@ -2,4 +2,7 @@
 @media(max-width:400px) { .standalone { padding:var(--space-3); } }
 .wizardStandalone { width:100%; }
 .authStandalone { width:100%; }
-.authStandalone > [data-testid="session-state"] { position:absolute;top:var(--space-4);right:var(--space-5);z-index:1; }
+.authStandalone > [data-testid="session-state"],
+.wizardStandalone > [data-testid="session-state"] { position:absolute;top:var(--space-4);right:var(--space-5);z-index:1;display:flex;align-items:center;gap:var(--space-3);font-size:13px;line-height:20px;color:var(--color-text-muted); }
+/* The wizard has its own header row, so the session bar is a strip above it. */
+.wizardStandalone > [data-testid="session-state"] { position:static;justify-content:flex-end;padding:var(--space-3) var(--space-5) 0; }
