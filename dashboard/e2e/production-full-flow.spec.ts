@@ -143,10 +143,10 @@ test("production-shaped real-local journey uses the assembled Go control plane",
   await page.goto(`${registryPath}/members`);
   await page.getByRole("button", { name: "Invite member" }).click();
   await page.getByLabel("Email").fill(invitee);
-  await page.getByLabel("Role").selectOption("writer");
+  await page.getByLabel("Role", { exact: true }).selectOption("writer");
   const inviteResponsePromise = page.waitForResponse((response) => /\/api\/v1\/registries\/\d+\/invites$/.test(new URL(response.url()).pathname) && response.request().method() === "POST");
   await page.getByRole("button", { name: "Send invite" }).click();
-  await expect(page.getByRole("cell", { name: "invitee@example.test" })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "invitee@example.test", exact: true })).toBeVisible();
   await inviteResponsePromise;
   const bridge = process.env.PRODUCTION_TEST_BRIDGE_URL;
   if (!bridge) throw new Error("PRODUCTION_TEST_BRIDGE_URL is required");

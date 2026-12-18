@@ -52,6 +52,7 @@ export const managementRepository = parseSchema(
 );
 
 export const memberList = parseSchema("MemberList", membersInvitesJson.memberList);
+export const pendingInviteList = parseSchema("PendingInviteList", membersInvitesJson.pendingInviteList);
 export const adminMember = parseSchema("Member", membersInvitesJson.adminMember);
 export const sentInvite = parseSchema("InviteSent", membersInvitesJson.sentInvite);
 export const failedInvite = parseSchema("InviteFailed", membersInvitesJson.failedInvite);

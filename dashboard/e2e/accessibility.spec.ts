@@ -25,6 +25,8 @@ test("keyboard focus, semantic states, and dialog trap are deterministic", async
   await expect(page.locator("#main-content")).toBeFocused();
   await navigate(page, "/registries/42/members");
   await expect(page.locator('[data-testid="registry-shell"] h1')).toBeFocused();
+  await expect(page.getByRole("region", { name: "Pending invites" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Pending invites" })).toContainText("No pending invites.");
   const changeRole = page.getByRole("button", { name: "Change role" });
   await changeRole.click();
   const dialog = page.getByRole("dialog");
@@ -145,11 +147,11 @@ test("populated tables, quote, dialogs, and 320 CSS-pixel reflow stay bounded", 
       const fixed = [...document.querySelectorAll<HTMLElement>("main, .registry-toolbar, .registry-card, .state-panel, .auth-card, .dialog, .wizard-quote-panel")]
         .filter((node) => node.getBoundingClientRect().height > 0)
         .map((node) => ({ right: node.getBoundingClientRect().right, left: node.getBoundingClientRect().left }));
-      const tables = [...document.querySelectorAll<HTMLElement>(".table-scroll")].map((node) => ({
-        left: node.getBoundingClientRect().left,
-        right: node.getBoundingClientRect().right,
-        scrollWidth: node.scrollWidth,
-        clientWidth: node.clientWidth,
+      const tables = [...document.querySelectorAll<HTMLElement>("[data-testid=member-table] table")].map((node) => ({
+        left: node.parentElement!.getBoundingClientRect().left,
+        right: node.parentElement!.getBoundingClientRect().right,
+        scrollWidth: node.parentElement!.scrollWidth,
+        clientWidth: node.parentElement!.clientWidth,
       }));
       return { documentWidth, documentScrollWidth: document.documentElement.scrollWidth, fixed, tables };
     });

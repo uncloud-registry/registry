@@ -75,6 +75,9 @@ test("bootstraps a mocked session and classifies only approved routes", async ({
   await page.route("**/api/v1/registries/7/members", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...memberList, registryId: 7 }) }),
   );
+  await page.route("**/api/v1/registries/7/invites", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ registryId: 7, invites: [] }) }),
+  );
   await page.route("**/api/v1/registries/7/stamps", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...stampList, registryId: 7 }) }),
   );

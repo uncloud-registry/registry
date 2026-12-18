@@ -8,6 +8,7 @@ import {
   mainnetChain,
   manualInvite,
   memberList,
+  pendingInviteList,
   registryDetail,
 } from "../lib/api/fixtures";
 import { setDefaultClient, useSessionStore } from "../lib/stores/session";
@@ -29,6 +30,7 @@ describe("members route", () => {
         if (operation === "getRegistry") return registryDetail;
         if (operation === "getChain") return mainnetChain;
         if (operation === "listMembers") return memberList;
+        if (operation === "listInvites") return pendingInviteList;
         throw new Error(`unexpected operation: ${operation}`);
       }),
     } as unknown as ApiClient);
@@ -69,6 +71,21 @@ describe("members route", () => {
     expect(view.container.querySelector('[data-testid="member-table"]')).not.toBeNull();
     expect(view.container.textContent).toContain("Invite member");
     expect(view.container.textContent).toContain("Change role");
+    expect(view.container.querySelector('[aria-labelledby="pending-invites-heading"]')?.textContent).toContain("carol@example.com");
+    expect(view.container.querySelector('[aria-labelledby="pending-invites-heading"]')?.textContent).not.toContain("manual_url");
+    view.unmount();
+  });
+
+  it("renders pending list records without a token or delivery details", async () => {
+    useSessionStore.setState({ status: "authenticated", user: authenticatedSession.user, csrfToken: authenticatedSession.csrfToken, endReason: null });
+    const client = { call: vi.fn(async (operation: string) => operation === "listMembers" ? memberList : operation === "listInvites" ? pendingInviteList : Promise.reject(new Error("unexpected operation"))) } as unknown as ApiClient;
+    const view = render(createElement(MemberTable, { registryId: 42, client }));
+    await act(async () => { await Promise.resolve(); });
+    const pending = view.container.querySelector('[aria-labelledby="pending-invites-heading"]')!;
+    expect(pending.textContent).toContain("carol@example.com");
+    expect(pending.textContent).toContain(pendingInviteList.invites[0].expiresAt);
+    expect(pending.textContent).not.toContain("Manual");
+    expect(pending.textContent).not.toContain("token");
     view.unmount();
   });
 
@@ -266,7 +283,8 @@ describe("members route", () => {
     const onCreated = vi.fn(); const client: ApiClient = { call: vi.fn(async () => manualInvite) } as unknown as ApiClient;
     const view = render(createElement(InviteDialog, { registryId: 42, client, resendInviteId: 503, onClose: vi.fn(), onCreated }));
     await submitForm(query(view.container, "form"));
-    expect(view.container.textContent).toContain(manualInvite.manual_url); expect(onCreated).toHaveBeenCalled();
+    expect(view.container.textContent).toContain(manualInvite.manual_url);
+    expect(onCreated).toHaveBeenCalledWith({ id: manualInvite.id, email: manualInvite.email, role: manualInvite.role, createdAt: manualInvite.createdAt, expiresAt: manualInvite.expiresAt });
     await act(async () => { view.container.querySelector<HTMLButtonElement>("button")?.click(); await Promise.resolve(); });
     expect(view.container.textContent).toContain(manualInvite.manual_url);
     view.unmount(); expect(document.body.textContent).not.toContain(manualInvite.manual_url);

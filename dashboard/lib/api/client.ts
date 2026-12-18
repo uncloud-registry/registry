@@ -43,6 +43,7 @@ export interface PathParamsMap {
   listRepositoryTags: { readonly registryId: number; readonly repoName: string };
   createRepository: { readonly registryId: number };
   listMembers: { readonly registryId: number };
+  listInvites: { readonly registryId: number };
   updateMemberRole: { readonly registryId: number; readonly memberId: number };
   createInvite: { readonly registryId: number };
   resendInvite: { readonly registryId: number; readonly inviteId: number };

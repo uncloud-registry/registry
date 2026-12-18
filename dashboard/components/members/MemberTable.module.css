@@ -1,0 +1,7 @@
+.sections { display:grid; gap:var(--space-5); min-width:0; }
+.sections > div { min-width:0; }
+.pending { padding:var(--space-4); background:var(--color-surface); border:1px solid var(--color-border); min-width:0; }
+.pending h2 { margin-top:0; }
+.heading { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); flex-wrap:wrap; }
+@media (max-width:40rem) { .heading { align-items:stretch; } .heading > * { max-width:100%; } }
+@media (max-width:20rem) { .pending { padding:var(--space-3); } }

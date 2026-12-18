@@ -1,10 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "../../lib/api/client";
 import type { Member, Role } from "../../lib/api/types";
 import { Dialog } from "../ui/Dialog";
 import { Button } from "../ui/Button";
+import styles from "./RoleDialog.module.css";
 
 export function RoleDialog({ registryId, member, client, onClose, onOptimistic, onAuthoritative, onFailure }: {
   readonly registryId: number;
@@ -19,6 +20,8 @@ export function RoleDialog({ registryId, member, client, onClose, onOptimistic, 
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submitInFlight = useRef(false);
+  const live = useRef(true);
+  useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
 
   async function submit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
@@ -30,16 +33,16 @@ export function RoleDialog({ registryId, member, client, onClose, onOptimistic, 
       const result = await client.call("updateMemberRole", {
         pathParams: { registryId, memberId: member.id }, body: { role },
       });
+      if (!live.current) return;
       onAuthoritative({ ...result, policyState: "pending" });
       onClose();
     } catch {
-      setError("We couldn't update this member's role. The server state was restored.");
-      onFailure(member.id);
-    } finally { submitInFlight.current = false; setPending(false); }
+      if (live.current) { setError("We couldn't update this member's role. The server state was restored."); onFailure(member.id); }
+    } finally { submitInFlight.current = false; if (live.current) setPending(false); }
   }
 
   return <Dialog labelledBy="role-dialog-title" onClose={onClose} pending={pending}>
-    <form onSubmit={submit} data-testid="role-dialog">
+    <form onSubmit={submit} data-testid="role-dialog" className={styles.form}>
       <h2 id="role-dialog-title">Change role</h2>
       <p>{member.email}</p>
       <label htmlFor="member-role">Role</label>
