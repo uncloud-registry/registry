@@ -16,7 +16,7 @@ import { TextField } from "../ui/TextField";
 import styles from "./StorageStep.module.css";
 
 export type StorageStepProps = (
-  | { readonly mode: "select"; readonly storage: RegistryStorageRequest; readonly onChange: (value: RegistryStorageRequest) => void; readonly quote: StorageQuote | null; readonly onBack: () => void; readonly onRefreshQuote?: () => void }
+  | { readonly mode: "select"; readonly storage: RegistryStorageRequest; readonly onChange: (value: RegistryStorageRequest) => void; readonly quote: StorageQuote | null; readonly onBack: () => void; readonly onRefreshQuote: () => void }
   | { readonly mode: "review"; readonly quote: RegistryQuote | null; readonly onRefreshQuote: () => void }
 ) & { readonly quoteLoading: boolean; readonly quoteError: string | null; readonly onContinue: () => void; readonly now?: () => number };
 
