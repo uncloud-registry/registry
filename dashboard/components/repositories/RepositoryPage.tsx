@@ -106,7 +106,7 @@ export function RepositoryPage({ registryId, repositoryName, client }: Repositor
     </div> : null}
     {!loaded ? <LoadingState message="Loading repository…" testId="tags-loading" /> : error ? <ErrorState testId="tags-error" message="We couldn't load this repository. Try again." retry={load} /> : <div className={styles.layout}>
       <div className={styles.tags}>
-        <h3>Tags</h3>
+        <h2>Tags</h2>
         {tags.length === 0 ? <EmptyState testId="tags-empty" message="No tags yet. Use the commands to push your first image." /> : <div className={styles.scroll}><table className={styles.table}><thead><tr><th>Tag</th><th>Digest</th><th>Size</th><th><span className="visually-hidden">Pull command</span></th></tr></thead><tbody>{tags.map((tag) => <tr key={tag.tag}>
           <td>{tag.tag}</td><td className={styles.digest} title={tag.digest}>{tag.digest.slice(0, 19)}…</td><td>{tag.platform === "multi" ? <span className={styles.badge}>multi</span> : tag.sizeBytes === null ? "—" : formatSize(tag.sizeBytes)}</td>
           <td><button className={styles.copy} data-testid={`tag-copy-${tag.tag}`} type="button" onClick={() => void copyTag(tag.tag)} aria-label={`Copy pull command for ${tag.tag}`}><Icon name={copiedTag === tag.tag ? "check" : "copy"} /></button></td>

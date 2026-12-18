@@ -3,7 +3,7 @@
 .badge { display:inline-flex;align-items:center;padding:0 var(--space-2);min-height:24px;border:1px solid var(--color-border-strong);border-radius:var(--radius-sm);background:var(--color-surface-raised);color:var(--color-text);font-size:12px;line-height:16px; }
 .layout { display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:var(--space-5); }
 .tags { min-width:0; }
-.tags h3 { margin:0 0 var(--space-4);font-size:16px;line-height:24px; }
+.tags h2 { margin:0 0 var(--space-4);font-size:16px;line-height:24px; }
 .scroll { max-width:100%;overflow-x:auto; }
 .table { width:100%;border-collapse:collapse;background:var(--color-surface);border:1px solid var(--color-border);font-size:13px;line-height:20px; }
 .table th,.table td { padding:var(--space-3);border-bottom:1px solid var(--color-border);text-align:left;vertical-align:middle; }
