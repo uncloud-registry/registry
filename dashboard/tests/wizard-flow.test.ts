@@ -412,6 +412,39 @@ describe("RegistryWizard", () => {
     expect(view.container.textContent).not.toContain(FUNDING);
   });
 
+  it("keeps a refreshed funding quote when the earlier resume quote resolves last", async () => {
+    let resolveInitial: ((value: typeof registryQuote) => void) | undefined;
+    let quoteCalls = 0;
+    const refreshed = { ...registryQuote, totalBzz: "5000000000000000000000" };
+    const call = vi.fn((operationId: string) => {
+      if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);
+      if (operationId === "getChain") return Promise.resolve(sepoliaChain);
+      if (operationId === "getRegistry") return Promise.resolve(detail("awaiting_funds"));
+      if (operationId === "getRegistryQuote") return ++quoteCalls === 1
+        ? new Promise<typeof registryQuote>((resolve) => { resolveInitial = resolve; })
+        : Promise.resolve(refreshed);
+      return Promise.reject(new Error(`unexpected ${operationId}`));
+    });
+    const view = render(createElement(RegistryWizard, {
+      client: { call } as unknown as ApiClient,
+      provider: new FakeWalletProvider({ address: FUNDING, chainId: 11155111n }),
+      resumeRegistryId: 42, now: () => FRESH_NOW,
+    }));
+    cleanups.push(view.unmount);
+    await flush();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-fund-back"]').click());
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-quote-refresh"]').click());
+    await flush();
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-storage-continue"]').click());
+    await act(async () => query<HTMLButtonElement>(view.container, '[data-testid="wizard-wallet-connect"]').click());
+    await flush();
+    const refreshedBzz = query(view.container, '[data-testid="wizard-fund-bzz-base"]').textContent;
+    await act(async () => resolveInitial?.(registryQuote));
+    await flush();
+    expect(quoteCalls).toBe(2);
+    expect(query(view.container, '[data-testid="wizard-fund-bzz-base"]').textContent).toBe(refreshedBzz);
+  });
+
   it("explicitly resumes a failed registry in Activate with retry", async () => {
     const call = vi.fn((operationId: string) => {
       if (operationId === "getRegistryNaming") return Promise.resolve(registryNamingWithEns);

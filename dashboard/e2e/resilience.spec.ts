@@ -46,6 +46,8 @@ test("slow registry requests are cancelled by the application without browser er
     return body(route, 200, parsed("RegistryList", registries.registryList));
   });
   await page.goto("/");
+  // Navigate only after the client has bootstrapped and listens for popstate.
+  await expect(page.getByTestId("session-user")).toBeVisible();
   await navigate(page, "/registries");
   await expect(page.getByTestId("registries-loading")).toBeVisible();
   await navigate(page, "/");

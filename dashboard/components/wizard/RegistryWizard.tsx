@@ -145,6 +145,9 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   const [resumeCandidates, setResumeCandidates] = useState<RegistrySummary[]>([]);
 
   const resumeAttempt = useRef(0);
+  // Only the latest registry-quote request (resume or manual refresh) may set
+  // the funding quote.
+  const registryQuoteAttempt = useRef(0);
   const resumeRegistry = useCallback(
     async (id: number, explicit = false) => {
       // A newer resume supersedes this one; stale responses must not set the
@@ -169,10 +172,12 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
         if (target === "fund") {
           setResumeQuoteLoading(true);
           setResumeQuoteError(false);
+          const quoteRequest = ++registryQuoteAttempt.current;
+          const current = () => attempt === resumeAttempt.current && quoteRequest === registryQuoteAttempt.current;
           void activeClient.call("getRegistryQuote", { pathParams: { registryId: id } })
-            .then((next) => { if (attempt === resumeAttempt.current) setQuote(next); })
-            .catch(() => { if (attempt === resumeAttempt.current) setResumeQuoteError(true); })
-            .finally(() => { if (attempt === resumeAttempt.current) setResumeQuoteLoading(false); });
+            .then((next) => { if (current()) setQuote(next); })
+            .catch(() => { if (current()) setResumeQuoteError(true); })
+            .finally(() => { if (current()) setResumeQuoteLoading(false); });
         }
         setResumeStatus("single");
       } catch {
@@ -246,6 +251,8 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
   const handleRefreshQuote = useCallback(async () => {
     if (registryId === null) return;
     const attempt = resumeAttempt.current;
+    const quoteRequest = ++registryQuoteAttempt.current;
+    const current = () => attempt === resumeAttempt.current && quoteRequest === registryQuoteAttempt.current;
     setQuoteLoading(true);
     setQuoteError(null);
     setResumeQuoteLoading(true);
@@ -255,14 +262,14 @@ export function RegistryWizard({ client, provider, onNavigate, now, resumeRegist
       const next = await activeClient.call("getRegistryQuote", {
         pathParams: { registryId },
       });
-      if (attempt !== resumeAttempt.current) return;
+      if (!current()) return;
       setQuote(next);
     } catch {
-      if (attempt !== resumeAttempt.current) return;
+      if (!current()) return;
       setQuoteError("We couldn't refresh the quote. Try again.");
       setResumeQuoteError(true);
     } finally {
-      if (attempt === resumeAttempt.current) {
+      if (current()) {
         setQuoteLoading(false);
         setResumeQuoteLoading(false);
       }
