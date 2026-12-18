@@ -23,6 +23,8 @@ export function parsed<K extends Parameters<typeof parseSchema>[0]>(schema: K, v
 }
 
 export async function installAuthenticated(page: Page): Promise<void> {
+  // Registered first so specs can override repository listings per registry.
+  await page.route("**/api/v1/registries/*/repos", (route) => body(route, 200, parsed("RepositoryList", repositories.repositoryList)));
   await page.route("**/api/v1/session", (route) => body(route, 200, parsed("Session", session.authenticatedSession)));
 }
 

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { body, chain, installAuthenticated, members, navigate, parsed, quote, registries, session, stamps } from "./support/fixture-mocks";
+import { body, chain, installAuthenticated, members, navigate, parsed, quote, registries, repositories, session, stamps } from "./support/fixture-mocks";
 
 async function installWallet(page: Page): Promise<void> {
   await page.addInitScript(() => {
@@ -71,6 +71,7 @@ test("session expiry mid-flow returns to login without exposing response data", 
   let sessionCalls = 0;
   await page.route("**/api/v1/session", (route) => { sessionCalls += 1; return body(route, sessionCalls === 1 ? 200 : 401, sessionCalls === 1 ? parsed("Session", session.authenticatedSession) : { error: { code: "unauthenticated", retryable: false, message: "expired" } }); });
   await page.route("**/api/v1/registries", (route) => body(route, 200, parsed("RegistryList", registries.registryList)));
+  await page.route("**/api/v1/registries/*/repos", (route) => body(route, 200, parsed("RepositoryList", repositories.repositoryList)));
   await page.goto("/");
   await navigate(page, "/registries");
   await expect(page.getByTestId("session-user")).toBeVisible();

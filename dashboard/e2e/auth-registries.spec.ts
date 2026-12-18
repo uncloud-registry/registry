@@ -16,6 +16,14 @@ const registriesFixture = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../api/fixtures/registries.json", import.meta.url)), "utf8"),
 ) as { registryList: unknown };
 
+const repositoriesFixture = JSON.parse(
+  readFileSync(fileURLToPath(new URL("../../api/fixtures/repositories.json", import.meta.url)), "utf8"),
+) as { repositoryList: { repositories: unknown[] } };
+
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/v1/registries/*/repos", (route) => json(route, 200, repositoriesFixture.repositoryList));
+});
+
 const GENERIC_CREDENTIAL_ERROR = "Email or password is incorrect.";
 
 interface Observed {
@@ -112,7 +120,13 @@ test("signs in with a safe return target, lists registries, and logs out", async
   await expect(page.getByTestId("registry-list")).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/registries");
   await expect(page.getByTestId("session-user")).toHaveText("alice@example.com");
-  await expect(page.getByTestId("lifecycle-state")).toContainText("Ready");
+  const row = page.getByTestId("registry-list").locator("tbody tr");
+  await expect(row.locator("td")).toHaveText([
+    "team-docs",
+    "docs.example.com",
+    "Ready",
+    String(repositoriesFixture.repositoryList.repositories.length),
+  ]);
 
   await page.getByTestId("session-logout").click();
   await expect(page.getByTestId("session-anonymous")).toBeVisible();
@@ -265,7 +279,7 @@ test("renders loading, empty, error, and list registry states", async ({ page })
   await expect(page.getByTestId("registry-list")).toBeVisible();
 });
 
-test("registry cards reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
+test("registry rows reflow without horizontal overflow at 320 CSS pixels", async ({ page }) => {
   const list = structuredClone(registriesFixture.registryList) as {
     registries: Array<{ slug: string; host: string; ensName: string | null }>;
   };
@@ -283,14 +297,14 @@ test("registry cards reflow without horizontal overflow at 320 CSS pixels", asyn
   const dimensions = await page.evaluate(() => ({
     viewport: window.innerWidth,
     document: document.documentElement.scrollWidth,
-    list: document.querySelector<HTMLElement>(".registry-list")?.getBoundingClientRect().width ?? 0,
-    card: document.querySelector<HTMLElement>(".registry-card")?.getBoundingClientRect().width ?? 0,
-    titleClient: document.querySelector<HTMLElement>(".registry-card__title")?.clientWidth ?? 0,
-    titleScroll: document.querySelector<HTMLElement>(".registry-card__title")?.scrollWidth ?? 0,
+    list: document.querySelector<HTMLElement>('[data-testid="registry-list"]')?.getBoundingClientRect().width ?? 0,
+    row: document.querySelector<HTMLElement>('[data-testid="registry-list"] tbody tr')?.getBoundingClientRect().width ?? 0,
+    nameClient: document.querySelector<HTMLElement>('[data-testid="registry-row-link"]')?.clientWidth ?? 0,
+    nameScroll: document.querySelector<HTMLElement>('[data-testid="registry-row-link"]')?.scrollWidth ?? 0,
   }));
   expect(dimensions.document).toBeLessThanOrEqual(dimensions.viewport);
-  expect(dimensions.card).toBeLessThanOrEqual(dimensions.list);
-  expect(dimensions.titleScroll).toBeLessThanOrEqual(dimensions.titleClient);
+  expect(dimensions.row).toBeLessThanOrEqual(dimensions.list);
+  expect(dimensions.nameScroll).toBeLessThanOrEqual(dimensions.nameClient);
 });
 
 test("refuses an unsafe return target and falls back to /registries", async ({ page }) => {

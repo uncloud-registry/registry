@@ -6,9 +6,12 @@ import type { ApiClient } from "../../lib/api/client";
 import type { RegistrySummary } from "../../lib/api/types";
 import { getDefaultClient } from "../../lib/stores/session";
 import { RegistryCard } from "./RegistryCard";
+import { Badge } from "../ui/Badge";
+import { DataTable } from "../ui/DataTable";
 import { EmptyState } from "../ui/EmptyState";
 import { ErrorState } from "../ui/ErrorState";
 import { LoadingState } from "../ui/LoadingState";
+import styles from "./RegistryList.module.css";
 
 type Phase = "loading" | "ready" | "empty" | "error" | "unauthenticated";
 
@@ -22,6 +25,7 @@ export const NEW_REGISTRY_PATH = "/registries/new";
 export function RegistryList({ client, onNavigate }: RegistryListProps) {
   const [phase, setPhase] = useState<Phase>("loading");
   const [registries, setRegistries] = useState<RegistrySummary[]>([]);
+  const [counts, setCounts] = useState<Record<number, number>>({});
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
@@ -33,8 +37,27 @@ export function RegistryList({ client, onNavigate }: RegistryListProps) {
       .call("listRegistries", { signal: controller.signal })
       .then((list) => {
         if (cancelled) return;
+        setCounts({});
         setRegistries(list.registries);
         setPhase(list.registries.length === 0 ? "empty" : "ready");
+
+        const ready = list.registries.filter((registry) => registry.lifecycleState === "ready");
+        void Promise.allSettled(ready.map((registry) =>
+          activeClient.call("listRepositories", {
+            pathParams: { registryId: registry.id },
+            signal: controller.signal,
+          }),
+        )).then((results) => {
+          if (cancelled) return;
+          const nextCounts: Record<number, number> = {};
+          results.forEach((result, index) => {
+            const registry = ready[index];
+            if (registry && result.status === "fulfilled") {
+              nextCounts[registry.id] = result.value.repositories.length;
+            }
+          });
+          setCounts(nextCounts);
+        });
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -54,6 +77,7 @@ export function RegistryList({ client, onNavigate }: RegistryListProps) {
 
   const createAction = (
     <a
+      className={styles.create}
       href={NEW_REGISTRY_PATH}
       data-testid="registries-create"
       onClick={(event) => {
@@ -61,7 +85,7 @@ export function RegistryList({ client, onNavigate }: RegistryListProps) {
         onNavigate(NEW_REGISTRY_PATH);
       }}
     >
-      New registry
+      Create registry
     </a>
   );
 
@@ -83,15 +107,23 @@ export function RegistryList({ client, onNavigate }: RegistryListProps) {
 
   return (
     <div>
-      <div className="registry-toolbar">
+      <div className={styles.toolbar}>
         <h1>Registries</h1>
         {createAction}
       </div>
-      <ul className="registry-list" data-testid="registry-list">
-        {registries.map((registry) => (
-          <RegistryCard key={registry.id} registry={registry} onNavigate={onNavigate} />
-        ))}
-      </ul>
+      <div className={styles.list} data-testid="registry-list">
+        <DataTable
+          columns={[
+            { key: "name", heading: "Name", cell: (registry: RegistrySummary) => <RegistryCard registry={registry} onNavigate={onNavigate} /> },
+            { key: "host", heading: "Host", cell: (registry) => registry.host },
+            { key: "status", heading: "Status", cell: (registry) => <span data-testid="lifecycle-state" data-lifecycle={registry.lifecycleState}><Badge state={registry.lifecycleState} /></span> },
+            { key: "count", heading: "Repositories", cell: (registry) => counts[registry.id] ?? "—" },
+          ]}
+          rows={registries}
+          rowKey={(registry) => String(registry.id)}
+          emptyMessage="No registries yet."
+        />
+      </div>
     </div>
   );
 }

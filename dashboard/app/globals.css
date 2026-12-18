@@ -131,58 +131,6 @@ a:hover {
   margin-top: var(--space-4);
 }
 
-/* Registries ------------------------------------------------------------- */
-
-.registry-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-}
-
-.registry-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: var(--space-4);
-  grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-}
-
-.registry-card {
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.registry-card__title {
-  margin: 0;
-  font-size: 1.15rem;
-  overflow-wrap: anywhere;
-}
-
-.registry-card__title a {
-  text-decoration: none;
-}
-
-.registry-card__title a:hover {
-  text-decoration: underline;
-}
-
-.registry-card__meta {
-  margin: 0;
-  color: var(--color-text-muted);
-  font-family: var(--font-mono);
-  font-size: 0.85rem;
-  overflow-wrap: anywhere;
-}
-
 table {
   width: 100%;
   border-collapse: collapse;
@@ -202,11 +150,9 @@ th { color: var(--color-text); background: var(--color-surface-raised); font-siz
 .table-scroll { max-width: 100%; overflow-x: auto; }
 .table-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
 
-.registry-shell-nav { display: flex; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-4) 0; }
-
 @media (max-width: 40rem) {
-  .registry-toolbar, .table-heading { align-items: stretch; }
-  .registry-toolbar > *, .table-heading > * { max-width: 100%; }
+  .table-heading { align-items: stretch; }
+  .table-heading > * { max-width: 100%; }
   th, td { padding: var(--space-2); }
 }
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Home from "../app/page";
 import type { Credentials } from "../components/auth/AuthForm";
 import { ApiError, ApiNetworkError } from "../lib/api/errors";
-import { authenticatedSession, registryList } from "../lib/api/fixtures";
+import { authenticatedSession, registryList, repositoryList } from "../lib/api/fixtures";
 import { AuthRequestError, setDefaultAuthGateway } from "../lib/auth";
 import type { AuthGateway } from "../lib/auth";
 import { setDefaultClient, useSessionStore } from "../lib/stores/session";
@@ -31,6 +31,7 @@ function fakeClient(isEstablished: () => boolean): ApiClient {
         return authenticatedSession;
       }
       if (operation === "listRegistries") return registryList;
+      if (operation === "listRepositories") return repositoryList;
       throw new Error(`unexpected operation: ${operation}`);
     }),
   } as unknown as ApiClient;
@@ -76,6 +77,18 @@ afterEach(() => {
 });
 
 describe("Home authentication flows", () => {
+  it("shows the registry table and follows its repository link", async () => {
+    setDefaultClient(fakeClient(() => true));
+    window.history.replaceState({}, "", "/registries");
+    const view = mount();
+    await flush();
+    const row = query<HTMLTableRowElement>(view.container, '[data-testid="registry-list"] tbody tr');
+    expect(row.cells[1]?.textContent).toBe(registryList.registries[0]?.host);
+    expect(row.cells[3]?.textContent).toBe(String(repositoryList.repositories.length));
+    await act(async () => { query<HTMLAnchorElement>(row, '[data-testid="registry-row-link"]').click(); });
+    expect(window.location.pathname).toBe("/registries/42/repositories");
+  });
+
   it("protects repository pages and keeps their full return path", async () => {
     setDefaultClient(fakeClient(() => false));
     window.history.replaceState({}, "", "/registries/42/repositories/org/app");

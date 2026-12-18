@@ -1,7 +1,8 @@
 "use client";
 
 import type { RegistrySummary } from "../../lib/api/types";
-import { LifecycleState } from "../ui/LifecycleState";
+import { isResumableLifecycleState } from "../../lib/lifecycle";
+import styles from "./RegistryCard.module.css";
 
 export interface RegistryCardProps {
   readonly registry: RegistrySummary;
@@ -14,25 +15,33 @@ export function registryRepositoriesPath(registryId: number): string {
 
 export function RegistryCard({ registry, onNavigate }: RegistryCardProps) {
   const href = registryRepositoriesPath(registry.id);
+  const setupPath = `/registries/new?resume=${registry.id}`;
   return (
-    <li className="registry-card" data-testid="registry-card" data-registry-id={registry.id}>
-      <h2 className="registry-card__title">
+    <div className={styles.name}>
+      <a
+        className={styles.link}
+        href={href}
+        data-testid="registry-row-link"
+        onClick={(event) => {
+          event.preventDefault();
+          onNavigate(href);
+        }}
+      >
+        {registry.slug}
+      </a>
+      {isResumableLifecycleState(registry.lifecycleState) ? (
         <a
-          href={href}
+          className={styles.continue}
+          href={setupPath}
+          data-testid="registry-continue"
           onClick={(event) => {
             event.preventDefault();
-            onNavigate(href);
+            onNavigate(setupPath);
           }}
         >
-          {registry.slug}
+          Continue setup
         </a>
-      </h2>
-      <p className="registry-card__meta">{registry.host}</p>
-      {registry.ensName !== null ? <p className="registry-card__meta">{registry.ensName}</p> : null}
-      <LifecycleState state={registry.lifecycleState} />
-      <p className="registry-card__meta">
-        Anonymous pull: {registry.anonymousPull ? "enabled" : "disabled"}
-      </p>
-    </li>
+      ) : null}
+    </div>
   );
 }
