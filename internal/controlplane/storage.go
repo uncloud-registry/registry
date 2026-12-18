@@ -343,8 +343,8 @@ func (s *ChainQuoteSource) QuoteTopUp(ctx context.Context, owner common.Address,
 	if !fits {
 		return TopUpPricing{}, ErrStorageInvalid
 	}
-	// topUp cannot be estimated before the approval exists (it reverts on the
-	// missing allowance), so it uses the fixed limit.
+	// topUp cannot be estimated before approval; this quote-time budget funds
+	// the later estimated gas limit.
 	topUpGas := topUpGasLimit
 	blocks := int64(days) * 24 * int64(time.Hour)
 	blockCount := blocks / int64(s.BlockTime)
@@ -736,7 +736,7 @@ func (s *Service) StartTopUp(ctx context.Context, userID, registryID int64, batc
 			topUpReq.GasLimit, err = s.ChainExecutor.EstimateTopUpGas(ctx, common.HexToAddress(reg.FeedOwnerAddress), topUpReq, row.Pricing.TopUpGas)
 			if err != nil {
 				log.Printf("storage topUp: registry %d: %v", registryID, err)
-				return Operation{}, err
+				return Operation{}, errors.Join(ErrStorageUnavailable, err)
 			}
 		}
 		op, err := s.ChainExecutor.ExecuteTopUpExact(ctx, topUpOp.ID, registryID, topUpReq)
@@ -1234,7 +1234,7 @@ func (s *Service) resumeDedicatedRepositoryCreate(ctx context.Context, reg Regis
 			createReq.GasLimit, err = s.ChainExecutor.EstimateCreateBatchGas(ctx, createReq, row.CreateGas)
 			if err != nil {
 				log.Printf("repository createBatch: registry %d: %v", reg.ID, err)
-				return Repository{}, err
+				return Repository{}, errors.Join(ErrStorageUnavailable, err)
 			}
 		}
 		op, created, err := s.ChainExecutor.ExecuteCreateBatchExact(ctx, createOp.ID, reg.ID, createReq)

@@ -741,7 +741,11 @@ func (w *LifecycleWorker) purchase(ctx context.Context, claim LifecycleClaim, re
 	}, priced.Quote.CreateGas)
 	if err != nil {
 		log.Printf("registry lifecycle worker: registry %d: createBatch gas estimate failed: %v", reg.ID, err)
-		return false, w.fail(ctx, claim, LifecycleStateBuying, err.Error(), true)
+		reason := lifecycleGasEstimateFailedReason
+		if errors.Is(err, ErrPostageGasBudgetExceeded) {
+			reason = lifecycleGasBudgetExceededReason
+		}
+		return false, w.fail(ctx, claim, LifecycleStateBuying, reason, true)
 	}
 	_, created, err := w.Executor.ExecuteCreateBatchFenced(ctx, reg.ID, CreateBatchRequest{
 		Owner:          owner,
@@ -957,6 +961,11 @@ func quoteRedundancyFor(name string) (quote.Redundancy, bool) {
 	}
 	return 0, false
 }
+
+const (
+	lifecycleGasBudgetExceededReason = "storage purchase needs more gas than the quote allowed"
+	lifecycleGasEstimateFailedReason = "storage purchase gas could not be estimated"
+)
 
 // createBatchGasLimit and topUpGasLimit are quote-time gas budgets, not sent
 // limits. Postage calls are estimated after approval, when the owner has BZZ

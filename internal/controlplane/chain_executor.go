@@ -117,6 +117,8 @@ var (
 	ErrChainReceiptFailed        = errors.New("controlplane: chain receipt lookup failed")
 	ErrChainEventFailed          = errors.New("controlplane: chain event verification failed")
 	ErrChainExecutorFailed       = errors.New("controlplane: chain executor failed")
+	ErrPostageGasEstimateFailed  = errors.New("controlplane: postage gas estimate failed")
+	ErrPostageGasBudgetExceeded  = errors.New("controlplane: postage gas budget exceeded")
 )
 
 const chainTransactionRevertedReason = "chain transaction reverted"
@@ -189,15 +191,15 @@ type chainGasEstimator interface {
 func (e *ChainExecutor) estimatePostageGas(ctx context.Context, owner common.Address, data []byte, budget uint64, operation string) (uint64, error) {
 	estimator, ok := e.network.(chainGasEstimator)
 	if !ok {
-		return 0, fmt.Errorf("%w: %s gas estimate unavailable", ErrChainExecutorFailed, operation)
+		return 0, fmt.Errorf("%w: %w: %s gas estimate unavailable", ErrChainExecutorFailed, ErrPostageGasEstimateFailed, operation)
 	}
 	estimate, err := estimator.EstimateGas(ctx, owner, e.postageContract, data)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %s gas estimate failed: %w", ErrChainExecutorFailed, operation, err)
+		return 0, fmt.Errorf("%w: %w: %s gas estimate failed: %w", ErrChainExecutorFailed, ErrPostageGasEstimateFailed, operation, err)
 	}
 	limit, fits := gasLimitWithMargin(estimate, e.gasMarginBPS)
 	if !fits || limit > budget {
-		return 0, fmt.Errorf("%w: %s gas estimate %d exceeds quoted budget %d", ErrChainExecutorFailed, operation, limit, budget)
+		return 0, fmt.Errorf("%w: %w: %s gas estimate %d exceeds quoted budget %d", ErrChainExecutorFailed, ErrPostageGasBudgetExceeded, operation, limit, budget)
 	}
 	return limit, nil
 }

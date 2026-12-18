@@ -1162,7 +1162,7 @@ func (s *HTTPServer) handleV1StartTopUp(w http.ResponseWriter, r *http.Request, 
 			writeV1Error(w, http.StatusGone, "quote_expired", "the quote has expired; recompute and retry", true)
 			return
 		}
-		s.writeV1ServiceError(w, err, http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked)
+		s.writeV1ServiceError(w, err, http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked, http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, v1OperationFromOperation(op))
@@ -1217,7 +1217,7 @@ func (s *HTTPServer) handleV1CreateRepository(w http.ResponseWriter, r *http.Req
 		Name: req.Name, Mode: req.Mode, SizeBytes: sizeBytes, DurationDays: durationDays, Redundancy: redundancy,
 	})
 	if err != nil {
-		s.writeV1ServiceError(w, err, http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound)
+		s.writeV1ServiceError(w, err, http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusCreated, v1RepositoryFromRepo(repo))
@@ -1740,6 +1740,10 @@ func (s *Service) registryLifecycle(ctx context.Context, reg Registry) (v1Regist
 	var failureReason *string
 	if reg.FailureReason != nil {
 		fr := "registry operation failed"
+		switch *reg.FailureReason {
+		case lifecycleGasBudgetExceededReason, lifecycleGasEstimateFailedReason:
+			fr = *reg.FailureReason
+		}
 		failureReason = &fr
 	}
 	updatedAt := reg.CreatedAt

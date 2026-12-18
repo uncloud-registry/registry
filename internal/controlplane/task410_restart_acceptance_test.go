@@ -187,8 +187,8 @@ func TestTask410TopUpCloseReopenAcceptance(t *testing.T) {
 	batchHex := hex.EncodeToString(first.batch[:])
 	path := "/api/v1/registries/" + strconv.FormatInt(first.registry.ID, 10) + "/stamps/" + batchHex + "/topup"
 	status, _ := task410TopUpHTTP(t, first.public, first.tokens, first.session, path, `{"days":30}`)
-	if status != http.StatusConflict {
-		t.Fatalf("pending public top-up status=%d, want %d", status, http.StatusConflict)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("pending public top-up status=%d, want %d", status, http.StatusServiceUnavailable)
 	}
 
 	pendingOps, err := first.store.ListChainOperationsForRegistry(ctx, first.registry.ID)

@@ -528,9 +528,9 @@ func TestV1ServiceErrorMappingStaysWithinRouteContracts(t *testing.T) {
 		{"retry registry", []int{503, 400, 403, 404, 409}},
 		{"list stamps", []int{404}},
 		{"topup quote", []int{503, 400, 404}},
-		{"start topup", []int{409, 400, 402, 403, 404, 410, 423}},
+		{"start topup", []int{409, 400, 402, 403, 404, 410, 423, 503}},
 		{"list repositories", []int{404}},
-		{"create repository", []int{409, 400, 403, 404}},
+		{"create repository", []int{409, 400, 403, 404, 503}},
 		{"members", []int{404}},
 		{"update member", []int{409, 400, 403, 404}},
 		{"invite write", []int{502, 400, 403, 404, 409}},
@@ -580,10 +580,8 @@ func TestV1ServiceErrorMappingStaysWithinRouteContracts(t *testing.T) {
 }
 
 func TestV1ChainBackedRoutesDocumentFrozenDependencyMappings(t *testing.T) {
-	// These operations can reach a chain/storage dependency failure, but their
-	// frozen response sets do not declare 502/503. The mapper must therefore
-	// select the first declared status and its canonical tuple; it must never
-	// emit an undeclared dependency status or body.
+	// Dependency failures use 503 where declared. Other routes and undeclared
+	// 502 responses use their first declared status and canonical tuple.
 	for _, tc := range []struct {
 		name          string
 		allowed       []int
@@ -594,10 +592,10 @@ func TestV1ChainBackedRoutesDocumentFrozenDependencyMappings(t *testing.T) {
 	}{
 		{"getRegistry legacy live quote", []int{http.StatusNotFound}, ErrStorageUnavailable, http.StatusNotFound, "not_found", false},
 		{"listStamps chain read", []int{http.StatusNotFound}, ErrStorageUnavailable, http.StatusNotFound, "not_found", false},
-		{"startTopUp dependency", []int{http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked}, ErrStorageUnavailable, http.StatusConflict, "conflict", false},
-		{"startTopUp reverted", []int{http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked}, ErrChainTransactionReverted, http.StatusConflict, "conflict", false},
-		{"createRepository dependency", []int{http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound}, ErrStorageUnavailable, http.StatusConflict, "conflict", false},
-		{"createRepository reverted", []int{http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound}, ErrChainTransactionReverted, http.StatusConflict, "conflict", false},
+		{"startTopUp dependency", []int{http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked, http.StatusServiceUnavailable}, ErrStorageUnavailable, http.StatusServiceUnavailable, "chain_unavailable", true},
+		{"startTopUp reverted", []int{http.StatusConflict, http.StatusBadRequest, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusGone, http.StatusLocked, http.StatusServiceUnavailable}, ErrChainTransactionReverted, http.StatusConflict, "conflict", false},
+		{"createRepository dependency", []int{http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable}, ErrStorageUnavailable, http.StatusServiceUnavailable, "chain_unavailable", true},
+		{"createRepository reverted", []int{http.StatusConflict, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable}, ErrChainTransactionReverted, http.StatusConflict, "conflict", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -1126,6 +1124,9 @@ func TestV1LifecycleHidesRawDependencyFailure(t *testing.T) {
 	if strings.Contains(string(data), "password") || strings.Contains(string(data), "0xdeadbeef") {
 		t.Fatalf("raw failure leaked: %s", data)
 	}
+	if lifecycle.FailureReason == nil || *lifecycle.FailureReason != "registry operation failed" {
+		t.Fatalf("generic failure reason = %v", lifecycle.FailureReason)
+	}
 }
 
 func TestV1RegistryRoleMatrix(t *testing.T) {
@@ -1208,8 +1209,8 @@ func TestV1RegistryRoleMatrix(t *testing.T) {
 				mutation.session, mutation.csrf = actor.session, h.csrf(t, actor.session)
 				status, body := h.do(t, mutation)
 				if mutation.path == base+"/repos" && (actor.role == RoleAdmin || actor.role == RoleMaintainer) {
-					if status != 409 {
-						t.Errorf("%s %s as %s: %d %v, want declared conflict", mutation.method, mutation.path, actor.role, status, body)
+					if status != http.StatusServiceUnavailable {
+						t.Errorf("%s %s as %s: %d %v, want declared dependency failure", mutation.method, mutation.path, actor.role, status, body)
 					}
 				} else if status != 404 {
 					t.Errorf("%s %s as %s: %d %v, want 404", mutation.method, mutation.path, actor.role, status, body)

@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/uncloud-registry/registry/internal/auth"
 
 	chainpkg "github.com/uncloud-registry/registry/internal/controlplane/chain"
 )
@@ -22,8 +27,8 @@ func TestLifecycleCreateGasEstimate(t *testing.T) {
 		wantFailure string
 	}{
 		{"sent limit", 30_001, nil, ""},
-		{"budget", 50_000, nil, "exceeds quoted budget"},
-		{"estimate error", 0, errors.New("estimate reverted"), "estimate reverted"},
+		{"budget", 50_000, nil, lifecycleGasBudgetExceededReason},
+		{"estimate error", 0, errors.New("estimate reverted"), lifecycleGasEstimateFailedReason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLifecycleHarness(t)
@@ -43,6 +48,10 @@ func TestLifecycleCreateGasEstimate(t *testing.T) {
 				if got.ProvisioningState != LifecycleStateFailed || !got.Retryable || got.FailureReason == nil || !strings.Contains(*got.FailureReason, tc.wantFailure) || h.txs.createCalls != 0 {
 					t.Fatalf("failure=%+v create calls=%d", got, h.txs.createCalls)
 				}
+				view, _, err := h.service.registryLifecycle(t.Context(), got)
+				if err != nil || view.FailureReason == nil || *view.FailureReason != tc.wantFailure {
+					t.Fatalf("lifecycle view=%+v err=%v", view, err)
+				}
 				return
 			}
 			req := h.txs.createReqs[0]
@@ -50,6 +59,52 @@ func TestLifecycleCreateGasEstimate(t *testing.T) {
 			if err != nil || !bytes.Equal(h.network.estimateData, data) || req.GasLimit != 33_002 {
 				t.Fatalf("calldata/limit mismatch: limit=%d err=%v", req.GasLimit, err)
 			}
+		})
+	}
+}
+
+func TestV1StorageGasFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		estimate uint64
+		err      error
+	}{
+		{"estimate failure", 0, errors.New("rpc secret")},
+		{"over budget", 1_000_000, nil},
+	} {
+		t.Run("topUp/"+tc.name, func(t *testing.T) {
+			service, h, batch, _, _ := storageTopUpHarness(t)
+			h.network.estimateValue, h.network.estimateErr = tc.estimate, tc.err
+			tokens := newTestSessionManager(t)
+			service.Tokens = tokens
+			session, err := tokens.Issue("user:"+strconv.FormatInt(h.reg.OwnerUserID, 10), time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := &v1Harness{handler: NewHTTPServer(service, auth.SubjectResolver{Tokens: tokens}), service: service, store: h.store, tokens: tokens}
+			path := "/api/v1/registries/" + strconv.FormatInt(h.reg.ID, 10) + "/stamps/" + hex.EncodeToString(batch[:]) + "/topup"
+			status, body := api.do(t, v1Req{method: http.MethodPost, path: path, session: session, csrf: api.csrf(t, session), body: `{"days":30}`})
+			if status != http.StatusServiceUnavailable || h.txs.topUpCalls != 0 || strings.Contains(fmt.Sprint(body), "rpc secret") {
+				t.Fatalf("status=%d body=%v broadcasts=%d", status, body, h.txs.topUpCalls)
+			}
+			assertV1Error(t, body, "chain_unavailable", true)
+		})
+		t.Run("repository/"+tc.name, func(t *testing.T) {
+			service, h, _, _, _, _ := storageRepoHarness(t)
+			h.network.estimateValue, h.network.estimateErr = tc.estimate, tc.err
+			tokens := newTestSessionManager(t)
+			service.Tokens = tokens
+			session, err := tokens.Issue("user:"+strconv.FormatInt(h.reg.OwnerUserID, 10), time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := &v1Harness{handler: NewHTTPServer(service, auth.SubjectResolver{Tokens: tokens}), service: service, store: h.store, tokens: tokens}
+			path := "/api/v1/registries/" + strconv.FormatInt(h.reg.ID, 10) + "/repos"
+			status, body := api.do(t, v1Req{method: http.MethodPost, path: path, session: session, csrf: api.csrf(t, session), body: `{"name":"gas-test","mode":"dedicated","sizeBytes":1048576,"durationDays":30,"redundancy":"none"}`})
+			if status != http.StatusServiceUnavailable || h.txs.createCalls != 0 || strings.Contains(fmt.Sprint(body), "rpc secret") {
+				t.Fatalf("status=%d body=%v broadcasts=%d", status, body, h.txs.createCalls)
+			}
+			assertV1Error(t, body, "chain_unavailable", true)
 		})
 	}
 }
