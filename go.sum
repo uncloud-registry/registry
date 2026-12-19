@@ -58,8 +58,8 @@ github.com/ethereum/go-ethereum v1.17.3 h1:Ev/sQHH+UdKZHWjuVzhu2pxhi/sXaPZl23Q+Q
 github.com/ethereum/go-ethereum v1.17.3/go.mod h1:f2EhRwqewIZkGoQekywI2Y2RZAMTSavLNkD9qItFy1A=
 github.com/ethersphere/bee/v2 v2.8.4-rc3 h1:l/ofKX9Vr6j2NMCXjHLExHTGLiIn23T0FlYT6dhH+VY=
 github.com/ethersphere/bee/v2 v2.8.4-rc3/go.mod h1:MSGdbu19m7ZO7pgJJyB2xIixwvkY4AQ0nQU9OIKjzng=
-github.com/ethersphere/go-storage-incentives-abi v0.9.5-rc1 h1:wyrAL5GG83uZKuLdmjPM51iYTtU2pH8tIVKux95kvJ8=
-github.com/ethersphere/go-storage-incentives-abi v0.9.5-rc1/go.mod h1:SXvJVtM4sEsaSKD0jc1ClpDLw8ErPoROZDme4Wrc/Nc=
+github.com/ethersphere/go-storage-incentives-abi v0.9.5 h1:v+rQae0TPbaBFZN7njlFblDitq5OkHOi/1HbIX4FuUo=
+github.com/ethersphere/go-storage-incentives-abi v0.9.5/go.mod h1:SXvJVtM4sEsaSKD0jc1ClpDLw8ErPoROZDme4Wrc/Nc=
 github.com/ethersphere/go-sw3-abi v0.6.9 h1:TnWLnYkWE5UvC17mQBdUmdkzhPhO8GcqvWy4wvd1QJQ=
 github.com/ethersphere/go-sw3-abi v0.6.9/go.mod h1:BmpsvJ8idQZdYEtWnvxA8POYQ8Rl/NhyCdF0zLMOOJU=
 github.com/ethersphere/langos v1.0.0 h1:NBtNKzXTTRSue95uOlzPN4py7Aofs0xWPzyj4AI1Vcc=
