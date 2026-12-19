@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/ethereum/go-ethereum v1.17.3
 	github.com/ethersphere/bee/v2 v2.8.4-rc3
-	github.com/ethersphere/go-storage-incentives-abi v0.9.5-rc1
+	github.com/ethersphere/go-storage-incentives-abi v0.9.5
 	github.com/ethersphere/go-sw3-abi v0.6.9
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
